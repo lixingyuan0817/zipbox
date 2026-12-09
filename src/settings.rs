@@ -27,8 +27,6 @@ impl AppearanceMode {
 #[serde(default)]
 pub struct Settings {
     pub appearance: AppearanceMode,
-    pub show_preview: bool,
-    pub hover_preview: bool,
     pub archive_hover_preview: bool,
 }
 
@@ -36,8 +34,6 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             appearance: AppearanceMode::System,
-            show_preview: true,
-            hover_preview: true,
             archive_hover_preview: false,
         }
     }
@@ -64,14 +60,6 @@ impl Settings {
                     })
                 })
                 .unwrap_or(defaults.appearance),
-            show_preview: value
-                .get("show_preview")
-                .and_then(Value::as_bool)
-                .unwrap_or(defaults.show_preview),
-            hover_preview: value
-                .get("hover_preview")
-                .and_then(Value::as_bool)
-                .unwrap_or(defaults.hover_preview),
             archive_hover_preview: value
                 .get("archive_hover_preview")
                 .and_then(Value::as_bool)
@@ -81,6 +69,9 @@ impl Settings {
 
     fn merge_value(&self, previous: Value) -> Value {
         let mut fields = previous.as_object().cloned().unwrap_or_default();
+        for obsolete in ["show_preview", "hover_preview"] {
+            fields.remove(obsolete);
+        }
         let current = serde_json::to_value(self).expect("serializable settings");
         fields.extend(current.as_object().expect("settings object").clone());
         Value::Object(fields)
@@ -169,8 +160,6 @@ mod tests {
         .unwrap();
         let settings = Settings::initialize_at(&path).unwrap();
         assert_eq!(settings.appearance, AppearanceMode::Dark);
-        assert!(!settings.show_preview);
-        assert!(settings.hover_preview);
         assert!(!settings.archive_hover_preview);
         let value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(value["appearance"], "dark");

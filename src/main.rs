@@ -5,7 +5,6 @@ mod app;
 mod associations;
 mod engine;
 mod settings;
-mod shelf;
 mod theme;
 mod ui;
 mod util;
@@ -21,8 +20,8 @@ use gpui_kit::*;
 use app::{
     CloseTab, DeleteSelection, EscapeAction, ExtendSelectionDown, ExtendSelectionUp, ExtractAction,
     FocusSearch, GoParent, MoveSelectionDown, MoveSelectionEnd, MoveSelectionHome, MoveSelectionUp,
-    NewArchive, OpenFile, OpenSelection, QuickLookAction, QuitZipBox, SaveQuickLook,
-    SelectAllFiles, SettingsAction, TogglePreview, ZipBoxApp,
+    OpenSelection, QuickLookAction, QuitZipBox, SaveQuickLook, SelectAllFiles, SettingsAction,
+    ZipBoxApp,
 };
 use settings::AppearanceMode;
 
@@ -30,18 +29,10 @@ struct ConfigurationWindowHandle(AnyWindowHandle);
 impl Global for ConfigurationWindowHandle {}
 
 fn main() {
-    let mut demo = false;
     let initial_paths: Vec<PathBuf> = std::env::args_os()
         .skip(1)
-        .filter_map(|argument| {
-            if argument == "--demo" {
-                demo = true;
-                None
-            } else {
-                let path = PathBuf::from(argument);
-                path.is_file().then_some(path)
-            }
-        })
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
         .collect();
     let settings = settings::Settings::initialize();
     associations::initialize();
@@ -100,9 +91,7 @@ fn main() {
             *launched.borrow_mut() = Some(cx.to_async());
             paths
         };
-        if demo {
-            open_demo_window(initial_paths, cx);
-        } else if initial_paths.is_empty() {
+        if initial_paths.is_empty() {
             open_configuration_window(cx);
         } else {
             open_archive_window(initial_paths, cx);
@@ -138,33 +127,6 @@ pub(crate) fn open_configuration_window(cx: &mut App) {
         cx.set_global(ConfigurationWindowHandle(window.window_handle()));
         window.set_window_title("ZipBox");
         cx.new(|cx| ZipBoxApp::new_configuration_window(window, cx))
-    })
-    .detach_and_log_err(cx);
-}
-
-fn open_demo_window(paths: Vec<PathBuf>, cx: &mut App) {
-    #[allow(unused_mut)]
-    let mut options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(
-            None,
-            size(px(1220.0), px(780.0)),
-            cx,
-        )),
-        window_min_size: Some(size(px(1080.0), px(680.0))),
-        window_background: WindowBackgroundAppearance::Opaque,
-        app_id: Some("zipbox".to_string()),
-        ..TitleBar::window_options()
-    };
-    #[cfg(target_os = "linux")]
-    {
-        options.window_decorations = Some(WindowDecorations::Client);
-    }
-    gpui_kit::open_window(options, cx, move |window, cx| {
-        let view = cx.new(|cx| ZipBoxApp::new(window, cx));
-        if !paths.is_empty() {
-            view.update(cx, |this, cx| this.queue_open_paths(paths, window, cx));
-        }
-        view
     })
     .detach_and_log_err(cx);
 }
@@ -255,11 +217,8 @@ fn show_archive_window_animated(window: &mut Window, cx: &mut App) {
 fn register_keys(cx: &mut App) {
     let context = Some("ZipBox");
     let mut bindings = vec![
-        KeyBinding::new("ctrl-o", OpenFile, context),
-        KeyBinding::new("ctrl-n", NewArchive, context),
         KeyBinding::new("ctrl-f", FocusSearch, context),
         KeyBinding::new("ctrl-e", ExtractAction, context),
-        KeyBinding::new("ctrl-p", TogglePreview, context),
         KeyBinding::new("ctrl-w", CloseTab, context),
         KeyBinding::new("ctrl-,", SettingsAction, context),
         KeyBinding::new("escape", EscapeAction, context),
@@ -267,11 +226,8 @@ fn register_keys(cx: &mut App) {
     ];
     #[cfg(target_os = "macos")]
     bindings.extend([
-        KeyBinding::new("cmd-o", OpenFile, context),
-        KeyBinding::new("cmd-n", NewArchive, context),
         KeyBinding::new("cmd-f", FocusSearch, context),
         KeyBinding::new("cmd-e", ExtractAction, context),
-        KeyBinding::new("cmd-p", TogglePreview, context),
         KeyBinding::new("cmd-w", CloseTab, context),
         KeyBinding::new("cmd-,", SettingsAction, context),
         KeyBinding::new("cmd-q", QuitZipBox, context),

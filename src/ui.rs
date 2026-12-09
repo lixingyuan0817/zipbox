@@ -22,9 +22,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::*;
-use crate::engine::{
-    ArchiveEntry, CompressionLevel, CreateFormat, OverwriteMode, PreviewPayload, ZipMethod,
-};
+use crate::engine::{OverwriteMode, PreviewPayload};
 use crate::settings::AppearanceMode;
 use crate::theme::Palette;
 use crate::util::*;
@@ -33,7 +31,6 @@ mod archive_window;
 mod association_view;
 mod components;
 mod configuration_window;
-mod shelf_view;
 use components::*;
 
 const POWER_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v10"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>"#;
@@ -45,14 +42,10 @@ const COL_SIZE: f32 = 88.0;
 const COL_PACKED: f32 = 84.0;
 const COL_MODIFIED: f32 = 122.0;
 const COL_RATIO: f32 = 54.0;
-const WORKSPACE_PADDING: f32 = 12.0;
-const PANE_GAP: f32 = 12.0;
 const WINDOW_CAPSULE_RIGHT: f32 = 6.0;
 const WINDOW_CAPSULE_WIDTH: f32 = 98.0;
 const WINDOW_CAPSULE_TOP: f32 = 4.0;
 const WINDOW_CAPSULE_HEIGHT: f32 = 32.0;
-const SIDEBAR_WIDTH: f32 = 228.0;
-const PREVIEW_WIDTH: f32 = 324.0;
 
 pub(crate) fn pointer_over_window_controls(window: &Window) -> bool {
     let position = window.mouse_position();
@@ -88,31 +81,20 @@ impl Render for ZipBoxApp {
                 }))
                 .into_any_element();
         }
-        if self.archive_window.is_some() {
-            view = view
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .child(self.render_archive_workspace(window, cx)),
-                )
-                .child(self.render_archive_status(cx));
-        } else {
-            view = view
-                .child(div().flex_1().min_h_0().child(self.render_main(window, cx)))
-                .child(self.render_status_bar(cx));
-        }
+        view = view
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_archive_workspace(window, cx)),
+            )
+            .child(self.render_archive_status(cx));
 
         if self.job.is_some() && self.quicklook.is_none() {
             view = view.child(self.render_job_card(window, cx));
         }
-        if self.hover.as_ref().is_some_and(|hover| {
-            !self.preview_visible()
-                || self
-                    .active_tab()
-                    .and_then(|tab| tab.preview_path.as_deref())
-                    != Some(hover.path.as_str())
-        }) && self.quicklook.is_none()
+        if self.hover.is_some()
+            && self.quicklook.is_none()
             && self.modal.is_none()
             && self.menu.is_none()
         {
@@ -136,19 +118,7 @@ impl Render for ZipBoxApp {
             view = view.child(self.render_modal(window, cx));
         }
 
-        view.when(self.archive_window.is_none(), |this| {
-            this.on_action(
-                cx.listener(|this, _: &OpenFile, window, cx| this.open_picker(window, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &NewArchive, window, cx| this.open_new_archive(window, cx)),
-            )
-            .on_action(cx.listener(|this, _: &TogglePreview, _, cx| this.toggle_preview(cx)))
-            .on_action(
-                cx.listener(|this, _: &SettingsAction, window, cx| this.open_settings(window, cx)),
-            )
-        })
-        .on_action(cx.listener(|this, _: &ExtractAction, window, cx| {
+        view.on_action(cx.listener(|this, _: &ExtractAction, window, cx| {
             if let Some(tab) = this.active_tab() {
                 let tab_id = tab.id;
                 this.open_extract_dialog(tab_id, None, window, cx);
@@ -159,15 +129,10 @@ impl Render for ZipBoxApp {
             if this.modal.is_some() {
                 return;
             }
-            if this.archive_window.is_some() {
-                if cx.windows().len() > 1 {
-                    window.remove_window();
-                } else {
-                    cx.quit();
-                }
-            } else if let Some(tab) = this.active_tab() {
-                let tab_id = tab.id;
-                this.close_tab(tab_id, window, cx);
+            if cx.windows().len() > 1 {
+                window.remove_window();
+            } else {
+                cx.quit();
             }
         }))
         .on_action(cx.listener(|this, _: &SelectAllFiles, _window, cx| this.select_all(cx)))
@@ -317,40 +282,6 @@ impl ZipBoxApp {
                     .window_control_area(WindowControlArea::Drag)
                     .child(title),
             )
-            .when(has_docs && self.archive_window.is_none(), |this| {
-                this.child(
-                    div()
-                        .id("documents-control")
-                        .flex_shrink_0()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            Button::new("doc-menu-btn")
-                                .ghost()
-                                .small()
-                                .compact()
-                                .h(px(28.0))
-                                .icon(Icon::new(AppIcon::ChevronDown))
-                                .accessibility_label(format!(
-                                    "切换压缩包，已打开 {} 个",
-                                    self.tabs.len()
-                                ))
-                                .tooltip("切换打开的压缩包")
-                                .when(self.tabs.len() > 1, |this| {
-                                    this.label(self.tabs.len().to_string())
-                                })
-                                .aria_expanded(
-                                    self.menu
-                                        .as_ref()
-                                        .is_some_and(|menu| menu.kind == MenuKind::Documents),
-                                )
-                                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                                    cx.stop_propagation();
-                                    this.blur_search(window, cx);
-                                    this.open_documents_menu(event.position(), window, cx);
-                                })),
-                        ),
-                )
-            })
             .child(
                 div()
                     .flex_1()
@@ -386,34 +317,6 @@ impl ZipBoxApp {
                                                 .text_color(palette.tertiary),
                                         ),
                                 ),
-                        )
-                    })
-                    .when(!workspace, |this| {
-                        this.child(
-                            icon_button(
-                                "title-open",
-                                AppIcon::FolderOpen,
-                                format!("打开压缩包  {}", primary_shortcut("O")),
-                            )
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.blur_search(window, cx);
-                                    this.open_picker(window, cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            icon_button(
-                                "title-new",
-                                AppIcon::Plus,
-                                format!("新建压缩包  {}", primary_shortcut("N")),
-                            )
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.blur_search(window, cx);
-                                    this.open_new_archive(window, cx)
-                                },
-                            )),
                         )
                     }),
             )
@@ -592,93 +495,6 @@ impl ZipBoxApp {
                             .text_color(color(0x000000, 0.75)),
                     ),
             )
-    }
-
-    fn render_main(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_tab = self.active_tab().is_some();
-        let preview_target = if has_tab && self.preview_visible() {
-            px(PREVIEW_WIDTH)
-        } else {
-            px(0.0)
-        };
-        let animated_width = spring(
-            "preview-panel-width",
-            preview_target,
-            cx.theme().motion_tokens().spring_move,
-            window,
-            cx,
-        )
-        .clamp(px(0.0), px(PREVIEW_WIDTH));
-        let preview_width = if has_tab { animated_width } else { px(0.0) };
-        let preview_gap = px(PANE_GAP * f32::from(preview_width) / PREVIEW_WIDTH);
-        let center_width = window.viewport_size().width
-            - px(2.0 * WORKSPACE_PADDING + SIDEBAR_WIDTH + PANE_GAP)
-            - preview_width
-            - preview_gap;
-        let compact = center_width < px(640.0);
-        h_flex()
-            .size_full()
-            .min_h_0()
-            .items_stretch()
-            .px(px(WORKSPACE_PADDING))
-            .py(px(WORKSPACE_PADDING))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .mr(px(PANE_GAP))
-                    .child(self.render_sidebar(window, cx)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .min_w_0()
-                    .min_h_0()
-                    .child(self.render_center(window, compact, cx)),
-            )
-            .when(preview_width > px(0.1), |this| {
-                this.child(
-                    div()
-                        .w(preview_width + preview_gap)
-                        .h_full()
-                        .flex_shrink_0()
-                        .pl(preview_gap)
-                        .child(self.render_preview_panel(window, preview_width, cx)),
-                )
-            })
-    }
-
-    fn render_center(
-        &self,
-        window: &mut Window,
-        compact: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let palette = self.palette;
-        let Some(tab) = self.active_tab() else {
-            return card_base(palette)
-                .h_full()
-                .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                    this.queue_open_paths(paths.paths().to_vec(), window, cx);
-                }))
-                .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                    style.border_color(palette.accent)
-                })
-                .child(self.render_welcome(window, cx))
-                .into_any_element();
-        };
-        let tab_id = tab.id;
-        card_base(palette)
-            .flex()
-            .flex_col()
-            .h_full()
-            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.queue_open_paths(paths.paths().to_vec(), window, cx);
-            }))
-            .child(self.render_toolbar(tab_id, window, cx))
-            .child(self.render_column_header(tab_id, compact, cx))
-            .child(self.render_archive_list(tab, compact, cx))
-            .into_any_element()
     }
 
     fn render_archive_list(
@@ -1113,70 +929,6 @@ impl ZipBoxApp {
             .into_any_element()
     }
 
-    fn render_welcome(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = self.palette;
-        let content =
-            v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap(px(16.0))
-                .p(px(32.0))
-                .child(
-                    Icon::new(AppIcon::ArchiveRestore)
-                        .size(px(52.0))
-                        .text_color(palette.secondary),
-                )
-                .child(
-                    v_flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .text_size(px(24.0))
-                                .font_medium()
-                                .text_color(palette.text)
-                                .child("打开压缩包"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(palette.secondary)
-                                .text_center()
-                                .child("将压缩包拖到此处，或从本机选择文件。"),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap(px(8.0))
-                        .child(
-                            Button::new("welcome-open")
-                                .primary()
-                                .label("打开压缩包")
-                                .icon(Icon::new(AppIcon::FolderOpen).size(px(15.0)))
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.open_picker(window, cx)),
-                                ),
-                        )
-                        .child(
-                            Button::new("welcome-new")
-                                .outline()
-                                .label("新建压缩包")
-                                .icon(Icon::new(AppIcon::Plus).size(px(15.0)))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_new_archive(window, cx)
-                                })),
-                        ),
-                );
-        animate_element(
-            !cx.reduce_motion(),
-            "welcome-hero",
-            Animation::new(MOTION_ENTER).with_easing(ease_enter()),
-            content,
-            |this, t| this.opacity(0.5 + 0.5 * t),
-        )
-    }
-
     fn render_toolbar(
         &self,
         tab_id: u64,
@@ -1192,7 +944,6 @@ impl ZipBoxApp {
         let can_back = !tab.back_stack.is_empty();
         let can_forward = !tab.forward_stack.is_empty();
         let can_up = !current_dir.is_empty();
-        let editable = tab.editable();
         let search_active = !tab.search.trim().is_empty();
         let result_count = tab.visible.len();
         let mut crumbs: Vec<(String, String)> = Vec::new();
@@ -1398,18 +1149,6 @@ impl ZipBoxApp {
                             })),
                     )
             })
-            .when(!workspace, |this| {
-                this.child(
-                    icon_button(
-                        "toggle-preview",
-                        AppIcon::PanelRight,
-                        format!("显示/隐藏预览  {}", primary_shortcut("P")),
-                    )
-                    .toggled(self.preview_visible())
-                    .selected(self.preview_visible())
-                    .on_click(cx.listener(|this, _, _window, cx| this.toggle_preview(cx))),
-                )
-            })
             .child(
                 Button::new("extract")
                     .primary()
@@ -1420,17 +1159,6 @@ impl ZipBoxApp {
                         this.open_extract_dialog(tab_id, None, window, cx)
                     })),
             )
-            .when(!workspace, |this| {
-                this.child(
-                    icon_button("add-files", AppIcon::FolderPlus, "添加文件到压缩包")
-                        .disabled(!editable)
-                        .on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.add_files_to_archive(window, cx)
-                            }),
-                        ),
-                )
-            })
             .child(
                 icon_button("more-actions", AppIcon::Ellipsis, "更多").on_click(cx.listener(
                     |this, event: &ClickEvent, window, cx| {
@@ -1585,167 +1313,6 @@ impl ZipBoxApp {
                 )
             })
     }
-
-    fn render_preview_panel(
-        &self,
-        window: &mut Window,
-        width: Pixels,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let palette = self.palette;
-        let surface = card_base(palette);
-        div()
-            .w(width)
-            .h_full()
-            .flex_shrink_0()
-            .overflow_hidden()
-            .child(
-                surface
-                    .w(px(PREVIEW_WIDTH))
-                    .h_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .child(self.render_preview_header(window, cx))
-                    .child(self.render_preview_body(window, cx))
-                    .child(self.render_preview_footer(window, cx)),
-            )
-    }
-
-    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = self.palette;
-        let (selected, selected_size) = self.selection_summary();
-        let active = self.active_tab();
-        let mut left = h_flex().flex_1().min_w_0().items_center().gap(px(7.0));
-        if let Some(tab) = active {
-            let archive = tab.archive();
-            let ratio = format_ratio(archive.total_size, archive.physical_size);
-            left = left
-                .child(
-                    Icon::new(AppIcon::FileArchive)
-                        .size(px(12.0))
-                        .text_color(palette.accent),
-                )
-                .child(
-                    div()
-                        .max_w(px(180.0))
-                        .truncate()
-                        .text_size(px(11.0))
-                        .font_medium()
-                        .text_color(palette.secondary)
-                        .child(archive.display_name.clone()),
-                )
-                .child(tiny_pill(
-                    archive.format.label(),
-                    palette.accent_soft,
-                    palette.accent,
-                ))
-                .when(archive.encrypted, |this| {
-                    this.child(
-                        Icon::new(AppIcon::Lock)
-                            .size(px(10.0))
-                            .text_color(palette.warning),
-                    )
-                })
-                .when(archive.is_split, |this| {
-                    this.child(
-                        Icon::new(AppIcon::Layers)
-                            .size(px(10.0))
-                            .text_color(palette.tertiary),
-                    )
-                })
-                .when(archive.encrypted_headers, |this| {
-                    this.child(tiny_pill("隐藏文件名", palette.hover, palette.tertiary))
-                })
-                .when(!archive.warnings.is_empty(), |this| {
-                    this.child(
-                        Icon::new(AppIcon::TriangleAlert)
-                            .size(px(10.0))
-                            .text_color(palette.warning),
-                    )
-                })
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_features(tabular_numbers())
-                        .text_size(px(11.5))
-                        .text_color(palette.tertiary)
-                        .child(format!(
-                            "{} 文件 · {} 目录 · {} · 压缩率 {}",
-                            format_count(archive.file_count()),
-                            format_count(archive.dir_count()),
-                            format_size(archive.total_size),
-                            ratio
-                        )),
-                );
-        } else {
-            left = left.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(palette.tertiary)
-                    .child("就绪"),
-            );
-        }
-        let right = h_flex()
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(8.0))
-            .when(selected > 0, |this| {
-                this.child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_medium()
-                        .text_color(palette.secondary)
-                        .child(format!(
-                            "已选择 {} 项 · {}",
-                            selected,
-                            format_size(selected_size)
-                        )),
-                )
-            })
-            .when(self.job.is_some(), |this| {
-                this.child(
-                    h_flex()
-                        .gap(px(5.0))
-                        .items_center()
-                        .text_size(px(11.5))
-                        .text_color(palette.tertiary)
-                        .child(Spinner::new().color(palette.accent))
-                        .child("处理中"),
-                )
-            })
-            .when(active.is_some(), |this| {
-                this.child(
-                    icon_button(
-                        "status-reveal",
-                        AppIcon::SquareArrowOutUpRight,
-                        "在文件管理器中显示",
-                    )
-                    .on_click(cx.listener(|this, _, _window, _cx| {
-                        if let Some(tab) = this.active_tab() {
-                            reveal_in_file_manager(&tab.archive().display_path);
-                        }
-                    })),
-                )
-            })
-            .child(
-                icon_button("status-settings", AppIcon::Settings, "设置")
-                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
-            );
-        h_flex()
-            .h(px(34.0))
-            .flex_shrink_0()
-            .items_center()
-            .justify_between()
-            .px(px(14.0))
-            .gap(px(10.0))
-            .border_t_1()
-            .border_color(palette.separator)
-            .bg(palette.toolbar)
-            .child(left)
-            .child(right)
-    }
 }
 
 fn sort_header(
@@ -1801,515 +1368,6 @@ fn sort_header(
 }
 
 impl ZipBoxApp {
-    fn preview_selection(&self) -> Option<(u64, Arc<crate::engine::OpenedArchive>, ArchiveEntry)> {
-        let tab = self.active_tab()?;
-        let path = tab.preview_path.clone()?;
-        let archive = tab.archive().clone();
-        let entry = archive.entry_by_path(&path)?.clone();
-        Some((tab.id, archive, entry))
-    }
-
-    fn render_preview_header(
-        &self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let palette = self.palette;
-        let name = self
-            .preview_selection()
-            .map(|(_, _, entry)| entry.name().to_string())
-            .unwrap_or_else(|| "预览".to_string());
-        let can_quicklook = self
-            .preview_selection()
-            .map(|(_, _, entry)| !entry.is_dir)
-            .unwrap_or(false);
-        h_flex()
-            .h(px(42.0))
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(7.0))
-            .px(px(12.0))
-            .border_b_1()
-            .border_color(palette.separator)
-            .child(
-                Icon::new(AppIcon::Eye)
-                    .size(px(13.0))
-                    .text_color(palette.tertiary),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(11.5))
-                    .font_medium()
-                    .text_color(palette.secondary)
-                    .child(name),
-            )
-            .when(can_quicklook, |this| {
-                this.child(
-                    icon_button("preview-quicklook", AppIcon::Maximize2, "快速预览").on_click(
-                        cx.listener(|this, _, window, cx| {
-                            let _ = this.quick_look_selected(window, cx);
-                        }),
-                    ),
-                )
-            })
-            .child(
-                icon_button("preview-close", AppIcon::X, "关闭预览栏")
-                    .on_click(cx.listener(|this, _, _window, cx| this.toggle_preview(cx))),
-            )
-    }
-
-    fn render_preview_body(
-        &self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let palette = self.palette;
-        let body = div()
-            .id("preview-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_hidden();
-        let Some((tab_id, archive, entry)) = self.preview_selection() else {
-            return body.child(self.render_preview_empty(cx));
-        };
-        if self.preview.loading {
-            return body.child(
-                v_flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(9.0))
-                    .child(Spinner::new().color(palette.accent))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(palette.tertiary)
-                            .child("正在准备预览…"),
-                    ),
-            );
-        }
-        if self.preview.password_needed {
-            return body.child(
-                v_flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(9.0))
-                    .p(px(20.0))
-                    .child(
-                        Icon::new(AppIcon::Lock)
-                            .size(px(30.0))
-                            .text_color(palette.warning),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_medium()
-                            .child("此文件已加密"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(palette.tertiary)
-                            .text_center()
-                            .child("输入密码后即可预览内容"),
-                    )
-                    .child(
-                        Button::new("preview-unlock")
-                            .primary()
-                            .small()
-                            .label("解锁预览")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.unlock_preview(window, cx)),
-                            ),
-                    ),
-            );
-        }
-        if let Some(error) = &self.preview.error {
-            if entry.encrypted {
-                return body.child(
-                    v_flex()
-                        .size_full()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(9.0))
-                        .p(px(20.0))
-                        .child(
-                            Icon::new(AppIcon::Lock)
-                                .size(px(28.0))
-                                .text_color(palette.warning),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(palette.secondary)
-                                .text_center()
-                                .child(error.clone()),
-                        )
-                        .child(
-                            Button::new("preview-retry-password")
-                                .primary()
-                                .small()
-                                .label("重新输入密码")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.unlock_preview(window, cx)
-                                })),
-                        ),
-                );
-            }
-            return body.child(error_state(error.clone(), palette));
-        }
-        if entry.is_dir {
-            let count = archive
-                .entries
-                .iter()
-                .filter(|other| other.path.starts_with(&format!("{}/", entry.path)))
-                .count();
-            return body.child(
-                v_flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(9.0))
-                    .child(
-                        Icon::new(AppIcon::FolderOpen)
-                            .size(px(40.0))
-                            .text_color(palette.secondary),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(220.0))
-                            .truncate()
-                            .text_size(px(13.0))
-                            .font_medium()
-                            .child(entry.name().to_string()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(palette.tertiary)
-                            .child(format!("包含 {} 个项目", format_count(count))),
-                    )
-                    .child(
-                        Button::new("preview-open-folder")
-                            .outline()
-                            .small()
-                            .label("打开文件夹")
-                            .icon(Icon::new(AppIcon::Folder).size(px(12.0)))
-                            .on_click(cx.listener({
-                                let dir = entry.path.clone();
-                                move |this, _, window, cx| {
-                                    this.navigate_to(tab_id, dir.clone(), window, cx)
-                                }
-                            })),
-                    ),
-            );
-        }
-        let Some(payload) = &self.preview.payload else {
-            return body.child(self.render_preview_empty(cx));
-        };
-        let entry_path_for_action = entry.path.clone();
-        let content = match payload {
-            PreviewPayload::Image { path } => div()
-                .id("preview-image")
-                .size_full()
-                .overflow_y_scroll()
-                .p(px(12.0))
-                .child(
-                    div()
-                        .w_full()
-                        .rounded(px(RADIUS_CONTROL))
-                        .bg(palette.hover)
-                        .p(px(8.0))
-                        .child(
-                            img(path.clone())
-                                .object_fit(ObjectFit::Contain)
-                                .w_full()
-                                .max_h(px(330.0))
-                                .rounded(px(RADIUS_CONTROL)),
-                        ),
-                )
-                .into_any_element(),
-            PreviewPayload::Text {
-                content,
-                truncated,
-                bytes,
-                ..
-            } => text_preview(
-                content,
-                *truncated,
-                *bytes,
-                false,
-                palette,
-                cx.theme().mono_font_family.clone(),
-            ),
-            PreviewPayload::Markdown {
-                content,
-                truncated,
-                bytes,
-                ..
-            } => {
-                let mut boxed = v_flex().size_full().p(px(12.0)).gap(px(6.0)).child(
-                    TextView::markdown(
-                        ElementId::Name(SharedString::from(format!(
-                            "preview-md-{}",
-                            self.preview.generation
-                        ))),
-                        content.clone(),
-                    )
-                    .selectable(true)
-                    .text_size(px(12.0)),
-                );
-                if *truncated {
-                    boxed = boxed.child(truncated_hint(*bytes, palette));
-                }
-                boxed.into_any_element()
-            }
-            PreviewPayload::Binary {
-                hex,
-                bytes,
-                truncated,
-            } => v_flex()
-                .id("preview-binary")
-                .size_full()
-                .overflow_y_scroll()
-                .p(px(12.0))
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_size(px(10.5))
-                        .line_height(px(14.0))
-                        .text_color(palette.secondary)
-                        .child(hex.clone()),
-                )
-                .when(*truncated, |this| {
-                    this.child(truncated_hint(*bytes, palette))
-                })
-                .into_any_element(),
-            PreviewPayload::Archive { format, size } => v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap(px(10.0))
-                .p(px(24.0))
-                .child(
-                    Icon::new(AppIcon::FileArchive)
-                        .size(px(40.0))
-                        .text_color(palette.secondary),
-                )
-                .child(div().text_size(px(13.0)).font_medium().child("内部压缩包"))
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(palette.tertiary)
-                        .child(format!("{}  ·  {}", format.label(), format_size(*size))),
-                )
-                .child(
-                    Button::new("preview-open-nested")
-                        .primary()
-                        .small()
-                        .label("浏览内部压缩包")
-                        .icon(Icon::new(AppIcon::FolderOpen).size(px(12.0)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_nested(tab_id, entry_path_for_action.clone(), window, cx)
-                        })),
-                )
-                .into_any_element(),
-            PreviewPayload::Unsupported { reason } => {
-                error_state(reason.clone(), palette).into_any_element()
-            }
-        };
-        body.child(animate_element(
-            !cx.reduce_motion(),
-            ElementId::Name(SharedString::from(format!(
-                "preview-content-{}",
-                self.preview.generation
-            ))),
-            Animation::new(MOTION_FADE).with_easing(ease_standard()),
-            div().size_full().child(content),
-            |this, t| this.opacity(0.5 + 0.5 * t),
-        ))
-    }
-
-    fn render_preview_empty(&self, _cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = self.palette;
-        let Some(tab) = self.active_tab() else {
-            return v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .child("没有打开的压缩包")
-                .into_any_element();
-        };
-        let archive = tab.archive();
-        let ratio = format_ratio(archive.total_size, archive.physical_size);
-        v_flex()
-            .size_full()
-            .id("preview-empty-scroll")
-            .overflow_y_scroll()
-            .items_center()
-            .justify_center()
-            .gap(px(10.0))
-            .p(px(22.0))
-            .child(
-                Icon::new(AppIcon::Archive)
-                    .size(px(44.0))
-                    .text_color(palette.secondary),
-            )
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .font_medium()
-                    .max_w(px(260.0))
-                    .truncate()
-                    .child(archive.display_name.clone()),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(palette.tertiary)
-                    .child(format!(
-                        "{} 个文件  ·  {}",
-                        format_count(archive.file_count()),
-                        format_size(archive.total_size)
-                    )),
-            )
-            .child(
-                h_flex()
-                    .gap(px(18.0))
-                    .pt(px(4.0))
-                    .child(info_stat(
-                        "格式",
-                        archive.format.label().to_string(),
-                        palette,
-                    ))
-                    .child(info_stat("压缩率", ratio, palette))
-                    .child(info_stat(
-                        "条目",
-                        format_count(archive.entries.len()),
-                        palette,
-                    )),
-            )
-            .child(
-                div()
-                    .pt(px(8.0))
-                    .text_size(px(10.5))
-                    .text_color(palette.tertiary)
-                    .text_center()
-                    .child("选择文件查看内容预览\n双击压缩包可继续浏览内部"),
-            )
-            .into_any_element()
-    }
-
-    fn render_preview_footer(
-        &self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let palette = self.palette;
-        let Some((tab_id, archive, entry)) = self.preview_selection() else {
-            return div().h(px(0.0)).into_any_element();
-        };
-        let path = entry.path.clone();
-        let encrypted = entry.encrypted;
-        v_flex()
-            .flex_shrink_0()
-            .border_t_1()
-            .border_color(palette.separator)
-            .bg(palette.hover)
-            .child(
-                v_flex()
-                    .gap(px(4.0))
-                    .px(px(12.0))
-                    .pt(px(8.0))
-                    .child(meta_row(
-                        "类型",
-                        {
-                            let visual = file_visual_for(
-                                &entry.path,
-                                entry.is_dir,
-                                palette.accent,
-                                palette.dark,
-                            );
-                            visual.label.to_string()
-                        },
-                        palette,
-                    ))
-                    .child(meta_row(
-                        "大小",
-                        if entry.is_dir {
-                            "—".to_string()
-                        } else {
-                            format_size(entry.size)
-                        },
-                        palette,
-                    ))
-                    .child(meta_row(
-                        "压缩后",
-                        if entry.is_dir {
-                            "—".to_string()
-                        } else {
-                            format_size_opt(entry.compressed_size)
-                        },
-                        palette,
-                    ))
-                    .child(meta_row("修改", format_date_full(entry.modified), palette))
-                    .when_some(entry.crc, |this, crc| {
-                        this.child(meta_row("CRC32", format!("{crc:08X}"), palette))
-                    })
-                    .when(encrypted, |this| {
-                        this.child(meta_row("状态", "已加密", palette))
-                    }),
-            )
-            .child(
-                h_flex()
-                    .gap(px(8.0))
-                    .p(px(12.0))
-                    .when(!entry.is_dir, |this| {
-                        this.child(
-                            Button::new("preview-extract")
-                                .primary()
-                                .small()
-                                .label("解压此文件")
-                                .icon(Icon::new(AppIcon::Download).size(px(12.0)))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    let _ = &archive;
-                                    this.open_extract_dialog(
-                                        tab_id,
-                                        Some(vec![path.clone()]),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            Button::new("preview-shelf")
-                                .outline()
-                                .small()
-                                .label(format!("加入{}", self.shelf_label()))
-                                .icon(Icon::new(AppIcon::Inbox).size(px(12.0)))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.add_preview_to_shelf(window, cx)
-                                })),
-                        )
-                    })
-                    .when(entry.is_archive(), |this| {
-                        this.child(
-                            icon_button("preview-inner", AppIcon::FolderOpen, "浏览内部压缩包")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.browse_folder_for_preview(window, cx)
-                                })),
-                        )
-                    }),
-            )
-            .child(div().h(px(4.0)))
-            .into_any_element()
-    }
-
     fn render_job_card(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
         let Some(job) = &self.job else {
@@ -2695,16 +1753,6 @@ impl ZipBoxApp {
                     MenuItemState::Enabled,
                     cx.listener(|this, _, window, cx| this.menu_extract(window, cx)),
                 ));
-                if self.archive_window.is_none() {
-                    items.push(context_item(
-                        "ctx-shelf",
-                        &format!("加入{}", self.shelf_label()),
-                        AppIcon::Inbox,
-                        None,
-                        MenuItemState::Enabled,
-                        cx.listener(|this, _, window, cx| this.menu_add_to_shelf(window, cx)),
-                    ));
-                }
                 if is_archive {
                     items.push(context_item(
                         "ctx-inner",
@@ -2741,33 +1789,21 @@ impl ZipBoxApp {
                     MenuItemState::Enabled,
                     cx.listener(|this, _, _window, cx| this.menu_copy_path(cx)),
                 ));
-                if self.archive_window.is_none() {
-                    items.push(context_item(
-                        "ctx-reveal",
-                        "在文件管理器中显示压缩包",
-                        AppIcon::SquareArrowOutUpRight,
-                        None,
-                        MenuItemState::Enabled,
-                        cx.listener(|this, _, _window, cx| this.menu_reveal_archive(cx)),
-                    ));
-                }
             }
             MenuKind::More => {
                 let has_tab = self.active_tab().is_some();
-                if self.archive_window.is_some() {
-                    items.push(context_item(
-                        "more-add-files",
-                        "添加文件到压缩包…",
-                        AppIcon::FolderPlus,
-                        None,
-                        MenuItemState::enabled(self.active_tab().is_some_and(|tab| tab.editable())),
-                        cx.listener(|this, _, window, cx| {
-                            this.menu = None;
-                            this.add_files_to_archive(window, cx);
-                        }),
-                    ));
-                    items.push(menu_separator(palette));
-                }
+                items.push(context_item(
+                    "more-add-files",
+                    "添加文件到压缩包…",
+                    AppIcon::FolderPlus,
+                    None,
+                    MenuItemState::enabled(self.active_tab().is_some_and(|tab| tab.editable())),
+                    cx.listener(|this, _, window, cx| {
+                        this.menu = None;
+                        this.add_files_to_archive(window, cx);
+                    }),
+                ));
+                items.push(menu_separator(palette));
                 items.push(context_item(
                     "more-extract-all",
                     "解压全部",
@@ -2807,87 +1843,6 @@ impl ZipBoxApp {
                         this.select_all(cx);
                     }),
                 ));
-                if self.archive_window.is_none() {
-                    items.push(context_item(
-                        "more-preview",
-                        if self.preview_visible() {
-                            "隐藏预览面板"
-                        } else {
-                            "显示预览面板"
-                        },
-                        AppIcon::PanelRight,
-                        Some(&primary_shortcut("P")),
-                        MenuItemState::Enabled,
-                        cx.listener(|this, _, _window, cx| {
-                            this.menu = None;
-                            this.toggle_preview(cx);
-                        }),
-                    ));
-                }
-                if self.archive_window.is_none() {
-                    items.push(context_item(
-                        "more-settings",
-                        "设置…",
-                        AppIcon::Settings,
-                        Some(&primary_shortcut(",")),
-                        MenuItemState::Enabled,
-                        cx.listener(|this, _, window, cx| {
-                            this.menu = None;
-                            this.open_settings(window, cx);
-                        }),
-                    ));
-                }
-            }
-            MenuKind::Documents => {
-                items.push(MenuRow::Decoration {
-                    height: px(24.0),
-                    element: h_flex()
-                        .h(px(24.0))
-                        .flex_shrink_0()
-                        .items_center()
-                        .px(px(13.0))
-                        .text_size(px(12.0))
-                        .text_color(palette.secondary)
-                        .child("已打开的压缩包")
-                        .into_any_element(),
-                });
-                for (index, tab) in self.tabs.iter().enumerate() {
-                    let tab_id = tab.id;
-                    let title = tab.title();
-                    let is_active = self.active == Some(index);
-                    let nested = tab.stack.len() > 1;
-                    items.push(context_item(
-                        ElementId::Name(SharedString::from(format!("doc-menu-{}", tab_id))),
-                        &title,
-                        if is_active {
-                            AppIcon::Check
-                        } else if nested {
-                            AppIcon::Layers
-                        } else {
-                            AppIcon::FileArchive
-                        },
-                        if is_active { Some("当前") } else { None },
-                        MenuItemState::Enabled,
-                        cx.listener(move |this, _, window, cx| {
-                            this.menu = None;
-                            this.set_active_tab(index, window, cx);
-                        }),
-                    ));
-                }
-                if let Some(tab_id) = self.active_tab().map(|tab| tab.id) {
-                    items.push(menu_separator(palette));
-                    items.push(context_item(
-                        "doc-close",
-                        "关闭当前压缩包",
-                        AppIcon::X,
-                        Some(&primary_shortcut("W")),
-                        MenuItemState::Enabled,
-                        cx.listener(move |this, _, window, cx| {
-                            this.menu = None;
-                            this.close_tab(tab_id, window, cx);
-                        }),
-                    ));
-                }
             }
             MenuKind::Sort => {
                 let Some(tab) = self.active_tab() else {
@@ -2919,76 +1874,6 @@ impl ZipBoxApp {
                         }),
                     ));
                 }
-            }
-            MenuKind::Shelf(id) => {
-                let Some(item) = self.shelf.get(id) else {
-                    return div().into_any_element();
-                };
-                let enabled = MenuItemState::enabled(self.job.is_none());
-                if item.is_dir {
-                    items.push(context_item(
-                        "shelf-toggle-folder",
-                        if item.expanded {
-                            "折叠文件夹"
-                        } else {
-                            "展开文件夹"
-                        },
-                        if item.expanded {
-                            AppIcon::ChevronRight
-                        } else {
-                            AppIcon::ChevronDown
-                        },
-                        None,
-                        MenuItemState::Enabled,
-                        cx.listener(move |this, _, window, cx| {
-                            this.menu = None;
-                            this.toggle_shelf_folder(id, window, cx);
-                        }),
-                    ));
-                    items.push(context_item(
-                        "shelf-create-child",
-                        "新建子文件夹",
-                        AppIcon::FolderPlus,
-                        None,
-                        enabled,
-                        cx.listener(move |this, _, window, cx| {
-                            this.open_shelf_name_dialog(
-                                ShelfNameAction::Create(Some(id)),
-                                window,
-                                cx,
-                            )
-                        }),
-                    ));
-                    items.push(context_item(
-                        "shelf-add-child",
-                        "添加文件或文件夹…",
-                        AppIcon::Plus,
-                        None,
-                        enabled,
-                        cx.listener(move |this, _, window, cx| {
-                            this.shelf_pick_files(Some(id), window, cx)
-                        }),
-                    ));
-                    items.push(menu_separator(palette));
-                }
-                items.push(context_item(
-                    "shelf-rename",
-                    "重命名",
-                    AppIcon::Pencil,
-                    Some("F2"),
-                    enabled,
-                    cx.listener(move |this, _, window, cx| {
-                        this.open_shelf_name_dialog(ShelfNameAction::Rename(id), window, cx)
-                    }),
-                ));
-                items.push(context_item(
-                    "shelf-remove",
-                    &format!("从{}移除", self.shelf_label()),
-                    AppIcon::X,
-                    None,
-                    MenuItemState::enabled(self.job.is_none()),
-                    cx.listener(|this, _, window, cx| this.remove_shelf_from_menu(window, cx)),
-                ));
             }
         }
 
@@ -3495,30 +2380,18 @@ impl ZipBoxApp {
         };
         let viewport = window.viewport_size();
         let card: AnyElement = match modal {
-            Modal::NewArchive(modal) => {
-                self.render_new_archive_modal(modal, viewport.height, window, cx)
-            }
             Modal::Extract(modal) => self.render_extract_modal(modal, viewport.height, window, cx),
             Modal::Password(modal) => {
                 self.render_password_modal(modal, viewport.height, window, cx)
             }
             Modal::Rename(modal) => self.render_rename_modal(modal, viewport.height, window, cx),
-            Modal::ShelfName(modal) => self.render_shelf_name_modal(modal, viewport.height, cx),
             Modal::Confirm(modal) => self.render_confirm_modal(modal, viewport.height, window, cx),
-            Modal::Settings => self.render_settings_modal(viewport.height, window, cx),
-            Modal::Associations(state) => {
-                self.render_associations_modal(state, viewport.height, cx)
-            }
         };
         let title = match modal {
-            Modal::NewArchive(_) => "新建压缩包",
             Modal::Extract(_) => "解压",
             Modal::Password(_) => "输入密码",
             Modal::Rename(_) => "重命名",
-            Modal::ShelfName(_) => "文件盒名称",
             Modal::Confirm(modal) => modal.title.as_str(),
-            Modal::Settings => "设置",
-            Modal::Associations(_) => "文件关联",
         };
         modal_backdrop()
             .id("modal-backdrop")
@@ -3556,479 +2429,6 @@ impl ZipBoxApp {
 }
 
 impl ZipBoxApp {
-    fn render_new_archive_modal(
-        &self,
-        modal: &NewArchiveModal,
-        viewport_h: Pixels,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let palette = self.palette;
-        let dest_value = modal.dest.read(cx).value().to_string();
-        let dest_exists = !dest_value.is_empty() && Path::new(&dest_value).exists();
-        let password_enabled = modal.format.supports_password();
-        let split_supported = modal.format.supports_split();
-
-        let body = v_flex()
-            .gap(px(16.0))
-            .pt(px(4.0))
-            .on_drop::<ExternalPaths>(cx.listener(
-                |this, paths: &ExternalPaths, window, cx| {
-                    this.add_sources_to_new_modal(paths.paths().to_vec(), window, cx);
-                },
-            ))
-            .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                style.bg(palette.accent_soft)
-            })
-            .child(
-                v_flex()
-                    .gap(px(7.0))
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(section_title("要压缩的内容", palette))
-                            .child(
-                                h_flex()
-                                    .gap(px(5.0))
-                                    .child(
-                                        Button::new("new-add-files")
-                                            .ghost()
-                                            .small()
-                                            .label("添加文件")
-                                            .icon(Icon::new(AppIcon::FilePlus).size(px(12.0)))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.pick_new_sources(false, window, cx)
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("new-add-folder")
-                                            .ghost()
-                                            .small()
-                                            .label("添加文件夹")
-                                            .icon(Icon::new(AppIcon::FolderPlus).size(px(12.0)))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.pick_new_sources(true, window, cx)
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .when(modal.sources.is_empty(), |this| {
-                        this.child(
-                            dropzone_surface(palette)
-                                .v_flex()
-                                .h(px(84.0))
-                                .w_full()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(4.0))
-                                .child(
-                                    Icon::new(AppIcon::Inbox)
-                                        .size(px(19.0))
-                                        .text_color(palette.tertiary),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .font_medium()
-                                        .text_color(palette.secondary)
-                                        .child("添加文件，或直接拖入文件"),
-                                ),
-                        )
-                    })
-                    .when(!modal.sources.is_empty(), |this| {
-                        this.child(
-                            v_flex()
-                                .id("new-sources-scroll")
-                                .gap(px(3.0))
-                                .max_h(px(128.0))
-                                .overflow_y_scroll()
-                                .children(modal.sources.iter().enumerate().map(|(index, source)| {
-                                    let name = source
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().to_string())
-                                        .unwrap_or_else(|| source.display().to_string());
-                                    let is_dir = source.is_dir();
-                                    h_flex()
-                                        .h(px(32.0))
-                                        .gap(px(7.0))
-                                        .px(px(8.0))
-                                        .rounded(px(RADIUS_CONTROL))
-                                        .bg(palette.hover)
-                                        .child(
-                                            Icon::new(if is_dir {
-                                                AppIcon::Folder
-                                            } else {
-                                                AppIcon::File
-                                            })
-                                            .size(px(13.0))
-                                            .text_color(if is_dir {
-                                                palette.accent
-                                            } else {
-                                                palette.secondary
-                                            }),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(px(11.0))
-                                                .child(name),
-                                        )
-                                        .child(
-                                            div()
-                                                .max_w(px(250.0))
-                                                .truncate()
-                                                .text_size(px(10.0))
-                                                .text_color(palette.tertiary)
-                                                .child(source.display().to_string()),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(ElementId::Name(SharedString::from(format!(
-                                                    "new-source-remove-{}",
-                                                    index
-                                                ))))
-                                                .size(px(18.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded(px(4.0))
-                                                .hover(|this| this.bg(palette.hover))
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.remove_new_source(index, window, cx)
-                                                }))
-                                                .child(
-                                                    Icon::new(AppIcon::X)
-                                                        .size(px(10.0))
-                                                        .text_color(palette.tertiary),
-                                                ),
-                                        )
-                                })),
-                        )
-                    }),
-            )
-            .child(
-                v_flex()
-                    .gap(px(6.0))
-                    .child(section_title("保存到", palette))
-                    .child(
-                        h_flex()
-                            .gap(px(6.0))
-                            .child(
-                                div().flex_1().child(
-                                    Input::new(&modal.dest)
-                                        .h(px(34.0))
-                                        .aria_label("压缩包保存位置")
-                                        .cleanable(false),
-                                ),
-                            )
-                            .child(
-                                Button::new("new-browse-dest")
-                                    .outline()
-                                    .small()
-                                    .label("浏览…")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.pick_new_dest(window, cx)
-                                    })),
-                            ),
-                    )
-                    .when(dest_exists, |this| {
-                        this.child(
-                            div()
-                                .text_size(px(10.0))
-                                .text_color(palette.warning)
-                                .child("目标文件已存在，创建时将覆盖"),
-                        )
-                    }),
-            )
-            .child(
-                h_flex()
-                    .gap(px(16.0))
-                    .items_start()
-                    .child(
-                        v_flex()
-                            .gap(px(8.0))
-                            .child(section_title("格式", palette))
-                            .child(choice_group(
-                                ChoiceGroupSpec { id: "new-format", label: "压缩格式", segment_width: 66.0 },
-                                [
-                                    ("new-fmt-zip", CreateFormat::Zip, CreateFormat::Zip.label()),
-                                    ("new-fmt-7z", CreateFormat::SevenZ, CreateFormat::SevenZ.label()),
-                                    ("new-fmt-tgz", CreateFormat::TarGz, CreateFormat::TarGz.label()),
-                                ],
-                                modal.format, palette,
-                                cx.listener(|this, format: &CreateFormat, window, cx| {
-                                    this.set_new_archive_format(*format, window, cx)
-                                }),
-                                window, cx,
-                            )),
-                    )
-                    .child(
-                        v_flex()
-                            .gap(px(8.0))
-                            .child(section_title("压缩级别", palette))
-                            .child(choice_group(
-                                ChoiceGroupSpec { id: "new-level", label: "压缩级别", segment_width: 64.0 },
-                                [
-                                    ("level-store", CompressionLevel::Store, CompressionLevel::Store.label()),
-                                    ("level-fast", CompressionLevel::Fast, CompressionLevel::Fast.label()),
-                                    ("level-normal", CompressionLevel::Normal, CompressionLevel::Normal.label()),
-                                    ("level-ultra", CompressionLevel::Ultra, CompressionLevel::Ultra.label()),
-                                ],
-                                modal.level, palette,
-                                cx.listener(|this, level: &CompressionLevel, _, cx| {
-                                    if let Some(Modal::NewArchive(modal)) = &mut this.modal {
-                                        modal.level = *level;
-                                        modal.error = None;
-                                    }
-                                    cx.notify();
-                                }),
-                                window, cx,
-                            )),
-                    ),
-            )
-            .when(modal.format == CreateFormat::Zip, |this| {
-                this.child(
-                    v_flex()
-                        .gap(px(8.0))
-                        .child(section_title("ZIP 压缩方法", palette))
-                        .child(choice_group(
-                            ChoiceGroupSpec { id: "new-method", label: "ZIP 压缩方法", segment_width: 92.0 },
-                            [
-                                ("method-deflate", ZipMethod::Deflate, ZipMethod::Deflate.label()),
-                                ("method-store", ZipMethod::Store, ZipMethod::Store.label()),
-                                ("method-zstd", ZipMethod::Zstd, ZipMethod::Zstd.label()),
-                            ],
-                            modal.method, palette,
-                            cx.listener(|this, method: &ZipMethod, _, cx| {
-                                if let Some(Modal::NewArchive(modal)) = &mut this.modal {
-                                    modal.method = *method;
-                                    modal.error = None;
-                                }
-                                cx.notify();
-                            }),
-                            window, cx,
-                        )),
-                )
-            })
-            .when(password_enabled, |this| {
-                this.child(
-                    v_flex()
-                        .gap(px(6.0))
-                        .child(section_title("加密", palette))
-                        .child(
-                            h_flex()
-                                .gap(px(7.0))
-                                .child(
-                                    div().flex_1().child(
-                                        Input::new(&modal.password)
-                                            .h(px(34.0))
-                                            .aria_label("密码（可选）")
-                                            .mask_toggle(),
-                                    ),
-                                )
-                                .child(
-                                    div().flex_1().child(
-                                        Input::new(&modal.password_confirm)
-                                            .h(px(34.0))
-                                            .aria_label("确认密码")
-                                            .mask_toggle(),
-                                    ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .text_color(palette.tertiary)
-                                .child(if modal.format == CreateFormat::Zip {
-                                    "ZIP 使用 AES-256。Windows 资源管理器可能无法打开加密 ZIP，建议使用 7-Zip / WinRAR / Keka。"
-                                } else {
-                                    "7Z 使用 AES-256 并加密文件名，兼容 7-Zip / WinRAR。"
-                                }),
-                        ),
-                )
-            })
-            .when(split_supported, |this| {
-                this.child(
-                    v_flex()
-                        .gap(px(7.0))
-                        .rounded(px(RADIUS_CONTROL))
-                        .bg(palette.hover)
-                        .p(px(10.0))
-                        .child(toggle_row(
-                            "split-toggle",
-                            "创建分卷压缩包",
-                            "拆分为 .001 / .002 分卷，适合网盘与 U 盘",
-                            modal.split_enabled,
-                            palette,
-                            cx.listener(|this, enabled: &bool, _window, cx| {
-                                if let Some(Modal::NewArchive(modal)) = &mut this.modal {
-                                    modal.split_enabled = *enabled;
-                                    modal.error = None;
-                                }
-                                cx.notify();
-                            }),
-                        ))
-                        .when(modal.split_enabled, |this| {
-                            this.child(
-                                h_flex()
-                                    .gap(px(8.0))
-                                    .items_center()
-                                    .child(choice_group(
-                                        ChoiceGroupSpec { id: "split-size", label: "分卷大小", segment_width: 76.0 },
-                                        [
-                                            ("split-100", 0_usize, "100 MB"),
-                                            ("split-700", 1, "700 MB"),
-                                            ("split-1g", 2, "1 GB"),
-                                            ("split-custom", 3, "自定义"),
-                                        ],
-                                        modal.split_preset, palette,
-                                        cx.listener(|this, preset: &usize, _, cx| {
-                                            if let Some(Modal::NewArchive(modal)) = &mut this.modal {
-                                                modal.split_preset = *preset;
-                                                modal.error = None;
-                                            }
-                                            cx.notify();
-                                        }),
-                                        window, cx,
-                                    ))
-                                    .when(modal.split_preset == 3, |this| {
-                                        this.child(
-                                            div().w(px(104.0)).child(
-                                                Input::new(&modal.split_custom)
-                                                    .h(px(32.0))
-                                                    .aria_label("自定义分卷大小（MB）")
-                                                    .cleanable(false),
-                                            ),
-                                        )
-                                    }),
-                            )
-                        })
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .text_color(palette.tertiary)
-                                .child("ZIP / 7Z 分卷均兼容 7-Zip；7Z 分卷同时兼容 WinRAR。"),
-                        ),
-                )
-            })
-            .child(
-                v_flex()
-                    .gap(px(3.0))
-                    .child(section_title("选项", palette))
-                    .child(toggle_row(
-                        "opt-hidden",
-                        "包含隐藏文件",
-                        "包括以点开头的文件和文件夹",
-                        modal.include_hidden,
-                        palette,
-                        cx.listener(|this, enabled: &bool, _window, cx| {
-                            if let Some(Modal::NewArchive(modal)) = &mut this.modal {
-                                modal.include_hidden = *enabled;
-                            }
-                            cx.notify();
-                        }),
-                    ))
-                    .child(toggle_row(
-                        "opt-junk",
-                        "排除系统垃圾文件",
-                        "忽略 .DS_Store、Thumbs.db、__MACOSX",
-                        modal.exclude_junk,
-                        palette,
-                        cx.listener(|this, enabled: &bool, _window, cx| {
-                            if let Some(Modal::NewArchive(modal)) = &mut this.modal {
-                                modal.exclude_junk = *enabled;
-                            }
-                            cx.notify();
-                        }),
-                    ))
-                    .child(toggle_row(
-                        "opt-open-after",
-                        "创建后打开",
-                        "完成压缩后在新标签页中浏览",
-                        modal.open_after,
-                        palette,
-                        cx.listener(|this, enabled: &bool, _window, cx| {
-                            if let Some(Modal::NewArchive(modal)) = &mut this.modal {
-                                modal.open_after = *enabled;
-                            }
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .when_some(modal.error.clone(), |this, error| {
-                this.child(
-                    h_flex()
-                        .gap(px(6.0))
-                        .items_center()
-                        .child(
-                            Icon::new(AppIcon::CircleAlert)
-                                .size(px(12.0))
-                                .text_color(palette.danger),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(palette.danger)
-                                .child(error),
-                        ),
-                )
-            });
-
-        let footer =
-            h_flex()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(palette.tertiary)
-                        .child(if password_enabled {
-                            "AES-256 · 跨平台"
-                        } else {
-                            "TAR.GZ · 通用 Linux 格式"
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .gap(px(7.0))
-                        .child(Button::new("new-cancel").outline().label("取消").on_click(
-                            cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
-                        ))
-                        .child(
-                            Button::new("new-create")
-                                .primary()
-                                .label(if dest_exists {
-                                    "覆盖并创建"
-                                } else {
-                                    "创建压缩包"
-                                })
-                                .icon(Icon::new(AppIcon::Archive).size(px(14.0)))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.submit_new_archive(window, cx)
-                                })),
-                        ),
-                );
-        modal_shell(
-            palette,
-            !cx.reduce_motion(),
-            viewport_h,
-            DialogSpec {
-                width: 620.0,
-                title: "新建压缩包",
-                subtitle: Some("支持 ZIP、7Z 与 TAR.GZ".to_string()),
-            },
-            body,
-            footer,
-            cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
-        )
-        .into_any_element()
-    }
-
     fn render_extract_modal(
         &self,
         modal: &ExtractModal,
@@ -4481,138 +2881,58 @@ impl ZipBoxApp {
                     .child(section_title("交互", palette))
                     .child(toggle_row(
                         "setting-hover",
-                        if self.configuration.is_some() {
-                            "默认悬浮预览"
-                        } else {
-                            "悬浮预览"
-                        },
-                        if self.configuration.is_some() {
-                            "新打开的压缩包窗口使用此默认值"
-                        } else {
-                            "鼠标停留时显示文件预览"
-                        },
+                        "默认悬浮预览",
+                        "新打开的压缩包窗口使用此默认值",
                         self.hover_preview_enabled(),
                         palette,
                         cx.listener(|this, enabled: &bool, _window, cx| {
                             this.set_hover_preview(*enabled, cx);
                         }),
-                    ))
-                    .when(!self.uses_viewer_preferences(), |this| {
-                        this.child(div().h(px(1.0)).bg(palette.separator))
-                            .child(toggle_row(
-                                "setting-preview-pane",
-                                "显示预览侧栏",
-                                "在右侧显示所选文件的内容",
-                                self.preview_visible(),
-                                palette,
-                                cx.listener(|this, _, _window, cx| this.toggle_preview(cx)),
-                            ))
-                    }),
+                    )),
             )
-            .when(self.configuration.is_none(), |this| {
-                this.child(
-                    v_flex()
-                        .gap(px(8.0))
-                        .child(section_title("文件关联", palette))
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_size(px(12.0))
-                                        .text_color(palette.secondary)
-                                        .child("配置压缩包的默认打开方式"),
-                                )
-                                .child(
-                                    Button::new("setting-associations")
-                                        .outline()
-                                        .small()
-                                        .label("管理关联格式")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_associations(window, cx)
-                                        })),
-                                ),
-                        ),
-                )
-            })
             .child(
                 v_flex()
                     .gap(px(6.0))
                     .child(section_title("关于", palette))
                     .child(
-                    v_flex()
-                        .gap(px(8.0))
-                        .child(
-                            h_flex()
-                                .gap(px(8.0))
-                                .items_center()
-                                .child(
-                                    Icon::new(AppIcon::Archive)
-                                        .size(px(24.0))
-                                        .text_color(palette.secondary),
-                                )
-                                .child(
-                                    v_flex()
-                                        .gap(px(0.5))
-                                        .child(
-                                            div().text_size(px(12.5)).font_medium().child(format!(
-                                                "ZipBox {}",
-                                                env!("CARGO_PKG_VERSION")
-                                            )),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.0))
-                                                .text_color(palette.tertiary)
-                                                .child("GPUI · Rust · 跨平台压缩管理器"),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .pt(px(3.0))
-                                .text_size(px(10.0))
-                                .line_height(px(15.0))
-                                .text_color(palette.secondary)
-                                .child(format!(
-                                    "支持浏览与解压 {}\n可创建 ZIP / 7Z，支持 AES-256 加密与分卷。",
-                                    supported_formats_text()
-                                )),
-                        ),
-                ),
+                        v_flex()
+                            .gap(px(8.0))
+                            .child(
+                                h_flex()
+                                    .gap(px(8.0))
+                                    .items_center()
+                                    .child(
+                                        Icon::new(AppIcon::Archive)
+                                            .size(px(24.0))
+                                            .text_color(palette.secondary),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .gap(px(0.5))
+                                            .child(div().text_size(px(12.5)).font_medium().child(
+                                                format!("ZipBox {}", env!("CARGO_PKG_VERSION")),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(palette.tertiary)
+                                                    .child("GPUI · Rust · 跨平台压缩管理器"),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .pt(px(3.0))
+                                    .text_size(px(10.0))
+                                    .line_height(px(15.0))
+                                    .text_color(palette.secondary)
+                                    .child(format!(
+                                        "支持浏览、解压与编辑 {}\n支持加密与分卷压缩包。",
+                                        supported_formats_text()
+                                    )),
+                            ),
+                    ),
             );
         body.into_any_element()
-    }
-
-    fn render_settings_modal(
-        &self,
-        viewport_h: Pixels,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let palette = self.palette;
-        let body = self.render_settings_content(window, cx);
-        let footer = h_flex().w_full().justify_end().child(
-            Button::new("settings-done")
-                .primary()
-                .label("完成")
-                .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
-        );
-        modal_shell(
-            palette,
-            !cx.reduce_motion(),
-            viewport_h,
-            DialogSpec {
-                width: 560.0,
-                title: "设置",
-                subtitle: None,
-            },
-            body,
-            footer,
-            cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
-        )
-        .into_any_element()
     }
 }

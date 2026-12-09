@@ -17,7 +17,6 @@ use gpui_kit::*;
 
 use crate::theme::Palette;
 pub(super) use crate::theme::{RADIUS_CONTROL, RADIUS_INNER, RADIUS_POPOVER, RADIUS_SURFACE};
-use crate::util::format_size;
 
 pub(super) fn tabular_numbers() -> FontFeatures {
     static FEATURES: LazyLock<FontFeatures> =
@@ -28,7 +27,6 @@ pub(super) fn tabular_numbers() -> FontFeatures {
 pub(super) const MOTION_FADE: Duration = Duration::from_millis(120);
 pub(super) const MOTION_FAST: Duration = Duration::from_millis(160);
 pub(super) const MOTION_STANDARD: Duration = Duration::from_millis(240);
-pub(super) const MOTION_ENTER: Duration = Duration::from_millis(280);
 
 pub(super) fn ease_enter() -> impl Fn(f32) -> f32 {
     cubic_bezier(0.16, 1.0, 0.3, 1.0)
@@ -55,24 +53,6 @@ where
     } else {
         element.into_any_element()
     }
-}
-
-pub(super) fn card_base(palette: Palette) -> Div {
-    div()
-        .rounded(px(RADIUS_SURFACE))
-        .bg(palette.panel)
-        .border_1()
-        .border_color(palette.border)
-        .overflow_hidden()
-}
-
-pub(super) fn dropzone_surface(palette: Palette) -> Div {
-    div()
-        .rounded(px(RADIUS_INNER))
-        .bg(palette.hover)
-        .border_1()
-        .border_dashed()
-        .border_color(palette.border)
 }
 
 pub(super) fn popover_surface(palette: Palette) -> Div {
@@ -119,20 +99,6 @@ pub(super) fn section_title(text: &str, palette: Palette) -> impl IntoElement {
         .font_medium()
         .text_color(palette.text)
         .child(text.to_string())
-}
-
-pub(super) fn tiny_pill(label: &str, bg: Hsla, fg: Hsla) -> impl IntoElement {
-    div()
-        .h(px(19.0))
-        .px(px(7.0))
-        .flex()
-        .items_center()
-        .rounded(px(5.0))
-        .bg(bg)
-        .text_color(fg)
-        .text_size(px(11.0))
-        .font_medium()
-        .child(label.to_string())
 }
 
 pub(super) struct ChoiceGroupSpec {
@@ -276,33 +242,6 @@ pub(super) fn toggle_row(
         )
 }
 
-pub(super) fn meta_row(
-    label: &str,
-    value: impl Into<SharedString>,
-    palette: Palette,
-) -> impl IntoElement {
-    let value: SharedString = value.into();
-    h_flex()
-        .w_full()
-        .justify_between()
-        .gap_3()
-        .text_size(px(12.0))
-        .font_features(tabular_numbers())
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_color(palette.tertiary)
-                .child(label.to_string()),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_color(palette.secondary)
-                .child(value),
-        )
-}
-
 pub(super) fn modal_backdrop() -> Div {
     div()
         .absolute()
@@ -403,24 +342,6 @@ pub(super) fn modal_shell(
     )
 }
 
-pub(super) fn info_stat(label: &str, value: String, palette: Palette) -> impl IntoElement {
-    v_flex()
-        .gap(px(1.0))
-        .child(
-            div()
-                .text_size(px(10.0))
-                .text_color(palette.tertiary)
-                .child(label.to_string()),
-        )
-        .child(
-            div()
-                .text_size(px(11.5))
-                .font_medium()
-                .text_color(palette.text)
-                .child(value),
-        )
-}
-
 pub(super) fn error_state(message: String, palette: Palette) -> impl IntoElement {
     v_flex()
         .size_full()
@@ -440,44 +361,6 @@ pub(super) fn error_state(message: String, palette: Palette) -> impl IntoElement
                 .text_center()
                 .child(message),
         )
-}
-
-pub(super) fn text_preview(
-    content: &str,
-    truncated: bool,
-    bytes: u64,
-    large: bool,
-    palette: Palette,
-    mono_font: SharedString,
-) -> AnyElement {
-    v_flex()
-        .id(if large {
-            "quicklook-preview"
-        } else {
-            "text-preview"
-        })
-        .size_full()
-        .overflow_y_scroll()
-        .p(if large { px(24.0) } else { px(12.0) })
-        .gap(px(4.0))
-        .child(
-            div()
-                .font_family(mono_font)
-                .text_size(if large { px(13.0) } else { px(12.0) })
-                .line_height(if large { px(20.0) } else { px(17.0) })
-                .text_color(palette.text)
-                .child(content.to_string()),
-        )
-        .when(truncated, |this| this.child(truncated_hint(bytes, palette)))
-        .into_any_element()
-}
-
-pub(super) fn truncated_hint(bytes: u64, palette: Palette) -> impl IntoElement {
-    div()
-        .pt(px(5.0))
-        .text_size(px(10.0))
-        .text_color(palette.tertiary)
-        .child(format!("预览已截断 · 完整文件 {}", format_size(bytes)))
 }
 
 type MenuClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;

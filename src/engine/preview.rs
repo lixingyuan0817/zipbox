@@ -67,7 +67,9 @@ pub enum PreviewPayload {
     },
     Binary {
         hex: String,
+        #[allow(dead_code)]
         bytes: u64,
+        #[allow(dead_code)]
         truncated: bool,
     },
     Archive {

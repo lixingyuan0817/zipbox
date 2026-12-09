@@ -13,10 +13,9 @@ ZipBox 是一个基于 **GPUI**（Zed 出品的 GPU 加速 Rust UI 框架）构�
 | 压缩 tar | TAR.GZ、TAR.BZ2、TAR.XZ、TAR.ZST |
 | 镜像 / 安装包 | ISO、CAB、XAR |
 
-**创建 / 编辑**
+**编辑**
 
-- 创建：ZIP、7Z、TAR.GZ
-- 编辑：ZIP（增删改重命名、加密）
+- ZIP：增删改重命名、加密（AES-256）与分卷
 
 ## 技术栈
 
@@ -42,7 +41,7 @@ cargo build --release
 ```
 src/main.rs        入口、窗口与菜单初始化
 src/app.rs         应用状态、业务动作、窗口菜单逻辑
-src/ui.rs          视图渲染（标题栏、列表、预览、弹窗等）
+src/ui.rs          视图渲染（配置页、归档列表、框选、弹窗等）
 src/engine/        各归档格式的读取 / 解压 / 创建 / 编辑引擎
 src/theme.rs       配色与主题
 src/settings.rs    设置持久化

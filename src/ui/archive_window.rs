@@ -205,7 +205,6 @@ impl ZipBoxApp {
                 tab.preview_path = None;
             }
         }
-        self.refresh_preview(cx);
         cx.notify();
         true
     }

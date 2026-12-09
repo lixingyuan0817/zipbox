@@ -165,43 +165,4 @@ impl ZipBoxApp {
             );
         body.into_any_element()
     }
-
-    pub(super) fn render_associations_modal(
-        &self,
-        state: &AssociationState,
-        viewport_h: Pixels,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let palette = self.palette;
-        let body = self.render_associations_content(state, cx);
-        let footer = h_flex()
-            .w_full()
-            .justify_between()
-            .child(
-                Button::new("association-back")
-                    .ghost()
-                    .label("返回设置")
-                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
-            )
-            .child(
-                Button::new("association-done")
-                    .primary()
-                    .label("完成")
-                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
-            );
-        modal_shell(
-            palette,
-            !cx.reduce_motion(),
-            viewport_h,
-            DialogSpec {
-                width: 620.0,
-                title: "文件关联",
-                subtitle: None,
-            },
-            body,
-            footer,
-            cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
-        )
-        .into_any_element()
-    }
 }

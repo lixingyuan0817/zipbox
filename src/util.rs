@@ -81,17 +81,9 @@ pub fn format_date(timestamp: Option<i64>) -> String {
     }
 }
 
-pub fn format_date_full(timestamp: Option<i64>) -> String {
-    timestamp
-        .and_then(|ts| Local.timestamp_opt(ts, 0).single())
-        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
-        .unwrap_or_else(|| "—".to_string())
-}
-
 pub struct FileVisual {
     pub icon: IconName,
     pub color: Hsla,
-    pub label: &'static str,
 }
 
 pub fn file_visual_for(path: &str, is_dir: bool, accent: Hsla, dark: bool) -> FileVisual {
@@ -99,7 +91,6 @@ pub fn file_visual_for(path: &str, is_dir: bool, accent: Hsla, dark: bool) -> Fi
         return FileVisual {
             icon: IconName::Folder,
             color: accent,
-            label: "文件夹",
         };
     }
     let ext = path
@@ -109,41 +100,31 @@ pub fn file_visual_for(path: &str, is_dir: bool, accent: Hsla, dark: bool) -> Fi
         .to_ascii_lowercase();
     let system = crate::theme::SystemColors::new(dark);
     let neutral = color(if dark { 0xA3A3A3 } else { 0x737373 }, 1.0);
-    let (icon, tint, label) = match ext.as_str() {
+    let (icon, tint) = match ext.as_str() {
         "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "zst" | "tgz" | "tbz2" | "txz"
         | "tzst" | "jar" | "apk" | "epub" | "cbz" | "zipx" | "xar" | "pkg" | "iso" | "cab" => {
-            (IconName::FileArchive, system.yellow, "压缩包")
+            (IconName::FileArchive, system.yellow)
         }
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "svg"
-        | "avif" | "heic" => (IconName::FileImage, system.blue, "图像"),
-        "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" => {
-            (IconName::FileVideoCamera, system.blue, "视频")
-        }
-        "mp3" | "wav" | "flac" | "aac" | "m4a" | "ogg" => {
-            (IconName::FileMusic, system.blue, "音频")
-        }
+        | "avif" | "heic" => (IconName::FileImage, system.blue),
+        "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" => (IconName::FileVideoCamera, system.blue),
+        "mp3" | "wav" | "flac" | "aac" | "m4a" | "ogg" => (IconName::FileMusic, system.blue),
         "rs" | "py" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "go" | "java" | "kt"
         | "swift" | "c" | "h" | "cc" | "cpp" | "hpp" | "cs" | "rb" | "php" | "sh" | "zsh"
         | "bash" | "sql" | "html" | "css" | "scss" | "less" | "vue" | "svelte" => {
-            (IconName::FileCode, system.blue, "代码")
+            (IconName::FileCode, system.blue)
         }
         "json" | "jsonc" | "xml" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "plist"
-        | "lock" => (IconName::FileBraces, system.blue, "配置"),
-        "csv" | "tsv" | "xls" | "xlsx" | "numbers" => {
-            (IconName::FileSpreadsheet, system.green, "表格")
-        }
-        "pdf" => (IconName::FileText, system.red, "PDF"),
-        "md" | "markdown" | "txt" | "log" | "rtf" => (IconName::FileText, neutral, "文本"),
-        "doc" | "docx" | "pages" => (IconName::FileText, system.blue, "文稿"),
-        "ppt" | "pptx" | "key" => (IconName::FileText, system.yellow, "演示文稿"),
-        "dmg" | "exe" | "msi" | "deb" | "rpm" => (IconName::FileBox, neutral, "安装包"),
-        _ => (IconName::File, neutral, "文件"),
+        | "lock" => (IconName::FileBraces, system.blue),
+        "csv" | "tsv" | "xls" | "xlsx" | "numbers" => (IconName::FileSpreadsheet, system.green),
+        "pdf" => (IconName::FileText, system.red),
+        "md" | "markdown" | "txt" | "log" | "rtf" => (IconName::FileText, neutral),
+        "doc" | "docx" | "pages" => (IconName::FileText, system.blue),
+        "ppt" | "pptx" | "key" => (IconName::FileText, system.yellow),
+        "dmg" | "exe" | "msi" | "deb" | "rpm" => (IconName::FileBox, neutral),
+        _ => (IconName::File, neutral),
     };
-    FileVisual {
-        icon,
-        color: tint,
-        label,
-    }
+    FileVisual { icon, color: tint }
 }
 
 pub fn archive_stem(path: &Path) -> String {
@@ -182,53 +163,6 @@ pub fn unique_dir(path: &Path) -> PathBuf {
         }
     }
     parent.join(format!("{stem}-copy"))
-}
-
-pub fn unique_file(path: &Path) -> PathBuf {
-    if !path.exists() {
-        return path.to_path_buf();
-    }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = path
-        .file_stem()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "Archive".to_string());
-    let ext = path
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
-    for n in 2..10_000 {
-        let candidate = parent.join(format!("{stem} ({n}){ext}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    parent.join(format!("{stem}-copy{ext}"))
-}
-
-pub fn default_archive_dest(sources: &[PathBuf], extension: &str) -> PathBuf {
-    let Some(first) = sources.first() else {
-        return Path::new("Archive.zip").to_path_buf();
-    };
-    let parent = first.parent().unwrap_or_else(|| Path::new("."));
-    let mut stem = if first.is_dir() {
-        first
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Archive".to_string())
-    } else {
-        archive_stem(first)
-    };
-    if stem.is_empty() {
-        stem = "Archive".to_string();
-    }
-    unique_file(&parent.join(format!("{stem}.{extension}")))
-}
-
-pub fn replace_extension(path: &Path, extension: &str) -> PathBuf {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = archive_stem(path);
-    parent.join(format!("{stem}.{extension}"))
 }
 
 pub fn glob_or_contains(haystack: &str, query: &str) -> bool {
@@ -320,87 +254,4 @@ pub fn cache_safe_name(name: &str) -> String {
 
 pub fn supported_formats_text() -> &'static str {
     "ZIP · 7Z · RAR · ISO · CAB · XAR/PKG · TAR · GZ · BZ2 · XZ · ZST"
-}
-
-pub(crate) fn copyable_entry(metadata: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
-        }
-    }
-    !metadata.file_type().is_symlink() && (metadata.is_file() || metadata.is_dir())
-}
-
-pub fn copy_recursive(
-    src: &Path,
-    dest: &Path,
-    progress: &mut dyn FnMut(u64),
-    cancel: &std::sync::atomic::AtomicBool,
-) -> std::io::Result<()> {
-    use std::sync::atomic::Ordering;
-    if cancel.load(Ordering::Relaxed) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Interrupted,
-            "cancelled",
-        ));
-    }
-    let meta = std::fs::symlink_metadata(src)?;
-    if !copyable_entry(&meta) {
-        return Ok(());
-    }
-    if meta.is_dir() {
-        std::fs::create_dir_all(dest)?;
-        for entry in std::fs::read_dir(src)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            copy_recursive(&entry.path(), &dest.join(name), progress, cancel)?;
-        }
-    } else {
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut input = std::fs::File::open(src)?;
-        let mut output = std::fs::File::create(dest)?;
-        let mut buffer = [0u8; 128 * 1024];
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "cancelled",
-                ));
-            }
-            let n = std::io::Read::read(&mut input, &mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            std::io::Write::write_all(&mut output, &buffer[..n])?;
-            progress(n as u64);
-        }
-    }
-    Ok(())
-}
-
-pub fn path_size(path: &Path) -> u64 {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if !copyable_entry(&meta) {
-        return 0;
-    }
-    if meta.is_file() {
-        return meta.len();
-    }
-    if !meta.is_dir() {
-        return 0;
-    }
-    let mut total = 0u64;
-    if let Ok(entries) = std::fs::read_dir(path) {
-        for entry in entries.flatten() {
-            total = total.saturating_add(path_size(&entry.path()));
-        }
-    }
-    total
 }

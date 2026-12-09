@@ -166,6 +166,7 @@ pub struct ArchiveEntry {
     pub size: u64,
     pub compressed_size: Option<u64>,
     pub modified: Option<i64>,
+    #[allow(dead_code)]
     pub crc: Option<u32>,
     pub encrypted: bool,
     pub is_symlink: bool,
@@ -217,6 +218,7 @@ pub struct OpenedArchive {
     pub display_name: String,
     pub entries: Vec<ArchiveEntry>,
     pub encrypted: bool,
+    #[allow(dead_code)]
     pub encrypted_headers: bool,
     pub is_split: bool,
     pub physical_size: u64,
