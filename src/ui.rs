@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::assets::IconName as AppIcon;
+use gpui_kit::base::animation::cubic_bezier;
+use gpui_kit::base::spring;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
@@ -33,6 +35,41 @@ const WINDOW_CAPSULE_HEIGHT: f32 = 32.0;
 const SIDEBAR_WIDTH: f32 = 228.0;
 const PREVIEW_WIDTH: f32 = 324.0;
 
+const RADIUS_SURFACE: f32 = 12.0;
+const RADIUS_POPOVER: f32 = 10.0;
+
+const MOTION_FADE: Duration = Duration::from_millis(120);
+const MOTION_FAST: Duration = Duration::from_millis(160);
+const MOTION_STANDARD: Duration = Duration::from_millis(240);
+const MOTION_ENTER: Duration = Duration::from_millis(280);
+
+fn ease_enter() -> impl Fn(f32) -> f32 {
+    cubic_bezier(0.16, 1.0, 0.3, 1.0)
+}
+
+fn ease_standard() -> impl Fn(f32) -> f32 {
+    cubic_bezier(0.4, 0.0, 0.2, 1.0)
+}
+
+fn animate_element<E>(
+    animate: bool,
+    id: impl Into<ElementId>,
+    animation: Animation,
+    element: E,
+    animator: impl Fn(E, f32) -> E + 'static,
+) -> AnyElement
+where
+    E: IntoElement + 'static,
+{
+    if animate {
+        element
+            .with_animation(id, animation, animator)
+            .into_any_element()
+    } else {
+        element.into_any_element()
+    }
+}
+
 pub(crate) fn pointer_over_window_controls(window: &Window) -> bool {
     let position = window.mouse_position();
     let window_width = window.viewport_size().width;
@@ -46,7 +83,7 @@ pub(crate) fn pointer_over_window_controls(window: &Window) -> bool {
 
 fn card_base(palette: Palette) -> Div {
     div()
-        .rounded(px(6.0))
+        .rounded(px(RADIUS_SURFACE))
         .bg(palette.panel)
         .border_1()
         .border_color(palette.border)
@@ -55,7 +92,7 @@ fn card_base(palette: Palette) -> Div {
 
 fn inner_card(palette: Palette) -> Div {
     div()
-        .rounded(px(6.0))
+        .rounded(px(8.0))
         .bg(palette.card)
         .border_1()
         .border_color(palette.border)
@@ -136,15 +173,39 @@ fn chip(
                 this.bg(palette.selected)
             }
         })
+        .active(move |this| {
+            if selected {
+                this.bg(palette.control_active)
+            } else {
+                this.bg(palette.selected).opacity(0.9)
+            }
+        })
         .on_click(on_click)
         .child(label)
 }
 
+fn switch_thumb_x(
+    window: &mut Window,
+    cx: &mut App,
+    id: &'static str,
+    enabled: bool,
+) -> Pixels {
+    let policy = cx.theme().motion_tokens().spring_control;
+    spring(
+        (id, "thumb"),
+        if enabled { px(16.0) } else { px(0.0) },
+        policy,
+        window,
+        cx,
+    )
+}
+
 fn switch_control(
-    id: impl Into<ElementId>,
+    id: &'static str,
     enabled: bool,
     label: &str,
     palette: Palette,
+    thumb_x: Pixels,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     h_flex()
@@ -164,13 +225,13 @@ fn switch_control(
         } else {
             color(if palette.dark { 0xFFFFFF } else { 0x000000 }, 0.20)
         })
-        .hover(|this| this.opacity(0.9))
+        .hover(|this| this.opacity(0.92))
+        .active(|this| this.opacity(0.84))
         .cursor_pointer()
-        .justify_end()
-        .when(!enabled, |this| this.justify_start())
         .on_click(on_click)
         .child(
             div()
+                .ml(thumb_x)
                 .size(px(18.0))
                 .rounded(px(9.0))
                 .bg(color(0xFFFFFF, 1.0)),
@@ -178,6 +239,7 @@ fn switch_control(
 }
 
 fn toggle_row(
+    thumb_x: Pixels,
     id: &'static str,
     title: &str,
     description: &str,
@@ -209,7 +271,7 @@ fn toggle_row(
                         .child(description.to_string()),
                 ),
         )
-        .child(switch_control(id, enabled, title, palette, on_click))
+        .child(switch_control(id, enabled, title, palette, thumb_x, on_click))
 }
 
 fn meta_row(label: &str, value: impl Into<SharedString>, palette: Palette) -> impl IntoElement {
@@ -245,6 +307,7 @@ fn modal_backdrop() -> Div {
 
 fn modal_shell(
     palette: Palette,
+    animate: bool,
     width: f32,
     viewport_h: Pixels,
     title: &str,
@@ -252,22 +315,18 @@ fn modal_shell(
     body: impl IntoElement,
     footer: impl IntoElement,
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> AnyElement {
     let max_h = (viewport_h - px(76.0)).max(px(300.0));
-    v_flex()
+    let shell = v_flex()
         .w(px(width))
         .max_h(max_h)
-        .rounded(px(10.0))
+        .rounded(px(RADIUS_SURFACE))
         .bg(color(if palette.dark { 0x1B1C22 } else { 0xFFFFFF }, 0.97))
         .border_1()
         .border_color(palette.border)
+        .shadow_lg()
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .with_animation(
-            "modal-shell",
-            Animation::new(Duration::from_millis(170)).with_easing(ease_out_quint()),
-            |this, progress| this.opacity(progress).mt(px(8.0) * (1.0 - progress)),
-        )
         .child(
             v_flex()
                 .gap(px(3.0))
@@ -297,6 +356,7 @@ fn modal_shell(
                                 .justify_center()
                                 .rounded(px(6.0))
                                 .hover(|this| this.bg(palette.hover))
+                                .active(|this| this.bg(palette.selected))
                                 .cursor_pointer()
                                 .on_click(on_close)
                                 .child(
@@ -337,7 +397,14 @@ fn modal_shell(
                 .border_color(palette.separator)
                 .bg(color(if palette.dark { 0x000000 } else { 0xFFFFFF }, 0.10))
                 .child(footer),
-        )
+        );
+    animate_element(
+        animate,
+        "modal-shell",
+        Animation::new(MOTION_STANDARD).with_easing(ease_enter()),
+        shell,
+        |this, progress| this.opacity(progress).mt(px(10.0) * (1.0 - progress)),
+    )
 }
 
 impl Render for ZipBoxApp {
@@ -561,6 +628,7 @@ impl ZipBoxApp {
                         .justify_center()
                         .rounded(px(5.0))
                         .hover(|this| this.bg(palette.hover))
+                        .active(|this| this.bg(palette.selected))
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
@@ -598,19 +666,31 @@ impl ZipBoxApp {
                     .gap(px(6.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div().w(px(250.0)).flex_shrink_0().child(
-                            Input::new(&self.search_input)
-                                .h(px(28.0))
-                                .cleanable(true)
-                                .disabled(self.active_tab().is_none())
-                                .prefix(
-                                    Icon::new(AppIcon::Search)
-                                        .size(px(13.0))
-                                        .text_color(palette.tertiary),
+                    .when(has_docs, |this| {
+                        let search = div()
+                            .w(px(250.0))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child(
+                                div().w(px(250.0)).child(
+                                    Input::new(&self.search_input)
+                                        .h(px(28.0))
+                                        .cleanable(true)
+                                        .prefix(
+                                            Icon::new(AppIcon::Search)
+                                                .size(px(13.0))
+                                                .text_color(palette.tertiary),
+                                        ),
                                 ),
-                        ),
-                    )
+                            );
+                        this.child(animate_element(
+                            !cx.reduce_motion(),
+                            "title-search",
+                            Animation::new(MOTION_FAST).with_easing(ease_enter()),
+                            search,
+                            |this, t| this.w(px(250.0 * t)).opacity(t),
+                        ))
+                    })
                     .child(
                         Button::new("title-open")
                             .ghost()
@@ -655,6 +735,7 @@ impl ZipBoxApp {
                     .rounded(px(13.0))
                     .bg(color(0xFF5F57, 1.0))
                     .hover(|this| this.opacity(0.82))
+                    .active(|this| this.opacity(0.66))
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_hover(cx.listener(|this, hovered, window, cx| {
@@ -741,6 +822,7 @@ impl ZipBoxApp {
                     .rounded(px(13.0))
                     .bg(color(0xFEBC2E, 1.0))
                     .hover(|this| this.opacity(0.82))
+                    .active(|this| this.opacity(0.66))
                     .cursor_pointer()
                     .on_hover(cx.listener(|this, hovered, window, cx| {
                         if *hovered {
@@ -773,6 +855,7 @@ impl ZipBoxApp {
                     .rounded(px(13.0))
                     .bg(color(0x28C840, 1.0))
                     .hover(|this| this.opacity(0.82))
+                    .active(|this| this.opacity(0.66))
                     .cursor_pointer()
                     .on_hover(cx.listener(|this, hovered, window, cx| {
                         if *hovered {
@@ -884,6 +967,7 @@ impl ZipBoxApp {
                                         .justify_center()
                                         .rounded(px(5.0))
                                         .hover(|this| this.bg(palette.hover))
+                                        .active(|this| this.bg(palette.selected))
                                         .cursor_pointer()
                                         .on_click(
                                             cx.listener(|this, _, _window, cx| {
@@ -953,6 +1037,7 @@ impl ZipBoxApp {
                                         .px(px(6.0))
                                         .rounded(px(8.0))
                                         .hover(|this| this.bg(palette.hover))
+                                        .active(|this| this.bg(palette.selected))
                                         .group("shelf-item")
                                         .on_mouse_down(
                                             MouseButton::Right,
@@ -1053,6 +1138,7 @@ impl ZipBoxApp {
                                                 .rounded(px(5.0))
                                                 .opacity(0.0)
                                                 .hover(|this| this.bg(palette.hover))
+                                                .active(|this| this.bg(palette.selected))
                                                 .group_hover("shelf-item", |this| this.opacity(1.0))
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(
@@ -1126,6 +1212,12 @@ impl ZipBoxApp {
         let empty = rows.is_empty();
         let search_active = !tab.search.trim().is_empty();
         let compact = self.settings.show_preview && window.viewport_size().width < px(1160.0);
+        let nav_id = ElementId::Name(SharedString::from(format!(
+            "archive-rows-{}-{}-{}",
+            tab_id,
+            tab.current_dir,
+            tab.stack.len()
+        )));
         card_base(palette)
             .flex()
             .flex_col()
@@ -1156,12 +1248,16 @@ impl ZipBoxApp {
                         let selection_for_list = selection.clone();
                         let compact_columns = compact;
                         this.child(
-                            uniform_list(
-                                "archive-rows",
-                                rows_for_list.len(),
-                                move |range, _window, _cx| {
-                                    range
-                                        .map(|index| {
+                            animate_element(
+                                !cx.reduce_motion(),
+                                nav_id.clone(),
+                                Animation::new(MOTION_FAST).with_easing(ease_standard()),
+                                uniform_list(
+                                    "archive-rows",
+                                    rows_for_list.len(),
+                                    move |range, _window, _cx| {
+                                        range
+                                            .map(|index| {
                                             let row = rows_for_list[index].clone();
                                             let selected = selection_for_list.contains(&row.path);
                                             let weak = this_handle.clone();
@@ -1237,6 +1333,13 @@ impl ZipBoxApp {
                                                         palette.accent_soft_strong
                                                     } else {
                                                         palette.hover
+                                                    })
+                                                })
+                                                .active(move |this| {
+                                                    this.bg(if selected {
+                                                        palette.accent_soft_strong
+                                                    } else {
+                                                        palette.selected
                                                     })
                                                 })
                                                 .cursor_pointer()
@@ -1438,9 +1541,11 @@ impl ZipBoxApp {
                                         })
                                         .collect::<Vec<_>>()
                                 },
-                            )
-                            .h_full()
-                            .track_scroll(&tab.scroll),
+                                )
+                                .h_full()
+                                .track_scroll(&tab.scroll),
+                                |this, t| this.opacity(0.45 + 0.55 * t).mt(px(4.0) * (1.0 - t)),
+                            ),
                         )
                     }),
             )
@@ -1449,7 +1554,7 @@ impl ZipBoxApp {
 
     fn render_welcome(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
-        v_flex()
+        let content = v_flex()
             .size_full()
             .items_center()
             .justify_center()
@@ -1524,8 +1629,14 @@ impl ZipBoxApp {
                     .child(hint_item(AppIcon::Search, "⌘F 搜索"))
                     .child(hint_item(AppIcon::Eye, "⌘P 预览栏"))
                     .child(hint_item(AppIcon::Download, "⌘E 解压")),
-            )
-            .into_any_element()
+            );
+        animate_element(
+            !cx.reduce_motion(),
+            "welcome-hero",
+            Animation::new(MOTION_ENTER).with_easing(ease_enter()),
+            content,
+            |this, t| this.opacity(t).mt(px(12.0) * (1.0 - t)),
+        )
     }
 
     fn render_toolbar(
@@ -1614,6 +1725,7 @@ impl ZipBoxApp {
                         .rounded(px(6.0))
                         .bg(palette.hover)
                         .hover(|this| this.bg(palette.selected))
+                        .active(|this| this.bg(palette.accent_soft_strong))
                         .cursor_pointer()
                         .text_size(px(11.0))
                         .font_medium()
@@ -1686,6 +1798,7 @@ impl ZipBoxApp {
                                         .gap(px(4.0))
                                         .rounded(px(5.0))
                                         .hover(|this| this.bg(palette.hover))
+                                        .active(|this| this.bg(palette.selected))
                                         .cursor_pointer()
                                         .text_size(px(11.0))
                                         .font_medium()
@@ -1907,20 +2020,30 @@ impl ZipBoxApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = self.palette;
-        v_flex()
+        let panel = div()
             .w(px(PREVIEW_WIDTH))
             .h_full()
             .flex_shrink_0()
+            .overflow_hidden()
             .child(
-                card_base(palette)
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.render_preview_header(window, cx))
-                    .child(self.render_preview_body(window, cx))
-                    .child(self.render_preview_footer(window, cx)),
-            )
+                v_flex().w(px(PREVIEW_WIDTH)).h_full().child(
+                    card_base(palette)
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.render_preview_header(window, cx))
+                        .child(self.render_preview_body(window, cx))
+                        .child(self.render_preview_footer(window, cx)),
+                ),
+            );
+        animate_element(
+            !cx.reduce_motion(),
+            "preview-panel",
+            Animation::new(MOTION_STANDARD).with_easing(ease_enter()),
+            panel,
+            |this, t| this.w(px(PREVIEW_WIDTH * t)).opacity(0.45 + 0.55 * t),
+        )
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2123,6 +2246,7 @@ fn sort_header(
         .when(!is_flex, |this| this.w(px(width)).justify_end())
         .cursor_pointer()
         .hover(move |this| this.text_color(palette.secondary))
+        .active(move |this| this.text_color(palette.text))
         .on_click(cx.listener(move |this, _, _window, cx| {
             if let Some(tab) = this.active_tab() {
                 let tab_id = tab.id;
@@ -2202,6 +2326,7 @@ impl ZipBoxApp {
                         .justify_center()
                         .rounded(px(6.0))
                         .hover(|this| this.bg(palette.hover))
+                        .active(|this| this.bg(palette.selected))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, window, cx| {
                             let _ = this.quick_look_selected(window, cx);
@@ -2224,6 +2349,7 @@ impl ZipBoxApp {
                     .justify_center()
                     .rounded(px(6.0))
                     .hover(|this| this.bg(palette.hover))
+                    .active(|this| this.bg(palette.selected))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _window, cx| this.toggle_preview(cx)))
                     .child(
@@ -2517,7 +2643,16 @@ impl ZipBoxApp {
                 error_state(reason.clone(), palette).into_any_element()
             }
         };
-        body.child(content)
+        body.child(animate_element(
+            !cx.reduce_motion(),
+            ElementId::Name(SharedString::from(format!(
+                "preview-content-{}",
+                self.preview.generation
+            ))),
+            Animation::new(MOTION_FADE).with_easing(ease_standard()),
+            div().size_full().child(content),
+            |this, t| this.opacity(0.5 + 0.5 * t),
+        ))
     }
 
     fn render_preview_empty(&self, _cx: &mut Context<Self>) -> impl IntoElement {
@@ -2724,17 +2859,18 @@ impl ZipBoxApp {
         let indeterminate = progress.total == 0;
         let viewport = window.viewport_size();
         let _ = viewport;
-        v_flex()
+        let card = v_flex()
             .absolute()
             .right(px(14.0))
             .bottom(px(38.0))
             .w(px(330.0))
             .gap(px(7.0))
             .p(px(12.0))
-            .rounded(px(6.0))
+            .rounded(px(RADIUS_POPOVER))
             .bg(palette.card)
             .border_1()
             .border_color(palette.border)
+            .shadow_md()
             .child(
                 h_flex()
                     .gap(px(7.0))
@@ -2767,6 +2903,7 @@ impl ZipBoxApp {
                             .items_center()
                             .rounded(px(5.0))
                             .hover(|this| this.bg(palette.hover))
+                            .active(|this| this.bg(palette.selected))
                             .cursor_pointer()
                             .text_size(px(10.5))
                             .text_color(palette.secondary)
@@ -2831,11 +2968,17 @@ impl ZipBoxApp {
                         }
                         text
                     }),
-            )
-            .into_any_element()
+            );
+        animate_element(
+            !cx.reduce_motion(),
+            "job-card",
+            Animation::new(MOTION_FAST).with_easing(ease_enter()),
+            card,
+            |this, t| this.opacity(t).bottom(px(38.0 - 6.0 * (1.0 - t))),
+        )
     }
 
-    fn render_toast(&self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toast(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
         let Some(toast) = &self.toast else {
             return div().into_any_element();
@@ -2847,37 +2990,38 @@ impl ZipBoxApp {
             ToastKind::Error => (AppIcon::CircleAlert, palette.danger),
         };
         let generation = toast.generation;
+        let pill = h_flex()
+            .max_w(px(520.0))
+            .gap(px(8.0))
+            .items_center()
+            .px(px(13.0))
+            .py(px(9.0))
+            .rounded(px(RADIUS_POPOVER))
+            .bg(palette.card)
+            .border_1()
+            .border_color(palette.border)
+            .shadow_md()
+            .child(Icon::new(icon).size(px(15.0)).text_color(icon_color))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_medium()
+                    .text_color(palette.text)
+                    .child(toast.message.clone()),
+            );
         h_flex()
             .absolute()
             .left(px(0.0))
             .right(px(0.0))
             .bottom(px(41.0))
             .justify_center()
-            .child(
-                h_flex()
-                    .max_w(px(520.0))
-                    .gap(px(8.0))
-                    .items_center()
-                    .px(px(13.0))
-                    .py(px(9.0))
-                    .rounded(px(6.0))
-                    .bg(palette.card)
-                    .border_1()
-                    .border_color(palette.border)
-                    .with_animation(
-                        ElementId::Name(SharedString::from(format!("toast-{}", generation))),
-                        Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                        |this, t| this.opacity(t).mt(px(8.0) * (1.0 - t)),
-                    )
-                    .child(Icon::new(icon).size(px(15.0)).text_color(icon_color))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_medium()
-                            .text_color(palette.text)
-                            .child(toast.message.clone()),
-                    ),
-            )
+            .child(animate_element(
+                !cx.reduce_motion(),
+                ElementId::Name(SharedString::from(format!("toast-{}", generation))),
+                Animation::new(MOTION_FAST).with_easing(ease_enter()),
+                pill,
+                |this, t| this.opacity(t).mt(px(8.0) * (1.0 - t)),
+            ))
             .into_any_element()
     }
 
@@ -2915,16 +3059,12 @@ impl ZipBoxApp {
             .w(width)
             .gap(px(8.0))
             .p(px(11.0))
-            .rounded(px(6.0))
+            .rounded(px(RADIUS_POPOVER))
             .bg(palette.card)
             .border_1()
             .border_color(palette.border)
+            .shadow_md()
             .opacity(0.97)
-            .with_animation(
-                ElementId::Name(SharedString::from(format!("hover-{}", hover.generation))),
-                Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
-                |this, t| this.opacity(t),
-            )
             .child(
                 h_flex()
                     .gap(px(7.0))
@@ -3070,7 +3210,13 @@ impl ZipBoxApp {
                     .child(format_date(entry.modified)),
             );
         }
-        card.into_any_element()
+        animate_element(
+            !cx.reduce_motion(),
+            ElementId::Name(SharedString::from(format!("hover-{}", hover.generation))),
+            Animation::new(MOTION_FADE).with_easing(ease_standard()),
+            card,
+            |this, t| this.opacity(0.97 * t),
+        )
     }
 
     fn render_context_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3350,6 +3496,19 @@ impl ZipBoxApp {
             }
         }
 
+        let panel = v_flex()
+            .absolute()
+            .left(x)
+            .top(y)
+            .w(px(menu_width))
+            .py(px(5.0))
+            .rounded(px(RADIUS_POPOVER))
+            .bg(palette.card)
+            .border_1()
+            .border_color(palette.border)
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(items);
         div()
             .id("menu-backdrop")
             .absolute()
@@ -3361,25 +3520,13 @@ impl ZipBoxApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _window, cx| this.close_menu(cx)),
             )
-            .child(
-                v_flex()
-                    .absolute()
-                    .left(x)
-                    .top(y)
-                    .w(px(menu_width))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .bg(palette.card)
-                    .border_1()
-                    .border_color(palette.border)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .with_animation(
-                        "context-menu",
-                        Animation::new(Duration::from_millis(110)).with_easing(ease_out_quint()),
-                        |this, t| this.opacity(t).mt(px(4.0) * (1.0 - t)),
-                    )
-                    .children(items),
-            )
+            .child(animate_element(
+                !cx.reduce_motion(),
+                "context-menu",
+                Animation::new(MOTION_FADE).with_easing(ease_enter()),
+                panel,
+                |this, t| this.opacity(t).mt(px(4.0) * (1.0 - t)),
+            ))
             .into_any_element()
     }
 
@@ -3564,21 +3711,20 @@ impl ZipBoxApp {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.close_quick_look(window, cx)),
             )
-            .child(
+            .child(animate_element(
+                !cx.reduce_motion(),
+                "quicklook",
+                Animation::new(MOTION_FAST).with_easing(ease_enter()),
                 v_flex()
                     .w(width)
                     .h(height)
-                    .rounded(px(6.0))
+                    .rounded(px(RADIUS_SURFACE))
                     .bg(palette.card)
                     .border_1()
                     .border_color(palette.border)
+                    .shadow_lg()
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .with_animation(
-                        "quicklook",
-                        Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                        |this, t| this.opacity(t).mt(px(10.0) * (1.0 - t)),
-                    )
                     .child(
                         h_flex()
                             .h(px(52.0))
@@ -3647,6 +3793,7 @@ impl ZipBoxApp {
                                     .justify_center()
                                     .rounded(px(6.0))
                                     .hover(|this| this.bg(palette.hover))
+                                    .active(|this| this.bg(palette.selected))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_quick_look(window, cx)
@@ -3694,7 +3841,8 @@ impl ZipBoxApp {
                                 ),
                             ),
                     ),
-            )
+                |this, t| this.opacity(t).mt(px(10.0) * (1.0 - t)),
+            ))
             .into_any_element()
     }
 
@@ -3723,20 +3871,19 @@ impl ZipBoxApp {
             .flex()
             .items_center()
             .justify_center()
-            .child(
+            .child(animate_element(
+                !cx.reduce_motion(),
+                "modal-scrim",
+                Animation::new(MOTION_FAST).with_easing(ease_standard()),
                 div()
                     .absolute()
                     .top(px(0.0))
                     .left(px(0.0))
                     .right(px(0.0))
                     .bottom(px(0.0))
-                    .bg(palette.overlay)
-                    .with_animation(
-                        "modal-scrim",
-                        Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
-                        |this, progress| this.opacity(progress),
-                    ),
-            )
+                    .bg(palette.overlay),
+                |this, progress| this.opacity(progress),
+            ))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
@@ -3846,6 +3993,13 @@ fn context_item(
                     style.bg(color(0xFF3B30, 0.12))
                 } else {
                     style.bg(palette.hover)
+                }
+            })
+            .active(move |style| {
+                if danger {
+                    style.bg(color(0xFF3B30, 0.22))
+                } else {
+                    style.bg(palette.selected)
                 }
             })
             .cursor_pointer()
@@ -4230,6 +4384,7 @@ impl ZipBoxApp {
                         .bg(color(0x000000, if palette.dark { 0.07 } else { 0.02 }))
                         .p(px(10.0))
                         .child(toggle_row(
+                            switch_thumb_x(window, cx, "split-toggle", modal.split_enabled),
                             "split-toggle",
                             "创建分卷压缩包",
                             "拆分为 .001 / .002 分卷，适合网盘与 U 盘",
@@ -4303,6 +4458,7 @@ impl ZipBoxApp {
                     .gap(px(3.0))
                     .child(section_title("选项", palette))
                     .child(toggle_row(
+                        switch_thumb_x(window, cx, "opt-hidden", modal.include_hidden),
                         "opt-hidden",
                         "包含隐藏文件",
                         "包括以点开头的文件和文件夹",
@@ -4316,6 +4472,7 @@ impl ZipBoxApp {
                         }),
                     ))
                     .child(toggle_row(
+                        switch_thumb_x(window, cx, "opt-junk", modal.exclude_junk),
                         "opt-junk",
                         "排除系统垃圾文件",
                         "忽略 .DS_Store、Thumbs.db、__MACOSX",
@@ -4329,6 +4486,7 @@ impl ZipBoxApp {
                         }),
                     ))
                     .child(toggle_row(
+                        switch_thumb_x(window, cx, "opt-open-after", modal.open_after),
                         "opt-open-after",
                         "创建后打开",
                         "完成压缩后在新标签页中浏览",
@@ -4396,9 +4554,9 @@ impl ZipBoxApp {
                                 })),
                         ),
                 );
-        let _ = window;
         modal_shell(
             palette,
+            !cx.reduce_motion(),
             620.0,
             viewport_h,
             "新建压缩包",
@@ -4414,7 +4572,7 @@ impl ZipBoxApp {
         &self,
         modal: &ExtractModal,
         viewport_h: Pixels,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = self.palette;
@@ -4550,6 +4708,7 @@ impl ZipBoxApp {
                 )
             })
             .child(toggle_row(
+                switch_thumb_x(window, cx, "extract-open-after", modal.open_after),
                 "extract-open-after",
                 "完成后打开文件夹",
                 "解压完成后显示所在文件夹",
@@ -4589,6 +4748,7 @@ impl ZipBoxApp {
             );
         modal_shell(
             palette,
+            !cx.reduce_motion(),
             510.0,
             viewport_h,
             "解压",
@@ -4658,6 +4818,7 @@ impl ZipBoxApp {
             );
         modal_shell(
             palette,
+            !cx.reduce_motion(),
             420.0,
             viewport_h,
             "输入密码",
@@ -4727,6 +4888,7 @@ impl ZipBoxApp {
             );
         modal_shell(
             palette,
+            !cx.reduce_motion(),
             440.0,
             viewport_h,
             "重命名",
@@ -4809,6 +4971,7 @@ impl ZipBoxApp {
             });
         modal_shell(
             palette,
+            !cx.reduce_motion(),
             430.0,
             viewport_h,
             &modal.title,
@@ -4823,7 +4986,7 @@ impl ZipBoxApp {
     fn render_settings_modal(
         &self,
         viewport_h: Pixels,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = self.palette;
@@ -4871,6 +5034,7 @@ impl ZipBoxApp {
                     .gap(px(2.0))
                     .child(section_title("交互", palette))
                     .child(toggle_row(
+                        switch_thumb_x(window, cx, "setting-hover", self.settings.hover_preview),
                         "setting-hover",
                         "悬浮预览",
                         "鼠标停留时显示文件预览",
@@ -4883,6 +5047,7 @@ impl ZipBoxApp {
                         }),
                     ))
                     .child(toggle_row(
+                        switch_thumb_x(window, cx, "setting-preview-pane", self.settings.show_preview),
                         "setting-preview-pane",
                         "显示预览侧栏",
                         "在右侧显示所选文件的内容",
@@ -4958,6 +5123,7 @@ impl ZipBoxApp {
         );
         modal_shell(
             palette,
+            !cx.reduce_motion(),
             560.0,
             viewport_h,
             "设置",

@@ -632,6 +632,9 @@ impl ZipBoxApp {
     }
 
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_tab().is_none() {
+            return;
+        }
         let handle = self.search_input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
     }
