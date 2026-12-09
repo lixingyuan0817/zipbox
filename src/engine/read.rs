@@ -139,19 +139,19 @@ fn is_cjk_char(c: char) -> bool {
 }
 
 pub fn decode_zip_name(raw: &[u8], fallback: Option<&str>) -> String {
-    if let Ok(s) = std::str::from_utf8(raw) {
-        if !s.is_empty() {
-            return s.to_string();
-        }
+    if let Ok(s) = std::str::from_utf8(raw)
+        && !s.is_empty()
+    {
+        return s.to_string();
     }
     let (decoded, _, had_errors) = encoding_rs::GB18030.decode(raw);
     if !had_errors && decoded.chars().any(is_cjk_char) {
         return decoded.into_owned();
     }
-    if let Some(fallback) = fallback {
-        if !fallback.is_empty() {
-            return fallback.to_string();
-        }
+    if let Some(fallback) = fallback
+        && !fallback.is_empty()
+    {
+        return fallback.to_string();
     }
     String::from_utf8_lossy(raw).into_owned()
 }
@@ -660,18 +660,15 @@ fn list_cab(path: &Path) -> EngineResult<ListedArchive> {
 
 fn decode_xar_component(name: &str) -> String {
     if name.len() >= 8
-        && name.len() % 4 == 0
+        && name.len().is_multiple_of(4)
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(name)
+        && let Ok(text) = String::from_utf8(bytes)
+        && !text.is_ascii()
     {
-        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(name) {
-            if let Ok(text) = String::from_utf8(bytes) {
-                if text.chars().any(|c| !c.is_ascii()) {
-                    return text;
-                }
-            }
-        }
+        return text;
     }
     name.to_string()
 }

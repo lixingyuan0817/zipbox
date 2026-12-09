@@ -2729,8 +2729,6 @@ dependencies = [
 [[package]]
 name = "gpui-pre"
 version = "0.3.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1187be100b89c72fde97a3cff45523ea097e8bce74e798d9395f96fdda0ff01c"
 dependencies = [
  "accesskit 0.25.2",
  "anyhow",
@@ -2795,8 +2793,6 @@ dependencies = [
 [[package]]
 name = "gpui-pre-apple"
 version = "0.3.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e1d3d68f8d9ce1558d054012c8585c586a210e27d8b2049fccdcc821cf9db5a"
 dependencies = [
  "anyhow",
  "async-task",
@@ -2834,8 +2830,6 @@ dependencies = [
 [[package]]
 name = "gpui-pre-d3d11"
 version = "0.3.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12b6dcd2d72f51b62968b5824ffd44bc14ad6de8ee5c4dcf24e35f2d8c72942c"
 dependencies = [
  "anyhow",
  "etagere",

@@ -40,7 +40,7 @@ pub fn format_count(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(' ');
         }
         out.push(ch);
@@ -91,16 +91,14 @@ pub fn format_date_full(timestamp: Option<i64>) -> String {
 pub struct FileVisual {
     pub icon: IconName,
     pub color: Hsla,
-    pub background: Hsla,
     pub label: &'static str,
 }
 
-pub fn file_visual_for(path: &str, is_dir: bool, accent: Hsla, accent_soft: Hsla) -> FileVisual {
+pub fn file_visual_for(path: &str, is_dir: bool, accent: Hsla, dark: bool) -> FileVisual {
     if is_dir {
         return FileVisual {
             icon: IconName::Folder,
             color: accent,
-            background: accent_soft,
             label: "文件夹",
         };
     }
@@ -135,10 +133,13 @@ pub fn file_visual_for(path: &str, is_dir: bool, accent: Hsla, accent_soft: Hsla
         "dmg" | "exe" | "msi" | "deb" | "rpm" => (IconName::FileBox, 0xA6A6AD, "安装包"),
         _ => (IconName::File, 0x8E8E93, "文件"),
     };
+    let mut tint = color(hex, 1.0);
+    if !dark {
+        tint.l = tint.l.min(0.30);
+    }
     FileVisual {
         icon,
-        color: color(hex, 1.0),
-        background: color(hex, 0.13),
+        color: tint,
         label,
     }
 }
@@ -319,6 +320,18 @@ pub fn supported_formats_text() -> &'static str {
     "ZIP · 7Z · RAR · ISO · CAB · XAR/PKG · TAR · GZ · BZ2 · XZ · ZST"
 }
 
+pub(crate) fn copyable_entry(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    !metadata.file_type().is_symlink() && (metadata.is_file() || metadata.is_dir())
+}
+
 pub fn copy_recursive(
     src: &Path,
     dest: &Path,
@@ -333,7 +346,7 @@ pub fn copy_recursive(
         ));
     }
     let meta = std::fs::symlink_metadata(src)?;
-    if meta.file_type().is_symlink() {
+    if !copyable_entry(&meta) {
         return Ok(());
     }
     if meta.is_dir() {
@@ -372,6 +385,9 @@ pub fn path_size(path: &Path) -> u64 {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return 0;
     };
+    if !copyable_entry(&meta) {
+        return 0;
+    }
     if meta.is_file() {
         return meta.len();
     }

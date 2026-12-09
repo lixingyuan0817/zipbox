@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
 use super::types::{
-    ArchiveFormat, EngineError, EngineResult, OpenedArchive, ProgressCallback, ProgressUpdate,
-    normalize_entry_path,
+    ArchiveEntry, ArchiveFormat, EngineError, EngineResult, OpenedArchive, ProgressCallback,
+    ProgressUpdate, normalize_entry_path,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -134,10 +134,10 @@ fn add_plan(
             format!("{prefix}/{base_name}")
         };
         if meta.is_file() {
-            if let Some(name) = normalize_entry_path(&base_name) {
-                if seen.insert(name.clone()) {
-                    plan.push((name, source.clone(), false, meta.len()));
-                }
+            if let Some(name) = normalize_entry_path(&base_name)
+                && seen.insert(name.clone())
+            {
+                plan.push((name, source.clone(), false, meta.len()));
             }
             continue;
         }
@@ -252,10 +252,11 @@ pub fn save_zip_edits(
             if new_name != path {
                 renamed += 1;
             }
-            if let Some(entry) = archive.entry_by_path(&path) {
-                if !entry.is_dir && !entry.is_symlink {
-                    files += 1;
-                }
+            if let Some(entry) = archive.entry_by_path(&path)
+                && !entry.is_dir
+                && !entry.is_symlink
+            {
+                files += 1;
             }
             writer
                 .raw_copy_file_rename(raw, new_name)
@@ -329,4 +330,120 @@ pub fn save_zip_edits(
         warnings,
         path: dest.to_path_buf(),
     })
+}
+
+pub fn replace_zip_entry(
+    archive: &OpenedArchive,
+    entry: &ArchiveEntry,
+    expected: &[u8],
+    replacement: &[u8],
+    mut progress: ProgressCallback<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<OpenedArchive> {
+    if archive.format != ArchiveFormat::Zip || archive.encrypted || archive.is_split {
+        return Err(EngineError::message("此压缩包不支持原位编辑"));
+    }
+    let changed = || EngineError::message("压缩包中的原文件已变更，请重新打开压缩包后再编辑");
+    let zip_error =
+        |error: zip::result::ZipError| EngineError::message(format!("更新 ZIP 失败：{error}"));
+    let dest = archive.physical_path.canonicalize()?;
+    let source_file = File::open(&dest)?;
+    let original = source_file.metadata()?;
+    if original.permissions().readonly() {
+        return Err(EngineError::message("压缩包文件为只读"));
+    }
+    let mut source = zip::ZipArchive::new(source_file).map_err(zip_error)?;
+    if source.has_duplicate_names() {
+        return Err(EngineError::message("ZIP 包含重名条目，无法安全编辑"));
+    }
+    if source.offset() != 0 {
+        return Err(EngineError::message("不支持编辑带前导数据的 ZIP"));
+    }
+    {
+        let current = source.by_index(entry.index).map_err(zip_error)?;
+        let decoded = current.name().ok();
+        let path = super::read::decode_zip_name(current.name_raw(), decoded.as_deref());
+        if normalize_entry_path(&path).as_deref() != Some(entry.path.as_str())
+            || current.is_dir()
+            || current.is_symlink()
+            || current.size() != expected.len() as u64
+        {
+            return Err(changed());
+        }
+        let mut bytes = Vec::with_capacity(expected.len());
+        current
+            .take(expected.len() as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes != expected {
+            return Err(changed());
+        }
+    }
+
+    let mut temp = tempfile::Builder::new()
+        .prefix(".zipbox-editing-")
+        .suffix(".zip")
+        .tempfile_in(dest.parent().unwrap_or_else(|| Path::new(".")))?;
+    let entries = source.len();
+    {
+        let mut tracker = Tracker::new(&mut progress, original.len(), entries);
+        let mut writer = zip::ZipWriter::new(temp.as_file_mut());
+        writer
+            .set_raw_comment(source.comment().into())
+            .map_err(zip_error)?;
+        for index in 0..entries {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(EngineError::Cancelled);
+            }
+            let raw = source.by_index_raw(index).map_err(zip_error)?;
+            if raw.encrypted() {
+                return Err(EngineError::message("加密 ZIP 不支持原位编辑"));
+            }
+            let compressed_size = raw.compressed_size();
+            if index == entry.index {
+                tracker.set_current(&entry.path);
+                let method = if raw.compression() == zip::CompressionMethod::Stored {
+                    zip::CompressionMethod::Stored
+                } else {
+                    zip::CompressionMethod::Deflated
+                };
+                let options = raw
+                    .options()
+                    .into_full_options()
+                    .with_file_comment(raw.comment())
+                    .compression_method(method)
+                    .name(raw.name_raw());
+                writer.start_file_with_options(options).map_err(zip_error)?;
+                writer.write_all(replacement)?;
+            } else {
+                writer.raw_copy_file(raw).map_err(zip_error)?;
+            }
+            tracker.add(compressed_size);
+            tracker.finish();
+        }
+        writer.finish().map_err(zip_error)?;
+    }
+    drop(source);
+
+    let mut opened = super::read::open_archive(temp.path(), None, progress)?;
+    let mut matching = opened.entries.iter().filter(|e| e.path == entry.path);
+    if !matching.next().is_some_and(|e| e.index == entry.index) || matching.next().is_some() {
+        return Err(EngineError::message("无法唯一确认文件在 ZIP 中的位置"));
+    }
+    opened.physical_path = archive.physical_path.clone();
+    opened.display_path = archive.display_path.clone();
+    opened.display_name = archive.display_name.clone();
+    #[cfg(unix)]
+    temp.as_file().set_permissions(original.permissions())?;
+    temp.as_file().sync_all()?;
+    let latest = dest.metadata()?;
+    if latest.len() != original.len() || latest.modified()? != original.modified()? {
+        return Err(changed());
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(EngineError::Cancelled);
+    }
+    // Replace only after validation, without unlinking the original on a failed save.
+    temp.persist(dest)
+        .map_err(|error| EngineError::Io(error.error))?;
+    Ok(opened)
 }

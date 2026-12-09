@@ -1,16 +1,15 @@
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::assets::IconName as AppIcon;
-use gpui_kit::base::animation::cubic_bezier;
-use gpui_kit::base::spring;
+use gpui_kit::base::{FocusTrapElement as _, spring};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::Input,
+    input::{Input, Textarea},
+    progress::Progress,
     spinner::Spinner,
     text::TextView,
     v_flex,
@@ -26,49 +25,25 @@ use crate::settings::AppearanceMode;
 use crate::theme::Palette;
 use crate::util::*;
 
+mod components;
+mod shelf_view;
+use components::*;
+
 const POWER_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v10"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>"#;
-const ROW_HEIGHT: f32 = 38.0;
+const ROW_HEIGHT: f32 = 40.0;
+const COL_LOCK: f32 = 16.0;
+const COL_SIZE: f32 = 88.0;
+const COL_PACKED: f32 = 84.0;
+const COL_MODIFIED: f32 = 122.0;
+const COL_RATIO: f32 = 54.0;
+const WORKSPACE_PADDING: f32 = 12.0;
+const PANE_GAP: f32 = 12.0;
 const WINDOW_CAPSULE_RIGHT: f32 = 6.0;
 const WINDOW_CAPSULE_WIDTH: f32 = 98.0;
 const WINDOW_CAPSULE_TOP: f32 = 4.0;
 const WINDOW_CAPSULE_HEIGHT: f32 = 32.0;
 const SIDEBAR_WIDTH: f32 = 228.0;
 const PREVIEW_WIDTH: f32 = 324.0;
-
-const RADIUS_SURFACE: f32 = 12.0;
-const RADIUS_POPOVER: f32 = 10.0;
-
-const MOTION_FADE: Duration = Duration::from_millis(120);
-const MOTION_FAST: Duration = Duration::from_millis(160);
-const MOTION_STANDARD: Duration = Duration::from_millis(240);
-const MOTION_ENTER: Duration = Duration::from_millis(280);
-
-fn ease_enter() -> impl Fn(f32) -> f32 {
-    cubic_bezier(0.16, 1.0, 0.3, 1.0)
-}
-
-fn ease_standard() -> impl Fn(f32) -> f32 {
-    cubic_bezier(0.4, 0.0, 0.2, 1.0)
-}
-
-fn animate_element<E>(
-    animate: bool,
-    id: impl Into<ElementId>,
-    animation: Animation,
-    element: E,
-    animator: impl Fn(E, f32) -> E + 'static,
-) -> AnyElement
-where
-    E: IntoElement + 'static,
-{
-    if animate {
-        element
-            .with_animation(id, animation, animator)
-            .into_any_element()
-    } else {
-        element.into_any_element()
-    }
-}
 
 pub(crate) fn pointer_over_window_controls(window: &Window) -> bool {
     let position = window.mouse_position();
@@ -81,357 +56,33 @@ pub(crate) fn pointer_over_window_controls(window: &Window) -> bool {
         && position.y <= px(WINDOW_CAPSULE_TOP + WINDOW_CAPSULE_HEIGHT)
 }
 
-fn card_base(palette: Palette) -> Div {
-    div()
-        .rounded(px(RADIUS_SURFACE))
-        .bg(palette.panel)
-        .border_1()
-        .border_color(palette.border)
-        .overflow_hidden()
-}
-
-fn inner_card(palette: Palette) -> Div {
-    div()
-        .rounded(px(8.0))
-        .bg(palette.card)
-        .border_1()
-        .border_color(palette.border)
-}
-
-fn icon_button(id: &'static str, icon: AppIcon, tip: &'static str) -> Button {
-    Button::new(id)
-        .ghost()
-        .compact()
-        .icon(Icon::new(icon).size(px(16.0)))
-        .tooltip(tip)
-}
-
-fn section_title(text: &str, palette: Palette) -> impl IntoElement {
-    div()
-        .text_size(px(11.0))
-        .font_semibold()
-        .text_color(palette.tertiary)
-        .child(text.to_string())
-}
-
-fn tiny_pill(label: &str, bg: Hsla, fg: Hsla) -> impl IntoElement {
-    div()
-        .h(px(19.0))
-        .px(px(7.0))
-        .flex()
-        .items_center()
-        .rounded(px(5.0))
-        .bg(bg)
-        .text_color(fg)
-        .text_size(px(11.0))
-        .font_medium()
-        .child(label.to_string())
-}
-
-fn chip(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    selected: bool,
-    palette: Palette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let label: SharedString = label.into();
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label.clone())
-        .aria_selected(selected)
-        .h(px(30.0))
-        .px(px(11.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(if selected {
-            palette.control
-        } else {
-            palette.border
-        })
-        .bg(if selected {
-            palette.control
-        } else {
-            palette.hover
-        })
-        .text_color(if selected {
-            palette.control_foreground
-        } else {
-            palette.text
-        })
-        .text_size(px(12.0))
-        .font_medium()
-        .cursor_pointer()
-        .hover(move |this| {
-            if selected {
-                this.bg(palette.control_hover)
-            } else {
-                this.bg(palette.selected)
-            }
-        })
-        .active(move |this| {
-            if selected {
-                this.bg(palette.control_active)
-            } else {
-                this.bg(palette.selected).opacity(0.9)
-            }
-        })
-        .on_click(on_click)
-        .child(label)
-}
-
-fn switch_thumb_x(
-    window: &mut Window,
-    cx: &mut App,
-    id: &'static str,
-    enabled: bool,
-) -> Pixels {
-    let policy = cx.theme().motion_tokens().spring_control;
-    spring(
-        (id, "thumb"),
-        if enabled { px(16.0) } else { px(0.0) },
-        policy,
-        window,
-        cx,
-    )
-}
-
-fn switch_control(
-    id: &'static str,
-    enabled: bool,
-    label: &str,
-    palette: Palette,
-    thumb_x: Pixels,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    h_flex()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(format!(
-            "{label}，{}",
-            if enabled { "已开启" } else { "已关闭" }
-        ))
-        .w(px(38.0))
-        .h(px(22.0))
-        .p(px(2.0))
-        .items_center()
-        .rounded(px(11.0))
-        .bg(if enabled {
-            palette.control
-        } else {
-            color(if palette.dark { 0xFFFFFF } else { 0x000000 }, 0.20)
-        })
-        .hover(|this| this.opacity(0.92))
-        .active(|this| this.opacity(0.84))
-        .cursor_pointer()
-        .on_click(on_click)
-        .child(
-            div()
-                .ml(thumb_x)
-                .size(px(18.0))
-                .rounded(px(9.0))
-                .bg(color(0xFFFFFF, 1.0)),
-        )
-}
-
-fn toggle_row(
-    thumb_x: Pixels,
-    id: &'static str,
-    title: &str,
-    description: &str,
-    enabled: bool,
-    palette: Palette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    h_flex()
-        .w_full()
-        .gap_3()
-        .items_center()
-        .justify_between()
-        .py(px(5.0))
-        .child(
-            v_flex()
-                .flex_1()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_medium()
-                        .text_color(palette.text)
-                        .child(title.to_string()),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(palette.tertiary)
-                        .child(description.to_string()),
-                ),
-        )
-        .child(switch_control(id, enabled, title, palette, thumb_x, on_click))
-}
-
-fn meta_row(label: &str, value: impl Into<SharedString>, palette: Palette) -> impl IntoElement {
-    let value: SharedString = value.into();
-    h_flex()
-        .w_full()
-        .justify_between()
-        .gap_3()
-        .text_size(px(11.0))
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_color(palette.tertiary)
-                .child(label.to_string()),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_color(palette.secondary)
-                .child(value),
-        )
-}
-
-fn modal_backdrop() -> Div {
-    div()
-        .absolute()
-        .top(px(0.0))
-        .left(px(0.0))
-        .right(px(0.0))
-        .bottom(px(0.0))
-}
-
-fn modal_shell(
-    palette: Palette,
-    animate: bool,
-    width: f32,
-    viewport_h: Pixels,
-    title: &str,
-    subtitle: Option<String>,
-    body: impl IntoElement,
-    footer: impl IntoElement,
-    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let max_h = (viewport_h - px(76.0)).max(px(300.0));
-    let shell = v_flex()
-        .w(px(width))
-        .max_h(max_h)
-        .rounded(px(RADIUS_SURFACE))
-        .bg(color(if palette.dark { 0x1B1C22 } else { 0xFFFFFF }, 0.97))
-        .border_1()
-        .border_color(palette.border)
-        .shadow_lg()
-        .overflow_hidden()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            v_flex()
-                .gap(px(3.0))
-                .px(px(20.0))
-                .pt(px(17.0))
-                .pb(px(13.0))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_size(px(15.0))
-                                .font_semibold()
-                                .text_color(palette.text)
-                                .child(title.to_string()),
-                        )
-                        .child(
-                            div()
-                                .id("modal-close")
-                                .role(Role::Button)
-                                .aria_label("关闭")
-                                .size(px(26.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(6.0))
-                                .hover(|this| this.bg(palette.hover))
-                                .active(|this| this.bg(palette.selected))
-                                .cursor_pointer()
-                                .on_click(on_close)
-                                .child(
-                                    Icon::new(AppIcon::X)
-                                        .size(px(14.0))
-                                        .text_color(palette.secondary),
-                                ),
-                        ),
-                )
-                .when_some(subtitle, |this, subtitle| {
-                    this.child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(palette.secondary)
-                            .child(subtitle),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .id("modal-body")
-                .min_h_0()
-                .flex_1()
-                .overflow_y_scroll()
-                .px(px(20.0))
-                .pb(px(16.0))
-                .child(body),
-        )
-        .child(
-            h_flex()
-                .flex_shrink_0()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .px(px(20.0))
-                .py(px(12.0))
-                .border_t_1()
-                .border_color(palette.separator)
-                .bg(color(if palette.dark { 0x000000 } else { 0xFFFFFF }, 0.10))
-                .child(footer),
-        );
-    animate_element(
-        animate,
-        "modal-shell",
-        Animation::new(MOTION_STANDARD).with_easing(ease_enter()),
-        shell,
-        |this, progress| this.opacity(progress).mt(px(10.0) * (1.0 - progress)),
-    )
-}
-
 impl Render for ZipBoxApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
         let mut view = v_flex()
             .id("zipbox-root")
-            .key_context("ZipBox")
+            .when(self.quicklook.is_none(), |this| this.key_context("ZipBox"))
             .size_full()
             .relative()
             .text_color(palette.text)
-            .bg(linear_gradient(
-                145.0,
-                linear_color_stop(palette.window_top, 0.0),
-                linear_color_stop(palette.window_bottom, 1.0),
-            ))
+            .bg(palette.background)
             .child(self.render_titlebar(window, cx))
             .child(div().flex_1().min_h_0().child(self.render_main(window, cx)))
             .child(self.render_status_bar(cx));
 
-        if self.job.is_some() {
+        if self.job.is_some() && self.quicklook.is_none() {
             view = view.child(self.render_job_card(window, cx));
         }
-        if self.toast.is_some() {
-            view = view.child(self.render_toast(window, cx));
-        }
-        if self.hover.is_some() && self.quicklook.is_none() && self.modal.is_none() {
+        if self.hover.as_ref().is_some_and(|hover| {
+            !self.settings.show_preview
+                || self
+                    .active_tab()
+                    .and_then(|tab| tab.preview_path.as_deref())
+                    != Some(hover.path.as_str())
+        }) && self.quicklook.is_none()
+            && self.modal.is_none()
+            && self.menu.is_none()
+        {
             view = view.child(self.render_hover_preview(window, cx));
         }
         if self.menu.is_some() {
@@ -439,6 +90,14 @@ impl Render for ZipBoxApp {
         }
         if self.quicklook.is_some() {
             view = view.child(self.render_quicklook(window, cx));
+        }
+        if self.toast.is_some()
+            && self
+                .quicklook
+                .as_ref()
+                .is_none_or(|preview| preview.edit.is_none())
+        {
+            view = view.child(self.render_toast(window, cx));
         }
         if self.modal.is_some() {
             view = view.child(self.render_modal(window, cx));
@@ -462,11 +121,11 @@ impl Render for ZipBoxApp {
                 cx.listener(|this, _: &SettingsAction, window, cx| this.open_settings(window, cx)),
             )
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                if this.modal.is_none() {
-                    if let Some(tab) = this.active_tab() {
-                        let tab_id = tab.id;
-                        this.close_tab(tab_id, window, cx);
-                    }
+                if this.modal.is_none()
+                    && let Some(tab) = this.active_tab()
+                {
+                    let tab_id = tab.id;
+                    this.close_tab(tab_id, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectAllFiles, _window, cx| this.select_all(cx)))
@@ -525,6 +184,14 @@ impl ZipBoxApp {
             .map(|tab| tab.title())
             .unwrap_or_else(|| "ZipBox".to_string());
         let has_docs = !self.tabs.is_empty();
+        let progress = spring(
+            "window-controls-reveal",
+            if self.window_menu_open { 1.0 } else { 0.0 },
+            cx.theme().motion_tokens().spring_move.with_epsilon(0.002),
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
         let top_radius = if window.is_fullscreen() || window.is_maximized() {
             px(0.0)
         } else {
@@ -544,14 +211,7 @@ impl ZipBoxApp {
             .rounded_tr(top_radius)
             .border_b_1()
             .border_color(palette.separator)
-            .bg(linear_gradient(
-                180.0,
-                linear_color_stop(
-                    color(0xFFFFFF, if palette.dark { 0.035 } else { 0.14 }),
-                    0.0,
-                ),
-                linear_color_stop(palette.toolbar, 1.0),
-            ))
+            .bg(palette.toolbar)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, _cx| {
@@ -585,22 +245,16 @@ impl ZipBoxApp {
             }))
             .child(
                 div()
-                    .size(px(22.0))
-                    .rounded(px(5.5))
+                    .size(px(24.0))
                     .flex()
                     .flex_shrink_0()
                     .window_control_area(WindowControlArea::Drag)
                     .items_center()
                     .justify_center()
-                    .bg(linear_gradient(
-                        145.0,
-                        linear_color_stop(palette.accent, 0.0),
-                        linear_color_stop(palette.accent_hover, 1.0),
-                    ))
                     .child(
                         Icon::new(AppIcon::Archive)
-                            .size(px(13.0))
-                            .text_color(palette.on_accent),
+                            .size(px(18.0))
+                            .text_color(palette.accent),
                     ),
             )
             .child(
@@ -609,56 +263,54 @@ impl ZipBoxApp {
                     .max_w(px(360.0))
                     .truncate()
                     .text_size(px(13.0))
-                    .font_semibold()
+                    .font_medium()
                     .text_color(palette.text)
                     .window_control_area(WindowControlArea::Drag)
                     .child(title),
             )
             .when(has_docs, |this| {
                 this.child(
-                    h_flex()
-                        .id("doc-menu-btn")
-                        .role(Role::Button)
-                        .aria_label("切换打开的压缩包")
-                        .h(px(24.0))
-                        .gap(px(3.0))
-                        .px(px(5.0))
+                    div()
+                        .id("documents-control")
                         .flex_shrink_0()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(5.0))
-                        .hover(|this| this.bg(palette.hover))
-                        .active(|this| this.bg(palette.selected))
-                        .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.blur_search(window, cx);
-                            if let Some(pos) = event.mouse_position() {
-                                this.open_documents_menu(pos, cx);
-                            }
-                        }))
                         .child(
-                            Icon::new(AppIcon::ChevronDown)
-                                .size(px(13.0))
-                                .text_color(palette.secondary),
-                        )
-                        .when(self.tabs.len() > 1, |this| {
-                            this.child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .font_medium()
-                                    .text_color(palette.tertiary)
-                                    .child(format!("{}", self.tabs.len())),
-                            )
-                        }),
+                            Button::new("doc-menu-btn")
+                                .ghost()
+                                .small()
+                                .compact()
+                                .h(px(28.0))
+                                .icon(Icon::new(AppIcon::ChevronDown))
+                                .accessibility_label(format!(
+                                    "切换压缩包，已打开 {} 个",
+                                    self.tabs.len()
+                                ))
+                                .tooltip("切换打开的压缩包")
+                                .when(self.tabs.len() > 1, |this| {
+                                    this.label(self.tabs.len().to_string())
+                                })
+                                .aria_expanded(
+                                    self.menu
+                                        .as_ref()
+                                        .is_some_and(|menu| menu.kind == MenuKind::Documents),
+                                )
+                                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.blur_search(window, cx);
+                                    this.open_documents_menu(event.position(), window, cx);
+                                })),
+                        ),
                 )
             })
-            .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
-            .when(
-                self.window_menu_open || self.window_menu_anim > 0.001,
-                |this| this.child(self.render_window_controls_capsule(cx)),
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
             )
+            .when(progress > 0.002, |this| {
+                this.child(self.render_window_controls_capsule(progress, cx))
+            })
             .child(
                 h_flex()
                     .id("titlebar-controls")
@@ -667,51 +319,41 @@ impl ZipBoxApp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .when(has_docs, |this| {
-                        let search = div()
-                            .w(px(250.0))
-                            .flex_shrink_0()
-                            .overflow_hidden()
-                            .child(
-                                div().w(px(250.0)).child(
-                                    Input::new(&self.search_input)
-                                        .h(px(28.0))
-                                        .cleanable(true)
-                                        .prefix(
-                                            Icon::new(AppIcon::Search)
-                                                .size(px(13.0))
-                                                .text_color(palette.tertiary),
-                                        ),
-                                ),
-                            );
-                        this.child(animate_element(
-                            !cx.reduce_motion(),
-                            "title-search",
-                            Animation::new(MOTION_FAST).with_easing(ease_enter()),
-                            search,
-                            |this, t| this.w(px(250.0 * t)).opacity(t),
-                        ))
+                        this.child(
+                            div().w(px(250.0)).flex_shrink_0().child(
+                                Input::new(&self.search_input)
+                                    .h(px(28.0))
+                                    .aria_label("搜索文件")
+                                    .cleanable(true)
+                                    .prefix(
+                                        Icon::new(AppIcon::Search)
+                                            .size(px(14.0))
+                                            .text_color(palette.tertiary),
+                                    ),
+                            ),
+                        )
                     })
                     .child(
-                        Button::new("title-open")
-                            .ghost()
-                            .compact()
-                            .icon(Icon::new(AppIcon::FolderOpen).size(px(15.0)))
-                            .tooltip("打开压缩包  ⌘O")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.blur_search(window, cx);
-                                this.open_picker(window, cx);
-                            })),
+                        icon_button(
+                            "title-open",
+                            AppIcon::FolderOpen,
+                            format!("打开压缩包  {}", primary_shortcut("O")),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.blur_search(window, cx);
+                            this.open_picker(window, cx);
+                        })),
                     )
                     .child(
-                        Button::new("title-new")
-                            .ghost()
-                            .compact()
-                            .icon(Icon::new(AppIcon::Plus).size(px(16.0)))
-                            .tooltip("新建压缩包  ⌘N")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.blur_search(window, cx);
-                                this.open_new_archive(window, cx)
-                            })),
+                        icon_button(
+                            "title-new",
+                            AppIcon::Plus,
+                            format!("新建压缩包  {}", primary_shortcut("N")),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.blur_search(window, cx);
+                            this.open_new_archive(window, cx)
+                        })),
                     ),
             )
             .child(
@@ -721,7 +363,7 @@ impl ZipBoxApp {
                     .flex_shrink_0()
                     .bg(palette.separator),
             )
-            .child(div().w(px(64.0 * self.window_menu_anim)).flex_shrink_0())
+            .child(div().w(px(64.0 * progress)).flex_shrink_0())
             .child(
                 div()
                     .id("window-close")
@@ -757,26 +399,31 @@ impl ZipBoxApp {
                             .text_color(color(0x4C0000, 0.78)),
                     ),
             )
-            .when(
-                self.window_menu_open || self.window_menu_anim > 0.001,
-                |this| this.child(self.render_window_controls_menu(cx)),
-            )
+            .when(progress > 0.002, |this| {
+                this.child(self.render_window_controls_menu(progress, cx))
+            })
     }
 
-    fn render_window_controls_capsule(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_window_controls_capsule(
+        &self,
+        progress: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let palette = self.palette;
         div()
             .id("window-controls-capsule")
             .absolute()
             .top(px(WINDOW_CAPSULE_TOP))
             .right(px(WINDOW_CAPSULE_RIGHT))
-            .w(px(WINDOW_CAPSULE_WIDTH))
+            .w(px(WINDOW_CAPSULE_HEIGHT
+                + (WINDOW_CAPSULE_WIDTH - WINDOW_CAPSULE_HEIGHT)
+                    * progress))
             .h(px(WINDOW_CAPSULE_HEIGHT))
             .rounded(px(WINDOW_CAPSULE_HEIGHT / 2.0))
-            .bg(color(if palette.dark { 0x2A2B30 } else { 0xE9E9EC }, 0.96))
+            .bg(palette.popover)
             .border_1()
             .border_color(palette.border)
-            .opacity(self.window_menu_anim)
+            .opacity(progress)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_hover(cx.listener(|this, hovered, window, cx| {
                 if *hovered {
@@ -791,7 +438,11 @@ impl ZipBoxApp {
             }))
     }
 
-    fn render_window_controls_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_window_controls_menu(
+        &self,
+        progress: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         h_flex()
             .id("window-controls-menu")
             .absolute()
@@ -800,7 +451,7 @@ impl ZipBoxApp {
             .h(px(26.0))
             .gap(px(6.0))
             .items_center()
-            .opacity(self.window_menu_anim)
+            .opacity(progress)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_hover(cx.listener(|this, hovered, window, cx| {
                 if *hovered {
@@ -879,320 +530,64 @@ impl ZipBoxApp {
 
     fn render_main(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_tab = self.active_tab().is_some();
-        let show_preview = has_tab && self.settings.show_preview;
+        let preview_target = if has_tab && self.settings.show_preview {
+            px(PREVIEW_WIDTH)
+        } else {
+            px(0.0)
+        };
+        let animated_width = spring(
+            "preview-panel-width",
+            preview_target,
+            cx.theme().motion_tokens().spring_move,
+            window,
+            cx,
+        )
+        .clamp(px(0.0), px(PREVIEW_WIDTH));
+        let preview_width = if has_tab { animated_width } else { px(0.0) };
+        let preview_gap = px(PANE_GAP * f32::from(preview_width) / PREVIEW_WIDTH);
+        let center_width = window.viewport_size().width
+            - px(2.0 * WORKSPACE_PADDING + SIDEBAR_WIDTH + PANE_GAP)
+            - preview_width
+            - preview_gap;
+        let compact = center_width < px(640.0);
         h_flex()
             .size_full()
             .min_h_0()
             .items_stretch()
-            .gap(px(10.0))
-            .px(px(10.0))
-            .pt(px(10.0))
-            .pb(px(9.0))
-            .child(self.render_sidebar(window, cx))
+            .px(px(WORKSPACE_PADDING))
+            .py(px(WORKSPACE_PADDING))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .mr(px(PANE_GAP))
+                    .child(self.render_sidebar(window, cx)),
+            )
             .child(
                 div()
                     .flex_1()
                     .h_full()
                     .min_w_0()
                     .min_h_0()
-                    .child(self.render_center(window, cx)),
+                    .child(self.render_center(window, compact, cx)),
             )
-            .when(show_preview, |this| {
-                this.child(self.render_preview_panel(window, cx))
+            .when(preview_width > px(0.1), |this| {
+                this.child(
+                    div()
+                        .w(preview_width + preview_gap)
+                        .h_full()
+                        .flex_shrink_0()
+                        .pl(preview_gap)
+                        .child(self.render_preview_panel(window, preview_width, cx)),
+                )
             })
     }
 
-    fn render_sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = self.palette;
-        let shelf_empty = self.shelf.is_empty();
-        let shelf_items = self.shelf.len();
-        v_flex()
-            .w(px(SIDEBAR_WIDTH))
-            .h_full()
-            .flex_shrink_0()
-            .gap(px(10.0))
-            .pr(px(1.0))
-            .child(
-                v_flex()
-                    .id("file-box")
-                    .flex_1()
-                    .min_h_0()
-                    .gap(px(9.0))
-                    .p(px(11.0))
-                    .rounded(px(12.0))
-                    .bg(palette.sidebar)
-                    .border_1()
-                    .border_color(palette.border)
-                    .on_drop::<ArchiveDragPayload>(cx.listener(
-                        |this, payload: &ArchiveDragPayload, window, cx| {
-                            this.add_archive_to_shelf_from_payload(payload.clone(), window, cx);
-                        },
-                    ))
-                    .on_drop::<ExternalPaths>(cx.listener(
-                        |this, paths: &ExternalPaths, _window, cx| {
-                            this.shelf_add_external(paths.paths(), cx);
-                        },
-                    ))
-                    .drag_over::<ArchiveDragPayload>(move |style, _, _, _| {
-                        style.bg(palette.accent_soft)
-                    })
-                    .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(palette.accent_soft))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                Icon::new(AppIcon::Inbox)
-                                    .size(px(14.0))
-                                    .text_color(palette.accent),
-                            )
-                            .child(div().text_size(px(12.0)).font_semibold().child("文件盒"))
-                            .when(shelf_items > 0, |this| {
-                                this.child(tiny_pill(
-                                    &format!("{shelf_items}"),
-                                    palette.accent_soft,
-                                    palette.accent,
-                                ))
-                            })
-                            .child(div().flex_1())
-                            .when(!shelf_empty, |this| {
-                                this.child(
-                                    div()
-                                        .id("shelf-clear")
-                                        .role(Role::Button)
-                                        .aria_label("清空文件盒")
-                                        .size(px(24.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(5.0))
-                                        .hover(|this| this.bg(palette.hover))
-                                        .active(|this| this.bg(palette.selected))
-                                        .cursor_pointer()
-                                        .on_click(
-                                            cx.listener(|this, _, _window, cx| {
-                                                this.clear_shelf(cx)
-                                            }),
-                                        )
-                                        .child(
-                                            Icon::new(AppIcon::Trash)
-                                                .size(px(12.0))
-                                                .text_color(palette.tertiary),
-                                        ),
-                                )
-                            }),
-                    )
-                    .when(shelf_empty, |this| {
-                        this.child(
-                            v_flex()
-                                .flex_1()
-                                .min_h(px(96.0))
-                                .w_full()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(5.0))
-                                .rounded(px(9.0))
-                                .border_1()
-                                .border_dashed()
-                                .border_color(palette.border)
-                                .bg(color(0xFFFFFF, if palette.dark { 0.02 } else { 0.22 }))
-                                .child(
-                                    Icon::new(AppIcon::ArchiveRestore)
-                                        .size(px(26.0))
-                                        .text_color(palette.tertiary),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .font_medium()
-                                        .text_color(palette.secondary)
-                                        .child("拖到这里暂存"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(palette.tertiary)
-                                        .child("从压缩包拖入，稍后拖出到桌面"),
-                                ),
-                        )
-                    })
-                    .when(!shelf_empty, |this| {
-                        this.child(
-                            v_flex()
-                                .id("shelf-items-scroll")
-                                .flex_1()
-                                .min_h_0()
-                                .gap(px(3.0))
-                                .overflow_y_scroll()
-                                .children(self.shelf.iter().map(|item| {
-                                    let item_id = item.id;
-                                    let item_clone = item.clone();
-                                    h_flex()
-                                        .id(ElementId::Name(SharedString::from(format!(
-                                            "shelf-{}",
-                                            item_id
-                                        ))))
-                                        .h(px(38.0))
-                                        .gap(px(7.0))
-                                        .px(px(6.0))
-                                        .rounded(px(8.0))
-                                        .hover(|this| this.bg(palette.hover))
-                                        .active(|this| this.bg(palette.selected))
-                                        .group("shelf-item")
-                                        .on_mouse_down(
-                                            MouseButton::Right,
-                                            cx.listener(
-                                                move |this, event: &MouseDownEvent, window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.open_shelf_menu(
-                                                        item_id,
-                                                        event.position,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                },
-                                            ),
-                                        )
-                                        .on_drag(
-                                            ShelfDragPayload {
-                                                path: item.path.clone(),
-                                                name: item.name.clone(),
-                                                is_dir: item.is_dir,
-                                            },
-                                            |payload, _, _, cx| {
-                                                cx.new(|_| DragGhost {
-                                                    label: payload.name.clone(),
-                                                    count: 1,
-                                                    is_dir: payload.is_dir,
-                                                })
-                                            },
-                                        )
-                                        .external_drag_payload(
-                                            |payload: &ShelfDragPayload, _, _| {
-                                                Some(ExternalDragPayload::Files(
-                                                    FileDragPaths::new([(
-                                                        payload.path.clone(),
-                                                        payload.is_dir,
-                                                    )]),
-                                                ))
-                                            },
-                                        )
-                                        .child(
-                                            div()
-                                                .size(px(26.0))
-                                                .rounded(px(6.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .bg(if item.is_dir {
-                                                    palette.accent_soft
-                                                } else {
-                                                    palette.hover
-                                                })
-                                                .child(
-                                                    Icon::new(if item.is_dir {
-                                                        AppIcon::Folder
-                                                    } else {
-                                                        AppIcon::File
-                                                    })
-                                                    .size(px(13.0))
-                                                    .text_color(if item.is_dir {
-                                                        palette.accent
-                                                    } else {
-                                                        palette.secondary
-                                                    }),
-                                                ),
-                                        )
-                                        .child(
-                                            v_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .gap(px(1.0))
-                                                .child(
-                                                    div()
-                                                        .truncate()
-                                                        .text_size(px(11.0))
-                                                        .font_medium()
-                                                        .child(item.name.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .truncate()
-                                                        .text_size(px(10.0))
-                                                        .text_color(palette.tertiary)
-                                                        .child(item.source.clone()),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(ElementId::Name(SharedString::from(format!(
-                                                    "shelf-remove-{}",
-                                                    item_id
-                                                ))))
-                                                .role(Role::Button)
-                                                .aria_label("从文件盒移除")
-                                                .size(px(22.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded(px(5.0))
-                                                .opacity(0.0)
-                                                .hover(|this| this.bg(palette.hover))
-                                                .active(|this| this.bg(palette.selected))
-                                                .group_hover("shelf-item", |this| this.opacity(1.0))
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(
-                                                    move |this, _, _window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.remove_shelf_item(item_id, cx);
-                                                    },
-                                                ))
-                                                .child(
-                                                    Icon::new(AppIcon::X)
-                                                        .size(px(10.0))
-                                                        .text_color(palette.tertiary),
-                                                ),
-                                        )
-                                        .child(drag_handle_hint(palette))
-                                        .on_click(cx.listener(move |this, _, _window, _cx| {
-                                            if let Some(item) =
-                                                this.shelf.iter().find(|i| i.id == item_id)
-                                            {
-                                                reveal_in_file_manager(&item.path);
-                                            }
-                                            let _ = &item_clone;
-                                        }))
-                                })),
-                        )
-                        .child(
-                            h_flex()
-                                .gap(px(5.0))
-                                .child(
-                                    Button::new("shelf-export")
-                                        .outline()
-                                        .small()
-                                        .label("导出")
-                                        .icon(Icon::new(AppIcon::Download).size(px(12.0)))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.shelf_export(window, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new("shelf-compress")
-                                        .ghost()
-                                        .small()
-                                        .label("压缩")
-                                        .icon(Icon::new(AppIcon::Archive).size(px(12.0)))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.shelf_new_archive(window, cx)
-                                        })),
-                                ),
-                        )
-                    }),
-            )
-    }
-
-    fn render_center(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_center(
+        &self,
+        window: &mut Window,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let palette = self.palette;
         let Some(tab) = self.active_tab() else {
             return card_base(palette)
@@ -1211,7 +606,6 @@ impl ZipBoxApp {
         let selection = tab.selection.clone();
         let empty = rows.is_empty();
         let search_active = !tab.search.trim().is_empty();
-        let compact = self.settings.show_preview && window.viewport_size().width < px(1160.0);
         let nav_id = ElementId::Name(SharedString::from(format!(
             "archive-rows-{}-{}-{}",
             tab_id,
@@ -1237,6 +631,24 @@ impl ZipBoxApp {
                     .track_focus(&self.list_focus)
                     .key_context("FileList")
                     .role(Role::List)
+                    .aria_label("压缩包文件列表")
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key != "f10" || !event.keystroke.modifiers.shift { return; }
+                        let Some(tab) = this.active_tab() else { return; };
+                        let Some((index, row)) = tab.visible.iter().enumerate().find(|(_, row)| tab.preview_path.as_ref() == Some(&row.path))
+                            .or_else(|| tab.visible.iter().enumerate().next()) else { return; };
+                        let tab_id = tab.id;
+                        let row = row.clone();
+                        let pos = {
+                            let state = tab.scroll.0.borrow();
+                            let bounds = state.base_handle.bounds();
+                            let y = bounds.top() + state.base_handle.offset().y + px((index as f32 + 0.5) * ROW_HEIGHT);
+                            point(bounds.left() + px(28.0), y.clamp(bounds.top(), bounds.bottom()))
+                        };
+                        this.open_row_menu(tab_id, row, pos, window, cx);
+                        cx.stop_propagation();
+                        window.prevent_default();
+                    }))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                         this.list_focus.focus(window, cx);
                     }))
@@ -1274,7 +686,7 @@ impl ZipBoxApp {
                                                 &row.path,
                                                 row.is_dir,
                                                 palette.accent,
-                                                palette.accent_soft,
+                                                palette.dark,
                                             );
                                             let drag_paths = if selection_for_list.contains(&row.path)
                                             {
@@ -1303,7 +715,7 @@ impl ZipBoxApp {
                                             let row_element = h_flex()
                                                 .id(ElementId::Name(SharedString::from(format!(
                                                     "row-{}-{}",
-                                                    tab_id, index
+                                                    tab_id, row.path
                                                 ))))
                                                 .role(Role::ListItem)
                                                 .aria_selected(selected)
@@ -1322,7 +734,8 @@ impl ZipBoxApp {
                                                 .px(px(8.0))
                                                 .gap(px(8.0))
                                                 .items_center()
-                                                .rounded(px(6.0))
+                                                .relative()
+                                                .rounded(px(RADIUS_CONTROL))
                                                 .bg(if selected {
                                                     palette.selected
                                                 } else {
@@ -1330,14 +743,14 @@ impl ZipBoxApp {
                                                 })
                                                 .hover(move |this| {
                                                     this.bg(if selected {
-                                                        palette.accent_soft_strong
+                                                        palette.selected_hover
                                                     } else {
                                                         palette.hover
                                                     })
                                                 })
                                                 .active(move |this| {
                                                     this.bg(if selected {
-                                                        palette.accent_soft_strong
+                                                        palette.selected_hover
                                                     } else {
                                                         palette.selected
                                                     })
@@ -1409,20 +822,14 @@ impl ZipBoxApp {
                                                             .flatten()
                                                     },
                                                 )
+                                                .when(selected, |this| {
+                                                    this.child(div().absolute().left_0().top(px(8.0))
+                                                        .w(px(3.0)).h(px(22.0)).rounded(px(1.5))
+                                                        .bg(palette.selection_indicator))
+                                                })
                                                 .child(
-                                                    div()
-                                                        .size(px(26.0))
-                                                        .flex_shrink_0()
-                                                        .rounded(px(6.0))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .bg(visual.background)
-                                                        .child(
-                                                            Icon::new(visual.icon)
-                                                                .size(px(14.0))
-                                                                .text_color(visual.color),
-                                                        ),
+                                                    div().w(px(22.0)).flex_shrink_0().flex().justify_center()
+                                                        .child(Icon::new(visual.icon).size(px(18.0)).text_color(visual.color)),
                                                 )
                                                 .child(
                                                     v_flex()
@@ -1437,18 +844,15 @@ impl ZipBoxApp {
                                                                     div()
                                                                         .min_w_0()
                                                                         .truncate()
-                                                                        .text_size(px(12.5))
+                                                                        .text_size(px(13.0))
                                                                         .when(row.is_dir, |this| {
                                                                             this.font_medium()
                                                                         })
                                                                         .child(row.name.clone()),
                                                                 )
-                                                                .when(row.is_archive, |this| {
-                                                                    this.child(tiny_pill(
-                                                                        "内部压缩包",
-                                                                        palette.hover,
-                                                                        palette.tertiary,
-                                                                    ))
+                                                                .when(row.is_archive && !compact_columns, |this| {
+                                                                    this.child(div().flex_shrink_0().text_size(px(11.0))
+                                                                        .text_color(palette.tertiary).child("内部压缩包"))
                                                                 }),
                                                         )
                                                         .when_some(
@@ -1459,7 +863,7 @@ impl ZipBoxApp {
                                                                 this.child(
                                                                     div()
                                                                         .truncate()
-                                                                        .text_size(px(10.0))
+                                                                        .text_size(px(11.0))
                                                                         .text_color(palette.tertiary)
                                                                         .child(parent),
                                                                 )
@@ -1468,7 +872,7 @@ impl ZipBoxApp {
                                                 )
                                                 .child(
                                                     div()
-                                                        .w(px(16.0))
+                                                        .w(px(COL_LOCK))
                                                         .flex_shrink_0()
                                                         .flex()
                                                         .justify_center()
@@ -1482,10 +886,11 @@ impl ZipBoxApp {
                                                 )
                                                 .child(
                                                     div()
-                                                        .w(px(80.0))
+                                                        .w(px(COL_SIZE))
                                                         .flex_shrink_0()
                                                         .text_right()
-                                                        .text_size(px(11.0))
+                                                        .font_features(tabular_numbers())
+                                                        .text_size(px(12.0))
                                                         .text_color(palette.secondary)
                                                         .child(if row.is_dir {
                                                             "—".to_string()
@@ -1496,10 +901,11 @@ impl ZipBoxApp {
                                                 .when(!compact_columns, |this| {
                                                     this.child(
                                                         div()
-                                                            .w(px(76.0))
+                                                            .w(px(COL_PACKED))
                                                             .flex_shrink_0()
                                                             .text_right()
-                                                            .text_size(px(11.0))
+                                                            .font_features(tabular_numbers())
+                                                            .text_size(px(12.0))
                                                             .text_color(palette.tertiary)
                                                             .child(if row.is_dir {
                                                                 "—".to_string()
@@ -1510,20 +916,22 @@ impl ZipBoxApp {
                                                 })
                                                 .child(
                                                     div()
-                                                        .w(px(108.0))
+                                                        .w(px(COL_MODIFIED))
                                                         .flex_shrink_0()
                                                         .text_right()
-                                                        .text_size(px(11.0))
+                                                        .font_features(tabular_numbers())
+                                                        .text_size(px(12.0))
                                                         .text_color(palette.tertiary)
                                                         .child(format_date(row.modified)),
                                                 )
                                                 .when(!compact_columns, |this| {
                                                     this.child(
                                                         div()
-                                                            .w(px(46.0))
+                                                            .w(px(COL_RATIO))
                                                             .flex_shrink_0()
                                                             .text_right()
-                                                            .text_size(px(11.0))
+                                                            .font_features(tabular_numbers())
+                                                            .text_size(px(12.0))
                                                             .text_color(palette.tertiary)
                                                             .child(if row.is_dir {
                                                                 String::new()
@@ -1544,7 +952,7 @@ impl ZipBoxApp {
                                 )
                                 .h_full()
                                 .track_scroll(&tab.scroll),
-                                |this, t| this.opacity(0.45 + 0.55 * t).mt(px(4.0) * (1.0 - t)),
+                                |this, t| this.opacity(0.6 + 0.4 * t),
                             ),
                         )
                     }),
@@ -1554,88 +962,65 @@ impl ZipBoxApp {
 
     fn render_welcome(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
-        let content = v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap(px(16.0))
-            .p(px(32.0))
-            .child(
-                div()
-                    .size(px(86.0))
-                    .rounded(px(6.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(linear_gradient(
-                        145.0,
-                        linear_color_stop(palette.accent, 0.0),
-                        linear_color_stop(palette.accent_hover, 1.0),
-                    ))
-                    .child(
-                        Icon::new(AppIcon::ArchiveRestore)
-                            .size(px(42.0))
-                            .text_color(palette.on_accent),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .text_size(px(25.0))
-                            .font_semibold()
-                            .text_color(palette.text)
-                            .child("把压缩包拖进来"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(palette.secondary)
-                            .child("打开、浏览、预览与解压，一次完成"),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap(px(8.0))
-                    .child(
-                        Button::new("welcome-open")
-                            .primary()
-                            .label("打开压缩包")
-                            .icon(Icon::new(AppIcon::FolderOpen).size(px(15.0)))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_picker(window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("welcome-new")
-                            .outline()
-                            .label("新建压缩包")
-                            .icon(Icon::new(AppIcon::Plus).size(px(15.0)))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| {
+        let content =
+            v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap(px(16.0))
+                .p(px(32.0))
+                .child(
+                    Icon::new(AppIcon::ArchiveRestore)
+                        .size(px(52.0))
+                        .text_color(palette.secondary),
+                )
+                .child(
+                    v_flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_size(px(24.0))
+                                .font_medium()
+                                .text_color(palette.text)
+                                .child("打开压缩包"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(palette.secondary)
+                                .text_center()
+                                .child("将压缩包拖到此处，或从本机选择文件。"),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(8.0))
+                        .child(
+                            Button::new("welcome-open")
+                                .primary()
+                                .label("打开压缩包")
+                                .icon(Icon::new(AppIcon::FolderOpen).size(px(15.0)))
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.open_picker(window, cx)),
+                                ),
+                        )
+                        .child(
+                            Button::new("welcome-new")
+                                .outline()
+                                .label("新建压缩包")
+                                .icon(Icon::new(AppIcon::Plus).size(px(15.0)))
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_new_archive(window, cx)
-                                }),
-                            ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap(px(14.0))
-                    .pt(px(10.0))
-                    .text_size(px(10.5))
-                    .text_color(palette.tertiary)
-                    .child(hint_item(AppIcon::Search, "⌘F 搜索"))
-                    .child(hint_item(AppIcon::Eye, "⌘P 预览栏"))
-                    .child(hint_item(AppIcon::Download, "⌘E 解压")),
-            );
+                                })),
+                        ),
+                );
         animate_element(
             !cx.reduce_motion(),
             "welcome-hero",
             Animation::new(MOTION_ENTER).with_easing(ease_enter()),
             content,
-            |this, t| this.opacity(t).mt(px(12.0) * (1.0 - t)),
+            |this, t| this.opacity(0.5 + 0.5 * t),
         )
     }
 
@@ -1671,44 +1056,32 @@ impl ZipBoxApp {
                 crumbs.push((segment.to_string(), path.clone()));
             }
         }
+        let crumb_count = crumbs.len();
         h_flex()
-            .h(px(50.0))
+            .h(px(52.0))
             .flex_shrink_0()
             .items_center()
-            .gap(px(6.0))
-            .px(px(11.0))
+            .gap(px(4.0))
+            .px(px(12.0))
             .border_b_1()
             .border_color(palette.separator)
-            .bg(color(0xFFFFFF, if palette.dark { 0.02 } else { 0.14 }))
             .child(
-                Button::new("nav-back")
-                    .ghost()
-                    .compact()
+                icon_button("nav-back", AppIcon::ChevronLeft, "后退")
                     .disabled(!can_back)
-                    .icon(Icon::new(AppIcon::ChevronLeft).size(px(15.0)))
-                    .tooltip("后退")
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.go_back(tab_id, window, cx)),
                     ),
             )
             .child(
-                Button::new("nav-forward")
-                    .ghost()
-                    .compact()
+                icon_button("nav-forward", AppIcon::ChevronRight, "前进")
                     .disabled(!can_forward)
-                    .icon(Icon::new(AppIcon::ChevronRight).size(px(15.0)))
-                    .tooltip("前进")
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.go_forward(tab_id, window, cx)),
                     ),
             )
             .child(
-                Button::new("nav-up")
-                    .ghost()
-                    .compact()
+                icon_button("nav-up", AppIcon::ArrowUp, "上一级")
                     .disabled(!can_up)
-                    .icon(Icon::new(AppIcon::ArrowUp).size(px(14.0)))
-                    .tooltip("上一级")
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.go_up(tab_id, window, cx)),
                     ),
@@ -1722,14 +1095,14 @@ impl ZipBoxApp {
                         .flex()
                         .items_center()
                         .gap(px(4.0))
-                        .rounded(px(6.0))
+                        .rounded(px(RADIUS_CONTROL))
                         .bg(palette.hover)
                         .hover(|this| this.bg(palette.selected))
                         .active(|this| this.bg(palette.accent_soft_strong))
                         .cursor_pointer()
                         .text_size(px(11.0))
                         .font_medium()
-                        .text_color(palette.control)
+                        .text_color(palette.selection_indicator)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.pop_nested_level(tab_id, window, cx)
                         }))
@@ -1739,9 +1112,10 @@ impl ZipBoxApp {
             })
             .child(
                 h_flex()
+                    .id("archive-breadcrumbs")
                     .flex_1()
                     .min_w_0()
-                    .overflow_hidden()
+                    .overflow_x_scroll()
                     .gap(px(2.0))
                     .items_center()
                     .when(search_active, |this| {
@@ -1751,7 +1125,7 @@ impl ZipBoxApp {
                                 .items_center()
                                 .px(px(7.0))
                                 .h(px(24.0))
-                                .rounded(px(6.0))
+                                .rounded(px(RADIUS_CONTROL))
                                 .bg(palette.hover)
                                 .child(
                                     Icon::new(AppIcon::Search)
@@ -1770,7 +1144,7 @@ impl ZipBoxApp {
                     .when(!search_active, |this| {
                         this.children(crumbs.into_iter().enumerate().flat_map(
                             |(index, (label, path))| {
-                                let is_last = index == 0 && current_dir.is_empty();
+                                let is_last = index + 1 == crumb_count;
                                 let mut elements: Vec<AnyElement> = Vec::new();
                                 if index > 0 {
                                     elements.push(
@@ -1787,7 +1161,8 @@ impl ZipBoxApp {
                                             "crumb-{}-{}",
                                             tab_id, index
                                         ))))
-                                        .h(px(24.0))
+                                        .h(px(28.0))
+                                        .flex_shrink_0()
                                         .max_w(px(if is_root && current_dir.is_empty() {
                                             180.0
                                         } else {
@@ -1844,9 +1219,14 @@ impl ZipBoxApp {
                     .bg(palette.separator),
             )
             .child(
-                icon_button("toggle-preview", AppIcon::PanelRight, "显示/隐藏预览  ⌘P")
-                    .toggled(self.settings.show_preview)
-                    .on_click(cx.listener(|this, _, _window, cx| this.toggle_preview(cx))),
+                icon_button(
+                    "toggle-preview",
+                    AppIcon::PanelRight,
+                    format!("显示/隐藏预览  {}", primary_shortcut("P")),
+                )
+                .toggled(self.settings.show_preview)
+                .selected(self.settings.show_preview)
+                .on_click(cx.listener(|this, _, _window, cx| this.toggle_preview(cx))),
             )
             .child(
                 Button::new("extract")
@@ -1867,11 +1247,8 @@ impl ZipBoxApp {
             )
             .child(
                 icon_button("more-actions", AppIcon::Ellipsis, "更多").on_click(cx.listener(
-                    |this, event: &ClickEvent, _window, cx| {
-                        let pos = event
-                            .mouse_position()
-                            .unwrap_or_else(|| point(px(0.0), px(0.0)));
-                        this.open_more_menu(pos, cx);
+                    |this, event: &ClickEvent, window, cx| {
+                        this.open_more_menu(event.position(), window, cx);
                     },
                 )),
             )
@@ -1897,7 +1274,7 @@ impl ZipBoxApp {
             "名称"
         };
         h_flex()
-            .h(px(29.0))
+            .h(px(32.0))
             .flex_shrink_0()
             .items_center()
             .mx(px(6.0))
@@ -1905,29 +1282,25 @@ impl ZipBoxApp {
             .gap(px(8.0))
             .border_b_1()
             .border_color(palette.separator)
-            .text_size(px(11.0))
-            .font_semibold()
+            .text_size(px(12.0))
+            .font_medium()
             .text_color(palette.secondary)
             .child(sort_header(
                 "col-name",
                 name_label,
                 SortKey::Name,
-                sort_key,
-                sort_asc,
-                true,
-                0.0,
+                (sort_key == SortKey::Name).then_some(sort_asc),
+                None,
                 palette,
                 cx,
             ))
-            .child(div().w(px(16.0)))
+            .child(div().w(px(COL_LOCK)))
             .child(sort_header(
                 "col-size",
                 "大小",
                 SortKey::Size,
-                sort_key,
-                sort_asc,
-                false,
-                80.0,
+                (sort_key == SortKey::Size).then_some(sort_asc),
+                Some(px(COL_SIZE)),
                 palette,
                 cx,
             ))
@@ -1936,10 +1309,8 @@ impl ZipBoxApp {
                     "col-packed",
                     "压缩后",
                     SortKey::Compressed,
-                    sort_key,
-                    sort_asc,
-                    false,
-                    76.0,
+                    (sort_key == SortKey::Compressed).then_some(sort_asc),
+                    Some(px(COL_PACKED)),
                     palette,
                     cx,
                 ))
@@ -1948,15 +1319,18 @@ impl ZipBoxApp {
                 "col-modified",
                 "修改日期",
                 SortKey::Modified,
-                sort_key,
-                sort_asc,
-                false,
-                108.0,
+                (sort_key == SortKey::Modified).then_some(sort_asc),
+                Some(px(COL_MODIFIED)),
                 palette,
                 cx,
             ))
             .when(!compact, |this| {
-                this.child(div().w(px(46.0)).text_align(TextAlign::Right).child("比例"))
+                this.child(
+                    div()
+                        .w(px(COL_RATIO))
+                        .text_align(TextAlign::Right)
+                        .child("比例"),
+                )
             })
             .into_any_element()
     }
@@ -2000,6 +1374,18 @@ impl ZipBoxApp {
                         "这个文件夹是空的"
                     }),
             )
+            .when(search_active, |this| {
+                this.child(
+                    Button::new("empty-clear-search")
+                        .ghost()
+                        .small()
+                        .label("清空搜索")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.search_input
+                                .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+                        })),
+                )
+            })
             .when(!search_active && !at_root, |this| {
                 this.child(
                     Button::new("empty-up")
@@ -2017,33 +1403,26 @@ impl ZipBoxApp {
     fn render_preview_panel(
         &self,
         window: &mut Window,
+        width: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = self.palette;
-        let panel = div()
-            .w(px(PREVIEW_WIDTH))
+        div()
+            .w(width)
             .h_full()
             .flex_shrink_0()
             .overflow_hidden()
             .child(
-                v_flex().w(px(PREVIEW_WIDTH)).h_full().child(
-                    card_base(palette)
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .child(self.render_preview_header(window, cx))
-                        .child(self.render_preview_body(window, cx))
-                        .child(self.render_preview_footer(window, cx)),
-                ),
-            );
-        animate_element(
-            !cx.reduce_motion(),
-            "preview-panel",
-            Animation::new(MOTION_STANDARD).with_easing(ease_enter()),
-            panel,
-            |this, t| this.w(px(PREVIEW_WIDTH * t)).opacity(0.45 + 0.55 * t),
-        )
+                card_base(palette)
+                    .w(px(PREVIEW_WIDTH))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_preview_header(window, cx))
+                    .child(self.render_preview_body(window, cx))
+                    .child(self.render_preview_footer(window, cx)),
+            )
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2062,7 +1441,7 @@ impl ZipBoxApp {
                 )
                 .child(
                     div()
-                        .max_w(px(220.0))
+                        .max_w(px(180.0))
                         .truncate()
                         .text_size(px(11.0))
                         .font_medium()
@@ -2100,7 +1479,10 @@ impl ZipBoxApp {
                 })
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .min_w_0()
+                        .truncate()
+                        .font_features(tabular_numbers())
+                        .text_size(px(11.5))
                         .text_color(palette.tertiary)
                         .child(format!(
                             "{} 文件 · {} 目录 · {} · 压缩率 {}",
@@ -2113,7 +1495,7 @@ impl ZipBoxApp {
         } else {
             left = left.child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(11.5))
                     .text_color(palette.tertiary)
                     .child("就绪"),
             );
@@ -2125,7 +1507,7 @@ impl ZipBoxApp {
             .when(selected > 0, |this| {
                 this.child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(11.5))
                         .font_medium()
                         .text_color(palette.secondary)
                         .child(format!(
@@ -2140,7 +1522,7 @@ impl ZipBoxApp {
                     h_flex()
                         .gap(px(5.0))
                         .items_center()
-                        .text_size(px(10.5))
+                        .text_size(px(11.5))
                         .text_color(palette.tertiary)
                         .child(Spinner::new().color(palette.accent))
                         .child("处理中"),
@@ -2148,28 +1530,24 @@ impl ZipBoxApp {
             })
             .when(active.is_some(), |this| {
                 this.child(
-                    Button::new("status-reveal")
-                        .ghost()
-                        .compact()
-                        .icon(Icon::new(AppIcon::SquareArrowOutUpRight).size(px(12.0)))
-                        .tooltip("在文件管理器中显示")
-                        .on_click(cx.listener(|this, _, _window, _cx| {
-                            if let Some(tab) = this.active_tab() {
-                                reveal_in_file_manager(&tab.archive().display_path);
-                            }
-                        })),
+                    icon_button(
+                        "status-reveal",
+                        AppIcon::SquareArrowOutUpRight,
+                        "在文件管理器中显示",
+                    )
+                    .on_click(cx.listener(|this, _, _window, _cx| {
+                        if let Some(tab) = this.active_tab() {
+                            reveal_in_file_manager(&tab.archive().display_path);
+                        }
+                    })),
                 )
             })
             .child(
-                Button::new("status-settings")
-                    .ghost()
-                    .compact()
-                    .icon(Icon::new(AppIcon::Settings).size(px(13.0)))
-                    .tooltip("设置")
+                icon_button("status-settings", AppIcon::Settings, "设置")
                     .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
             );
         h_flex()
-            .h(px(30.0))
+            .h(px(34.0))
             .flex_shrink_0()
             .items_center()
             .justify_between()
@@ -2177,76 +1555,43 @@ impl ZipBoxApp {
             .gap(px(10.0))
             .border_t_1()
             .border_color(palette.separator)
-            .bg(color(0xFFFFFF, if palette.dark { 0.02 } else { 0.10 }))
+            .bg(palette.toolbar)
             .child(left)
             .child(right)
     }
-}
-
-fn drag_handle_hint(palette: Palette) -> impl IntoElement {
-    div()
-        .w(px(8.0))
-        .flex_shrink_0()
-        .flex()
-        .justify_center()
-        .opacity(0.45)
-        .child(v_flex().gap(px(2.0)).children((0..3).map(|_| {
-            div()
-                .size(px(2.0))
-                .rounded(px(1.0))
-                .bg(palette.tertiary)
-                .into_any_element()
-        })))
-}
-
-fn hint_item(icon: AppIcon, text: &str) -> impl IntoElement {
-    h_flex()
-        .gap(px(4.0))
-        .items_center()
-        .child(Icon::new(icon).size(px(11.0)))
-        .child(text.to_string())
-}
-
-fn info_stat(label: &str, value: String, palette: Palette) -> impl IntoElement {
-    v_flex()
-        .gap(px(1.0))
-        .child(
-            div()
-                .text_size(px(10.0))
-                .text_color(palette.tertiary)
-                .child(label.to_string()),
-        )
-        .child(
-            div()
-                .text_size(px(11.5))
-                .font_semibold()
-                .text_color(palette.text)
-                .child(value),
-        )
 }
 
 fn sort_header(
     id: &'static str,
     label: &str,
     key: SortKey,
-    current: SortKey,
-    asc: bool,
-    is_flex: bool,
-    width: f32,
+    direction: Option<bool>,
+    width: Option<Pixels>,
     palette: Palette,
     cx: &mut Context<ZipBoxApp>,
 ) -> impl IntoElement {
-    let active = key == current;
     h_flex()
         .id(id)
+        .role(Role::Button)
+        .aria_label(format!(
+            "按{label}排序{}",
+            match direction {
+                Some(true) => "，当前升序",
+                Some(false) => "，当前降序",
+                None => "",
+            }
+        ))
+        .focusable()
+        .tab_stop(true)
         .h_full()
         .items_center()
         .gap(px(3.0))
-        .when(is_flex, |this| this.flex_1())
-        .when(!is_flex, |this| this.w(px(width)).justify_end())
+        .when(width.is_none(), |this| this.flex_1().min_w_0())
+        .when_some(width, |this, width| this.w(width).justify_end())
         .cursor_pointer()
-        .hover(move |this| this.text_color(palette.secondary))
-        .active(move |this| this.text_color(palette.text))
+        .hover(move |this| this.text_color(palette.text))
+        .focus_visible(move |this| this.bg(palette.selected))
+        .active(move |this| this.text_color(palette.selection_indicator))
         .on_click(cx.listener(move |this, _, _window, cx| {
             if let Some(tab) = this.active_tab() {
                 let tab_id = tab.id;
@@ -2255,7 +1600,7 @@ fn sort_header(
             }
         }))
         .child(label.to_string())
-        .when(active, |this| {
+        .when_some(direction, |this, asc| {
             this.child(
                 Icon::new(if asc {
                     AppIcon::ChevronUp
@@ -2263,7 +1608,7 @@ fn sort_header(
                     AppIcon::ChevronDown
                 })
                 .size(px(11.0))
-                .text_color(palette.control),
+                .text_color(palette.selection_indicator),
             )
         })
 }
@@ -2316,47 +1661,16 @@ impl ZipBoxApp {
             )
             .when(can_quicklook, |this| {
                 this.child(
-                    div()
-                        .id("preview-quicklook")
-                        .role(Role::Button)
-                        .aria_label("快速预览")
-                        .size(px(26.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.0))
-                        .hover(|this| this.bg(palette.hover))
-                        .active(|this| this.bg(palette.selected))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
+                    icon_button("preview-quicklook", AppIcon::Maximize2, "快速预览").on_click(
+                        cx.listener(|this, _, window, cx| {
                             let _ = this.quick_look_selected(window, cx);
-                        }))
-                        .child(
-                            Icon::new(AppIcon::Maximize2)
-                                .size(px(13.0))
-                                .text_color(palette.secondary),
-                        ),
+                        }),
+                    ),
                 )
             })
             .child(
-                div()
-                    .id("preview-close")
-                    .role(Role::Button)
-                    .aria_label("关闭预览栏")
-                    .size(px(26.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.0))
-                    .hover(|this| this.bg(palette.hover))
-                    .active(|this| this.bg(palette.selected))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _window, cx| this.toggle_preview(cx)))
-                    .child(
-                        Icon::new(AppIcon::X)
-                            .size(px(13.0))
-                            .text_color(palette.tertiary),
-                    ),
+                icon_button("preview-close", AppIcon::X, "关闭预览栏")
+                    .on_click(cx.listener(|this, _, _window, cx| this.toggle_preview(cx))),
             )
     }
 
@@ -2474,25 +1788,16 @@ impl ZipBoxApp {
                     .justify_center()
                     .gap(px(9.0))
                     .child(
-                        div()
-                            .size(px(62.0))
-                            .rounded(px(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(palette.accent_soft)
-                            .child(
-                                Icon::new(AppIcon::FolderOpen)
-                                    .size(px(30.0))
-                                    .text_color(palette.accent),
-                            ),
+                        Icon::new(AppIcon::FolderOpen)
+                            .size(px(40.0))
+                            .text_color(palette.secondary),
                     )
                     .child(
                         div()
                             .max_w(px(220.0))
                             .truncate()
                             .text_size(px(13.0))
-                            .font_semibold()
+                            .font_medium()
                             .child(entry.name().to_string()),
                     )
                     .child(
@@ -2529,15 +1834,15 @@ impl ZipBoxApp {
                 .child(
                     div()
                         .w_full()
-                        .rounded(px(6.0))
-                        .bg(color(0x000000, if palette.dark { 0.22 } else { 0.035 }))
+                        .rounded(px(RADIUS_CONTROL))
+                        .bg(palette.hover)
                         .p(px(8.0))
                         .child(
                             img(path.clone())
                                 .object_fit(ObjectFit::Contain)
                                 .w_full()
                                 .max_h(px(330.0))
-                                .rounded(px(6.0)),
+                                .rounded(px(RADIUS_CONTROL)),
                         ),
                 )
                 .into_any_element(),
@@ -2545,6 +1850,7 @@ impl ZipBoxApp {
                 content,
                 truncated,
                 bytes,
+                ..
             } => text_preview(
                 content,
                 *truncated,
@@ -2557,6 +1863,7 @@ impl ZipBoxApp {
                 content,
                 truncated,
                 bytes,
+                ..
             } => {
                 let mut boxed = v_flex().size_full().p(px(12.0)).gap(px(6.0)).child(
                     TextView::markdown(
@@ -2603,25 +1910,11 @@ impl ZipBoxApp {
                 .gap(px(10.0))
                 .p(px(24.0))
                 .child(
-                    div()
-                        .size(px(64.0))
-                        .rounded(px(6.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(color(0xF2993D, 0.14))
-                        .child(
-                            Icon::new(AppIcon::FileArchive)
-                                .size(px(30.0))
-                                .text_color(color(0xF2993D, 1.0)),
-                        ),
+                    Icon::new(AppIcon::FileArchive)
+                        .size(px(40.0))
+                        .text_color(palette.secondary),
                 )
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_semibold()
-                        .child("内部压缩包"),
-                )
+                .child(div().text_size(px(13.0)).font_medium().child("内部压缩包"))
                 .child(
                     div()
                         .text_size(px(11.0))
@@ -2676,27 +1969,16 @@ impl ZipBoxApp {
             .gap(px(10.0))
             .p(px(22.0))
             .child(
-                div()
-                    .size(px(72.0))
-                    .rounded(px(6.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(linear_gradient(
-                        145.0,
-                        linear_color_stop(palette.accent, 0.18),
-                        linear_color_stop(color(0x7B61FF, 0.14), 1.0),
-                    ))
-                    .child(
-                        Icon::new(AppIcon::Archive)
-                            .size(px(34.0))
-                            .text_color(palette.accent),
-                    ),
+                Icon::new(AppIcon::Archive)
+                    .size(px(44.0))
+                    .text_color(palette.secondary),
             )
             .child(
                 div()
                     .text_size(px(13.0))
-                    .font_semibold()
+                    .font_medium()
+                    .max_w(px(260.0))
+                    .truncate()
                     .child(archive.display_name.clone()),
             )
             .child(
@@ -2751,7 +2033,7 @@ impl ZipBoxApp {
             .flex_shrink_0()
             .border_t_1()
             .border_color(palette.separator)
-            .bg(color(0xFFFFFF, if palette.dark { 0.018 } else { 0.18 }))
+            .bg(palette.hover)
             .child(
                 v_flex()
                     .gap(px(4.0))
@@ -2764,7 +2046,7 @@ impl ZipBoxApp {
                                 &entry.path,
                                 entry.is_dir,
                                 palette.accent,
-                                palette.accent_soft,
+                                palette.dark,
                             );
                             visual.label.to_string()
                         },
@@ -2798,8 +2080,8 @@ impl ZipBoxApp {
             )
             .child(
                 h_flex()
-                    .gap(px(6.0))
-                    .p(px(10.0))
+                    .gap(px(8.0))
+                    .p(px(12.0))
                     .when(!entry.is_dir, |this| {
                         this.child(
                             Button::new("preview-extract")
@@ -2830,11 +2112,7 @@ impl ZipBoxApp {
                     })
                     .when(entry.is_archive(), |this| {
                         this.child(
-                            Button::new("preview-inner")
-                                .ghost()
-                                .small()
-                                .label("浏览内部")
-                                .icon(Icon::new(AppIcon::FolderOpen).size(px(12.0)))
+                            icon_button("preview-inner", AppIcon::FolderOpen, "浏览内部压缩包")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.browse_folder_for_preview(window, cx)
                                 })),
@@ -2845,7 +2123,7 @@ impl ZipBoxApp {
             .into_any_element()
     }
 
-    fn render_job_card(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_job_card(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
         let Some(job) = &self.job else {
             return div().into_any_element();
@@ -2857,20 +2135,14 @@ impl ZipBoxApp {
             .unwrap_or_default();
         let percent = (progress.fraction() * 100.0).round() as u32;
         let indeterminate = progress.total == 0;
-        let viewport = window.viewport_size();
-        let _ = viewport;
-        let card = v_flex()
+        let card = popover_surface(palette)
+            .v_flex()
             .absolute()
             .right(px(14.0))
             .bottom(px(38.0))
             .w(px(330.0))
             .gap(px(7.0))
             .p(px(12.0))
-            .rounded(px(RADIUS_POPOVER))
-            .bg(palette.card)
-            .border_1()
-            .border_color(palette.border)
-            .shadow_md()
             .child(
                 h_flex()
                     .gap(px(7.0))
@@ -2881,13 +2153,14 @@ impl ZipBoxApp {
                             .flex_1()
                             .truncate()
                             .text_size(px(11.5))
-                            .font_semibold()
+                            .font_medium()
                             .child(job.title.clone()),
                     )
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .text_color(palette.tertiary)
+                            .text_size(px(12.0))
+                            .font_features(tabular_numbers())
+                            .text_color(palette.secondary)
                             .child(if indeterminate {
                                 String::new()
                             } else {
@@ -2895,58 +2168,25 @@ impl ZipBoxApp {
                             }),
                     )
                     .child(
-                        div()
-                            .id("job-cancel")
-                            .h(px(20.0))
-                            .px(px(6.0))
-                            .flex()
-                            .items_center()
-                            .rounded(px(5.0))
-                            .hover(|this| this.bg(palette.hover))
-                            .active(|this| this.bg(palette.selected))
-                            .cursor_pointer()
-                            .text_size(px(10.5))
-                            .text_color(palette.secondary)
-                            .on_click(cx.listener(|this, _, _window, cx| this.cancel_job(cx)))
-                            .child(if job.cancelling {
-                                "正在取消…".to_string()
+                        Button::new("job-cancel")
+                            .ghost()
+                            .small()
+                            .disabled(job.cancelling)
+                            .label(if job.cancelling {
+                                "正在取消…"
                             } else {
-                                "取消".to_string()
-                            }),
+                                "取消"
+                            })
+                            .on_click(cx.listener(|this, _, _window, cx| this.cancel_job(cx))),
                     ),
             )
             .child(
-                div()
-                    .h(px(5.0))
-                    .w_full()
-                    .rounded(px(3.0))
-                    .bg(color(0x000000, if palette.dark { 0.28 } else { 0.06 }))
-                    .overflow_hidden()
-                    .when(!indeterminate, |this| {
-                        this.child(
-                            div()
-                                .h_full()
-                                .w(relative(progress.fraction().max(0.02)))
-                                .rounded(px(3.0))
-                                .bg(palette.accent),
-                        )
-                    })
-                    .when(indeterminate, |this| {
-                        this.child(
-                            div()
-                                .h_full()
-                                .w(px(90.0))
-                                .rounded(px(3.0))
-                                .bg(palette.accent)
-                                .with_animation(
-                                    "job-indeterminate",
-                                    Animation::new(Duration::from_millis(1100))
-                                        .repeat()
-                                        .with_easing(ease_in_out),
-                                    |this, t| this.ml(px(250.0) * t),
-                                ),
-                        )
-                    }),
+                Progress::new(("job-progress", job.id))
+                    .small()
+                    .color(palette.control)
+                    .value(progress.fraction() * 100.0)
+                    .loading(indeterminate)
+                    .accessibility_label(job.title.clone()),
             )
             .child(
                 div()
@@ -2990,21 +2230,23 @@ impl ZipBoxApp {
             ToastKind::Error => (AppIcon::CircleAlert, palette.danger),
         };
         let generation = toast.generation;
-        let pill = h_flex()
+        let pill = popover_surface(palette)
+            .h_flex()
+            .id("toast-pill")
+            .role(if matches!(toast.kind, ToastKind::Error) {
+                Role::Alert
+            } else {
+                Role::Status
+            })
             .max_w(px(520.0))
             .gap(px(8.0))
             .items_center()
-            .px(px(13.0))
-            .py(px(9.0))
-            .rounded(px(RADIUS_POPOVER))
-            .bg(palette.card)
-            .border_1()
-            .border_color(palette.border)
-            .shadow_md()
+            .px(px(16.0))
+            .py(px(10.0))
             .child(Icon::new(icon).size(px(15.0)).text_color(icon_color))
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(13.0))
                     .font_medium()
                     .text_color(palette.text)
                     .child(toast.message.clone()),
@@ -3042,7 +2284,7 @@ impl ZipBoxApp {
         let y = (hover.pos.y + px(14.0))
             .min(viewport.height - px(250.0))
             .max(px(54.0));
-        let visual = file_visual_for(&hover.path, false, palette.accent, palette.accent_soft);
+        let visual = file_visual_for(&hover.path, false, palette.accent, palette.dark);
         let entry = self
             .active_tab()
             .and_then(|tab| tab.archive().entry_by_path(&hover.path).cloned());
@@ -3052,36 +2294,23 @@ impl ZipBoxApp {
             .next()
             .unwrap_or(&hover.path)
             .to_string();
-        let mut card = v_flex()
+        let mut card = popover_surface(palette)
+            .v_flex()
             .absolute()
             .left(x)
             .top(y)
             .w(width)
             .gap(px(8.0))
             .p(px(11.0))
-            .rounded(px(RADIUS_POPOVER))
-            .bg(palette.card)
-            .border_1()
-            .border_color(palette.border)
-            .shadow_md()
             .opacity(0.97)
             .child(
                 h_flex()
                     .gap(px(7.0))
                     .items_center()
                     .child(
-                        div()
-                            .size(px(25.0))
-                            .rounded(px(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(visual.background)
-                            .child(
-                                Icon::new(visual.icon)
-                                    .size(px(13.0))
-                                    .text_color(visual.color),
-                            ),
+                        Icon::new(visual.icon)
+                            .size(px(18.0))
+                            .text_color(visual.color),
                     )
                     .child(
                         div()
@@ -3089,7 +2318,7 @@ impl ZipBoxApp {
                             .min_w_0()
                             .truncate()
                             .text_size(px(11.5))
-                            .font_semibold()
+                            .font_medium()
                             .child(name),
                     )
                     .when(hover.password_needed, |this| {
@@ -3104,8 +2333,8 @@ impl ZipBoxApp {
             Some(PreviewPayload::Image { path }) => div()
                 .w_full()
                 .h(px(128.0))
-                .rounded(px(6.0))
-                .bg(color(0x000000, if palette.dark { 0.24 } else { 0.04 }))
+                .rounded(px(RADIUS_CONTROL))
+                .bg(palette.hover)
                 .overflow_hidden()
                 .child(img(path.clone()).object_fit(ObjectFit::Contain).size_full())
                 .into_any_element(),
@@ -3117,8 +2346,8 @@ impl ZipBoxApp {
                     .h(px(104.0))
                     .w_full()
                     .overflow_hidden()
-                    .rounded(px(6.0))
-                    .bg(color(0x000000, if palette.dark { 0.14 } else { 0.03 }))
+                    .rounded(px(RADIUS_CONTROL))
+                    .bg(palette.hover)
                     .p(px(8.0))
                     .text_size(px(10.0))
                     .line_height(px(13.0))
@@ -3133,8 +2362,8 @@ impl ZipBoxApp {
             Some(PreviewPayload::Binary { hex, .. }) => div()
                 .max_h(px(96.0))
                 .overflow_hidden()
-                .rounded(px(6.0))
-                .bg(color(0x000000, if palette.dark { 0.14 } else { 0.03 }))
+                .rounded(px(RADIUS_CONTROL))
+                .bg(palette.hover)
                 .p(px(7.0))
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_size(px(9.5))
@@ -3145,7 +2374,7 @@ impl ZipBoxApp {
             Some(PreviewPayload::Archive { format, .. }) => h_flex()
                 .gap(px(7.0))
                 .items_center()
-                .rounded(px(6.0))
+                .rounded(px(RADIUS_CONTROL))
                 .bg(palette.hover)
                 .p(px(9.0))
                 .child(
@@ -3189,12 +2418,20 @@ impl ZipBoxApp {
                             .child("已加密，双击后输入密码"),
                     )
                 })
-                .when(!hover.password_needed, |this| {
+                .when(!hover.password_needed && hover.loading, |this| {
                     this.child(Spinner::new().color(palette.accent)).child(
                         div()
-                            .text_size(px(10.5))
-                            .text_color(palette.tertiary)
+                            .text_size(px(11.0))
+                            .text_color(palette.secondary)
                             .child("正在载入…"),
+                    )
+                })
+                .when(!hover.password_needed && !hover.loading, |this| {
+                    this.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(palette.secondary)
+                            .child("无法预览此文件"),
                     )
                 })
                 .into_any_element(),
@@ -3225,16 +2462,15 @@ impl ZipBoxApp {
             return div().into_any_element();
         };
         let viewport = window.viewport_size();
-        let menu_width = 222.0;
+        let menu_width = 276.0;
         let x = menu
             .pos
             .x
             .min(viewport.width - px(menu_width) - px(10.0))
             .max(px(8.0));
-        let y = menu.pos.y.min(viewport.height - px(320.0)).max(px(40.0));
         let kind = menu.kind;
         let target = menu.target_path.clone();
-        let mut items: Vec<AnyElement> = Vec::new();
+        let mut items: Vec<MenuRow> = Vec::new();
 
         match kind {
             MenuKind::Row => {
@@ -3252,10 +2488,8 @@ impl ZipBoxApp {
                         "ctx-quicklook",
                         "快速预览",
                         AppIcon::Eye,
-                        Some("DBL"),
-                        false,
-                        true,
-                        palette,
+                        Some("空格"),
+                        MenuItemState::Enabled,
                         cx.listener(|this, _, window, cx| {
                             this.menu = None;
                             let _ = this.quick_look_selected(window, cx);
@@ -3270,10 +2504,8 @@ impl ZipBoxApp {
                         "解压到…"
                     },
                     AppIcon::Download,
-                    Some("⌘E"),
-                    false,
-                    true,
-                    palette,
+                    Some(&primary_shortcut("E")),
+                    MenuItemState::Enabled,
                     cx.listener(|this, _, window, cx| this.menu_extract(window, cx)),
                 ));
                 items.push(context_item(
@@ -3281,9 +2513,7 @@ impl ZipBoxApp {
                     "加入文件盒",
                     AppIcon::Inbox,
                     None,
-                    false,
-                    true,
-                    palette,
+                    MenuItemState::Enabled,
                     cx.listener(|this, _, window, cx| this.menu_add_to_shelf(window, cx)),
                 ));
                 if is_archive {
@@ -3292,21 +2522,17 @@ impl ZipBoxApp {
                         "打开内部压缩包",
                         AppIcon::FolderOpen,
                         None,
-                        false,
-                        true,
-                        palette,
+                        MenuItemState::Enabled,
                         cx.listener(|this, _, window, cx| this.menu_open_nested(window, cx)),
                     ));
                 }
-                items.push(menu_separator(palette).into_any_element());
+                items.push(menu_separator(palette));
                 items.push(context_item(
                     "ctx-rename",
                     "重命名…",
                     AppIcon::Pencil,
-                    Some("F2"),
-                    false,
-                    can_edit && row.entry_index.is_some(),
-                    palette,
+                    None,
+                    MenuItemState::enabled(can_edit && row.entry_index.is_some()),
                     cx.listener(|this, _, window, cx| this.menu_rename(window, cx)),
                 ));
                 items.push(context_item(
@@ -3314,20 +2540,16 @@ impl ZipBoxApp {
                     "删除",
                     AppIcon::Trash,
                     Some("Del"),
-                    true,
-                    can_edit,
-                    palette,
+                    MenuItemState::danger(can_edit),
                     cx.listener(|this, _, window, cx| this.menu_delete(window, cx)),
                 ));
-                items.push(menu_separator(palette).into_any_element());
+                items.push(menu_separator(palette));
                 items.push(context_item(
                     "ctx-copy",
                     "复制路径",
                     AppIcon::Copy,
                     None,
-                    false,
-                    true,
-                    palette,
+                    MenuItemState::Enabled,
                     cx.listener(|this, _, _window, cx| this.menu_copy_path(cx)),
                 ));
                 items.push(context_item(
@@ -3335,9 +2557,7 @@ impl ZipBoxApp {
                     "在文件管理器中显示压缩包",
                     AppIcon::SquareArrowOutUpRight,
                     None,
-                    false,
-                    true,
-                    palette,
+                    MenuItemState::Enabled,
                     cx.listener(|this, _, _window, cx| this.menu_reveal_archive(cx)),
                 ));
             }
@@ -3347,10 +2567,8 @@ impl ZipBoxApp {
                     "more-extract-all",
                     "解压全部",
                     AppIcon::Download,
-                    Some("⌘E"),
-                    false,
-                    has_tab,
-                    palette,
+                    Some(&primary_shortcut("E")),
+                    MenuItemState::enabled(has_tab),
                     cx.listener(|this, _, window, cx| {
                         this.menu = None;
                         if let Some(tab) = this.active_tab() {
@@ -3364,23 +2582,21 @@ impl ZipBoxApp {
                     "另存为副本…",
                     AppIcon::Copy,
                     None,
-                    false,
-                    self.active_tab().map(|tab| tab.editable()).unwrap_or(false),
-                    palette,
+                    MenuItemState::enabled(
+                        self.active_tab().map(|tab| tab.editable()).unwrap_or(false),
+                    ),
                     cx.listener(|this, _, window, cx| {
                         this.menu = None;
                         this.save_archive_as(window, cx);
                     }),
                 ));
-                items.push(menu_separator(palette).into_any_element());
+                items.push(menu_separator(palette));
                 items.push(context_item(
                     "more-select-all",
                     "全选",
                     AppIcon::Check,
-                    Some("⌘A"),
-                    false,
-                    has_tab,
-                    palette,
+                    Some(&primary_shortcut("A")),
+                    MenuItemState::enabled(has_tab),
                     cx.listener(|this, _, _window, cx| {
                         this.menu = None;
                         this.select_all(cx);
@@ -3394,10 +2610,8 @@ impl ZipBoxApp {
                         "显示预览面板"
                     },
                     AppIcon::PanelRight,
-                    Some("⌘P"),
-                    false,
-                    true,
-                    palette,
+                    Some(&primary_shortcut("P")),
+                    MenuItemState::Enabled,
                     cx.listener(|this, _, _window, cx| {
                         this.menu = None;
                         this.toggle_preview(cx);
@@ -3407,10 +2621,8 @@ impl ZipBoxApp {
                     "more-settings",
                     "设置…",
                     AppIcon::Settings,
-                    Some("⌘,"),
-                    false,
-                    true,
-                    palette,
+                    Some(&primary_shortcut(",")),
+                    MenuItemState::Enabled,
                     cx.listener(|this, _, window, cx| {
                         this.menu = None;
                         this.open_settings(window, cx);
@@ -3418,17 +2630,18 @@ impl ZipBoxApp {
                 ));
             }
             MenuKind::Documents => {
-                items.push(
-                    div()
+                items.push(MenuRow::Decoration {
+                    height: px(24.0),
+                    element: h_flex()
+                        .h(px(24.0))
+                        .flex_shrink_0()
+                        .items_center()
                         .px(px(13.0))
-                        .pt(px(3.0))
-                        .pb(px(5.0))
-                        .text_size(px(10.0))
-                        .font_semibold()
-                        .text_color(palette.tertiary)
+                        .text_size(px(12.0))
+                        .text_color(palette.secondary)
                         .child("已打开的压缩包")
                         .into_any_element(),
-                );
+                });
                 for (index, tab) in self.tabs.iter().enumerate() {
                     let tab_id = tab.id;
                     let title = tab.title();
@@ -3445,25 +2658,21 @@ impl ZipBoxApp {
                             AppIcon::FileArchive
                         },
                         if is_active { Some("当前") } else { None },
-                        false,
-                        true,
-                        palette,
+                        MenuItemState::Enabled,
                         cx.listener(move |this, _, window, cx| {
                             this.menu = None;
-                            let _ = this.set_active_tab(index, window, cx);
+                            this.set_active_tab(index, window, cx);
                         }),
                     ));
                 }
                 if let Some(tab_id) = self.active_tab().map(|tab| tab.id) {
-                    items.push(menu_separator(palette).into_any_element());
+                    items.push(menu_separator(palette));
                     items.push(context_item(
                         "doc-close",
                         "关闭当前压缩包",
                         AppIcon::X,
-                        Some("⌘W"),
-                        false,
-                        true,
-                        palette,
+                        Some(&primary_shortcut("W")),
+                        MenuItemState::Enabled,
                         cx.listener(move |this, _, window, cx| {
                             this.menu = None;
                             this.close_tab(tab_id, window, cx);
@@ -3472,61 +2681,174 @@ impl ZipBoxApp {
                 }
             }
             MenuKind::Shelf(id) => {
+                let Some(item) = self.shelf.get(id) else {
+                    return div().into_any_element();
+                };
+                let enabled = MenuItemState::enabled(self.job.is_none());
+                if item.is_dir {
+                    items.push(context_item(
+                        "shelf-toggle-folder",
+                        if item.expanded {
+                            "折叠文件夹"
+                        } else {
+                            "展开文件夹"
+                        },
+                        if item.expanded {
+                            AppIcon::ChevronRight
+                        } else {
+                            AppIcon::ChevronDown
+                        },
+                        None,
+                        MenuItemState::Enabled,
+                        cx.listener(move |this, _, window, cx| {
+                            this.menu = None;
+                            this.toggle_shelf_folder(id, window, cx);
+                        }),
+                    ));
+                    items.push(context_item(
+                        "shelf-create-child",
+                        "新建子文件夹",
+                        AppIcon::FolderPlus,
+                        None,
+                        enabled,
+                        cx.listener(move |this, _, window, cx| {
+                            this.open_shelf_name_dialog(
+                                ShelfNameAction::Create(Some(id)),
+                                window,
+                                cx,
+                            )
+                        }),
+                    ));
+                    items.push(context_item(
+                        "shelf-add-child",
+                        "添加文件或文件夹…",
+                        AppIcon::Plus,
+                        None,
+                        enabled,
+                        cx.listener(move |this, _, window, cx| {
+                            this.shelf_pick_files(Some(id), window, cx)
+                        }),
+                    ));
+                    items.push(menu_separator(palette));
+                }
                 items.push(context_item(
-                    "shelf-reveal",
-                    "在文件管理器中显示",
-                    AppIcon::SquareArrowOutUpRight,
-                    None,
-                    false,
-                    true,
-                    palette,
-                    cx.listener(|this, _, _window, cx| this.reveal_shelf_item(cx)),
+                    "shelf-rename",
+                    "重命名",
+                    AppIcon::Pencil,
+                    Some("F2"),
+                    enabled,
+                    cx.listener(move |this, _, window, cx| {
+                        this.open_shelf_name_dialog(ShelfNameAction::Rename(id), window, cx)
+                    }),
                 ));
                 items.push(context_item(
                     "shelf-remove",
                     "从文件盒移除",
                     AppIcon::X,
                     None,
-                    false,
-                    true,
-                    palette,
-                    cx.listener(|this, _, _window, cx| this.remove_shelf_from_menu(cx)),
+                    MenuItemState::enabled(self.job.is_none()),
+                    cx.listener(|this, _, window, cx| this.remove_shelf_from_menu(window, cx)),
                 ));
-                let _ = id;
             }
         }
 
-        let panel = v_flex()
+        let menu_height = (items.iter().map(MenuRow::height).sum::<Pixels>() + px(14.0))
+            .min(px(384.0))
+            .min(viewport.height - px(16.0));
+        let y = if menu.pos.y + menu_height <= viewport.height - px(8.0) {
+            menu.pos.y
+        } else {
+            menu.pos.y - menu_height
+        }
+        .clamp(px(8.0), viewport.height - menu_height - px(8.0));
+        let scroll = window
+            .use_keyed_state("context-menu-scroll", cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+        let mut focus_handles = Vec::new();
+        let rendered_items = items
+            .into_iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let (element, focus) = item.render(window, cx, menu.return_focus.clone(), palette);
+                if let Some(focus) = focus {
+                    focus_handles.push((index, focus));
+                }
+                element
+            })
+            .collect::<Vec<_>>();
+        if self.menu_focus.is_focused(window) {
+            scroll.set_offset(point(px(0.0), px(0.0)));
+            if let Some((_, first)) = focus_handles.first().cloned() {
+                let container = self.menu_focus.clone();
+                window.on_next_frame(move |window, cx| {
+                    if container.is_focused(window) {
+                        window.focus(&first, cx);
+                    }
+                });
+            }
+        }
+        let panel = popover_surface(palette)
+            .backdrop_blur(px(24.0))
+            .when(
+                cfg!(any(target_os = "windows", target_os = "macos")),
+                |this| this.bg(palette.popover.alpha(0.88)),
+            )
+            .v_flex()
             .absolute()
             .left(x)
             .top(y)
             .w(px(menu_width))
-            .py(px(5.0))
-            .rounded(px(RADIUS_POPOVER))
-            .bg(palette.card)
-            .border_1()
-            .border_color(palette.border)
-            .shadow_lg()
+            .max_h(menu_height)
+            .id("context-menu-content")
+            .role(Role::Menu)
+            .aria_label("操作菜单")
+            .py(px(6.0))
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .children(items);
-        div()
+            .children(rendered_items);
+        modal_backdrop()
             .id("menu-backdrop")
-            .absolute()
-            .top(px(0.0))
-            .left(px(0.0))
-            .right(px(0.0))
-            .bottom(px(0.0))
+            .occlude()
+            .tab_group()
+            .track_focus(&self.menu_focus)
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let count = focus_handles.len();
+                if event.keystroke.key == "escape" {
+                    this.close_menu(window, cx);
+                } else if count > 0 {
+                    let current = focus_handles
+                        .iter()
+                        .position(|(_, handle)| handle.is_focused(window));
+                    let next = match event.keystroke.key.as_str() {
+                        "down" => current.map_or(0, |i| (i + 1) % count),
+                        "up" => current.map_or(count - 1, |i| (i + count - 1) % count),
+                        "home" => 0,
+                        "end" => count - 1,
+                        _ => return,
+                    };
+                    let (index, handle) = &focus_handles[next];
+                    scroll.scroll_to_item(*index);
+                    window.focus(handle, cx);
+                } else {
+                    return;
+                }
+                cx.stop_propagation();
+                window.prevent_default();
+            }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _window, cx| this.close_menu(cx)),
+                cx.listener(|this, _, window, cx| this.close_menu(window, cx)),
             )
             .child(animate_element(
                 !cx.reduce_motion(),
                 "context-menu",
                 Animation::new(MOTION_FADE).with_easing(ease_enter()),
                 panel,
-                |this, t| this.opacity(t).mt(px(4.0) * (1.0 - t)),
+                |this, t| this.opacity(0.5 + 0.5 * t),
             ))
+            .focus_trap("context-menu-focus-trap", &self.menu_focus)
             .into_any_element()
     }
 
@@ -3538,13 +2860,26 @@ impl ZipBoxApp {
         let viewport = window.viewport_size();
         let width = (viewport.width - px(92.0)).min(px(980.0));
         let height = (viewport.height - px(112.0)).min(px(760.0));
-        let visual = file_visual_for(&quicklook.path, false, palette.accent, palette.accent_soft);
-        let quicklook_encrypted = self
-            .tab_by_id(quicklook.tab_id)
-            .and_then(|tab| tab.archive().entry_by_path(&quicklook.path).cloned())
-            .map(|entry| entry.encrypted)
-            .unwrap_or(false);
-        let body =
+        let visual = file_visual_for(&quicklook.entry.path, false, palette.accent, palette.dark);
+        let edit = quicklook.edit.as_ref();
+        let saving = edit.is_some_and(|edit| edit.saving);
+        let can_edit = quicklook.can_edit();
+        let body = if let Some(edit) = edit {
+            div()
+                .size_full()
+                .p(px(14.0))
+                .child(
+                    Textarea::new(&edit.input)
+                        .aria_label("文件内容")
+                        .readonly(saving)
+                        .w_full()
+                        .h(relative(1.0))
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(px(13.0))
+                        .line_height(px(20.0)),
+                )
+                .into_any_element()
+        } else {
             match &quicklook.payload {
                 Some(PreviewPayload::Image { path }) => div()
                     .size_full()
@@ -3603,25 +2938,11 @@ impl ZipBoxApp {
                     .justify_center()
                     .gap(px(12.0))
                     .child(
-                        div()
-                            .size(px(92.0))
-                            .rounded(px(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(color(0xF2993D, 0.15))
-                            .child(
-                                Icon::new(AppIcon::FileArchive)
-                                    .size(px(48.0))
-                                    .text_color(color(0xF2993D, 1.0)),
-                            ),
+                        Icon::new(AppIcon::FileArchive)
+                            .size(px(52.0))
+                            .text_color(palette.secondary),
                     )
-                    .child(
-                        div()
-                            .text_size(px(18.0))
-                            .font_semibold()
-                            .child("内部压缩包"),
-                    )
+                    .child(div().text_size(px(18.0)).font_medium().child("内部压缩包"))
                     .child(
                         div()
                             .text_size(px(11.5))
@@ -3631,12 +2952,11 @@ impl ZipBoxApp {
                     .child(
                         Button::new("quicklook-open-inner")
                             .primary()
-                            .label("浏览内部压缩包")
+                            .label("关闭预览并浏览")
+                            .disabled(self.job.is_some())
                             .icon(Icon::new(AppIcon::FolderOpen).size(px(14.0)))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(quicklook) = this.quicklook.take() {
-                                    this.open_nested(quicklook.tab_id, quicklook.path, window, cx);
-                                }
+                                this.browse_quick_look_archive(window, cx)
                             })),
                     )
                     .into_any_element(),
@@ -3665,7 +2985,7 @@ impl ZipBoxApp {
                         .child(
                             div()
                                 .text_size(px(13.0))
-                                .font_semibold()
+                                .font_medium()
                                 .child("此文件已加密"),
                         )
                         .child(
@@ -3678,8 +2998,9 @@ impl ZipBoxApp {
                         )
                     })
                     .when_some(quicklook.error.clone(), |this, error| {
-                        this.child(error_state(error, palette))
-                            .when(quicklook_encrypted, |this| {
+                        this.child(error_state(error, palette)).when(
+                            quicklook.entry.encrypted,
+                            |this| {
                                 this.child(
                                     Button::new("quicklook-retry-password")
                                         .primary()
@@ -3689,42 +3010,176 @@ impl ZipBoxApp {
                                             this.unlock_quicklook(window, cx)
                                         })),
                                 )
-                            })
+                            },
+                        )
                     })
                     .into_any_element(),
-            };
-        div()
+            }
+        };
+        let dirty = quicklook.dirty(cx);
+        let busy = self.job.is_some();
+        let (status, status_color) = if saving {
+            ("正在保存到压缩包…".into(), palette.secondary)
+        } else if busy {
+            ("正在解压…".into(), palette.secondary)
+        } else if let Some(edit) = edit {
+            if let Some(error) = &edit.error {
+                (error.clone(), palette.danger)
+            } else if dirty {
+                ("有未保存的修改".into(), palette.warning)
+            } else {
+                ("保存将更新压缩包中的原文件".into(), palette.secondary)
+            }
+        } else if quicklook.saved {
+            ("已保存到压缩包".into(), palette.success)
+        } else {
+            match &quicklook.payload {
+                Some(PreviewPayload::Text {
+                    truncated: true,
+                    bytes,
+                    ..
+                })
+                | Some(PreviewPayload::Markdown {
+                    truncated: true,
+                    bytes,
+                    ..
+                }) => (
+                    format!("文件大小 {}，仅显示部分内容", format_size(*bytes)),
+                    palette.secondary,
+                ),
+                Some(PreviewPayload::Text { encoding: None, .. })
+                | Some(PreviewPayload::Markdown { encoding: None, .. }) => {
+                    ("此编码仅支持预览".into(), palette.secondary)
+                }
+                Some(PreviewPayload::Text { .. } | PreviewPayload::Markdown { .. })
+                    if !can_edit =>
+                {
+                    ("此文件只读".into(), palette.secondary)
+                }
+                _ => ("点击右上角关闭预览".into(), palette.tertiary),
+            }
+        };
+        let footer = h_flex()
+            .min_h(px(46.0))
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(12.0))
+            .px(px(16.0))
+            .py(px(7.0))
+            .border_t_1()
+            .border_color(palette.separator)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(11.5))
+                    .text_color(status_color)
+                    .child(status),
+            )
+            .child(if let Some(job) = &self.job {
+                Button::new("quicklook-cancel-job")
+                    .outline()
+                    .small()
+                    .disabled(job.cancelling)
+                    .label(if job.cancelling {
+                        "正在取消…"
+                    } else {
+                        "取消任务"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx)))
+                    .into_any_element()
+            } else if edit.is_some() {
+                h_flex()
+                    .gap(px(8.0))
+                    .child(
+                        Button::new("quicklook-cancel-edit")
+                            .outline()
+                            .small()
+                            .label("取消编辑")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.leave_quick_look(false, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("quicklook-save")
+                            .primary()
+                            .small()
+                            .disabled(!dirty)
+                            .label("保存")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.save_quick_look(window, cx)),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                let extract = Button::new("quicklook-extract")
+                    .small()
+                    .label("解压此文件")
+                    .icon(Icon::new(AppIcon::Download).size(px(12.0)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(quicklook) = &this.quicklook {
+                            this.open_extract_dialog(
+                                quicklook.tab_id,
+                                Some(vec![quicklook.entry.path.clone()]),
+                                window,
+                                cx,
+                            );
+                        }
+                    }));
+                h_flex()
+                    .gap(px(8.0))
+                    .child(if can_edit {
+                        extract.outline()
+                    } else {
+                        extract.primary()
+                    })
+                    .when(can_edit, |this| {
+                        this.child(
+                            Button::new("quicklook-edit")
+                                .primary()
+                                .small()
+                                .label("编辑")
+                                .icon(Icon::new(AppIcon::Pencil).size(px(12.0)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.edit_quick_look(window, cx)
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            });
+        modal_backdrop()
             .id("quicklook-backdrop")
-            .track_focus(&self.quicklook_focus)
-            .role(Role::Dialog)
-            .aria_label("快速预览")
-            .absolute()
-            .top(px(0.0))
-            .left(px(0.0))
-            .right(px(0.0))
-            .bottom(px(0.0))
-            .bg(color(0x000000, 0.34))
+            .occlude()
             .flex()
             .items_center()
             .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_quick_look(window, cx)),
-            )
+            .child(animate_element(
+                !cx.reduce_motion(),
+                "quicklook-scrim",
+                Animation::new(MOTION_FAST).with_easing(ease_standard()),
+                modal_backdrop()
+                    .backdrop_blur(px(18.0))
+                    .bg(palette.preview_scrim),
+                |this, t| this.opacity(t),
+            ))
             .child(animate_element(
                 !cx.reduce_motion(),
                 "quicklook",
                 Animation::new(MOTION_FAST).with_easing(ease_enter()),
-                v_flex()
+                dialog_surface(palette)
+                    .v_flex()
+                    .id("quicklook-panel")
+                    .track_focus(&self.quicklook_focus)
+                    .tab_group()
+                    .key_context("QuickLook")
+                    .role(Role::Dialog)
+                    .aria_label("快速预览")
+                    .on_action(cx.listener(|this, _: &SaveQuickLook, window, cx| {
+                        this.save_quick_look(window, cx)
+                    }))
                     .w(width)
                     .h(height)
-                    .rounded(px(RADIUS_SURFACE))
-                    .bg(palette.card)
-                    .border_1()
-                    .border_color(palette.border)
-                    .shadow_lg()
                     .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         h_flex()
                             .h(px(52.0))
@@ -3735,18 +3190,9 @@ impl ZipBoxApp {
                             .border_b_1()
                             .border_color(palette.separator)
                             .child(
-                                div()
-                                    .size(px(30.0))
-                                    .rounded(px(6.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(visual.background)
-                                    .child(
-                                        Icon::new(visual.icon)
-                                            .size(px(16.0))
-                                            .text_color(visual.color),
-                                    ),
+                                Icon::new(visual.icon)
+                                    .size(px(22.0))
+                                    .text_color(visual.color),
                             )
                             .child(
                                 v_flex()
@@ -3757,15 +3203,15 @@ impl ZipBoxApp {
                                         div()
                                             .truncate()
                                             .text_size(px(12.5))
-                                            .font_semibold()
-                                            .child(quicklook.name.clone()),
+                                            .font_medium()
+                                            .child(quicklook.entry.name().to_owned()),
                                     )
                                     .child(
                                         div()
                                             .truncate()
                                             .text_size(px(10.0))
                                             .text_color(palette.tertiary)
-                                            .child(quicklook.path.clone()),
+                                            .child(quicklook.entry.path.clone()),
                                     ),
                             )
                             .child(
@@ -3774,73 +3220,29 @@ impl ZipBoxApp {
                                     .compact()
                                     .icon(Icon::new(AppIcon::SquareArrowOutUpRight).size(px(14.0)))
                                     .tooltip("显示压缩包位置")
-                                    .on_click(cx.listener(|this, _, _window, _cx| {
-                                        if let Some(tab) = this.tab_by_id(
-                                            this.quicklook.as_ref().map(|q| q.tab_id).unwrap_or(0),
-                                        ) {
-                                            reveal_in_file_manager(&tab.archive().display_path);
+                                    .accessibility_label("显示压缩包位置")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        if let Some(quicklook) = &this.quicklook {
+                                            reveal_in_file_manager(&quicklook.archive.display_path);
                                         }
                                     })),
                             )
                             .child(
-                                div()
-                                    .id("quicklook-close")
-                                    .role(Role::Button)
-                                    .aria_label("关闭快速预览")
-                                    .size(px(26.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.0))
-                                    .hover(|this| this.bg(palette.hover))
-                                    .active(|this| this.bg(palette.selected))
-                                    .cursor_pointer()
+                                Button::new("quicklook-close")
+                                    .ghost()
+                                    .compact()
+                                    .accessibility_label("关闭快速预览")
+                                    .tooltip("关闭快速预览")
+                                    .disabled(busy)
+                                    .icon(Icon::new(AppIcon::X).size(px(14.0)))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_quick_look(window, cx)
-                                    }))
-                                    .child(
-                                        Icon::new(AppIcon::X)
-                                            .size(px(14.0))
-                                            .text_color(palette.secondary),
-                                    ),
+                                        this.leave_quick_look(true, window, cx)
+                                    })),
                             ),
                     )
-                    .child(div().flex_1().min_h_0().child(body))
-                    .child(
-                        h_flex()
-                            .h(px(40.0))
-                            .flex_shrink_0()
-                            .items_center()
-                            .justify_between()
-                            .px(px(16.0))
-                            .border_t_1()
-                            .border_color(palette.separator)
-                            .text_size(px(10.5))
-                            .text_color(palette.tertiary)
-                            .child("双击文件打开快速预览  ·  Esc 关闭")
-                            .child(
-                                h_flex().gap(px(7.0)).child(
-                                    Button::new("quicklook-extract")
-                                        .primary()
-                                        .small()
-                                        .label("解压此文件")
-                                        .icon(Icon::new(AppIcon::Download).size(px(12.0)))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            if let Some(quicklook) = &this.quicklook {
-                                                let tab_id = quicklook.tab_id;
-                                                let path = quicklook.path.clone();
-                                                this.quicklook = None;
-                                                this.open_extract_dialog(
-                                                    tab_id,
-                                                    Some(vec![path]),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-                                        })),
-                                ),
-                            ),
-                    ),
+                    .child(div().flex_1().min_h_0().overflow_hidden().child(body))
+                    .child(footer)
+                    .focus_trap("quicklook-focus-trap", &self.quicklook_focus),
                 |this, t| this.opacity(t).mt(px(10.0) * (1.0 - t)),
             ))
             .into_any_element()
@@ -3861,13 +3263,26 @@ impl ZipBoxApp {
                 self.render_password_modal(modal, viewport.height, window, cx)
             }
             Modal::Rename(modal) => self.render_rename_modal(modal, viewport.height, window, cx),
+            Modal::ShelfName(modal) => self.render_shelf_name_modal(modal, viewport.height, cx),
             Modal::Confirm(modal) => self.render_confirm_modal(modal, viewport.height, window, cx),
             Modal::Settings => self.render_settings_modal(viewport.height, window, cx),
+        };
+        let title = match modal {
+            Modal::NewArchive(_) => "新建压缩包",
+            Modal::Extract(_) => "解压",
+            Modal::Password(_) => "输入密码",
+            Modal::Rename(_) => "重命名",
+            Modal::ShelfName(_) => "文件盒名称",
+            Modal::Confirm(modal) => modal.title.as_str(),
+            Modal::Settings => "设置",
         };
         modal_backdrop()
             .id("modal-backdrop")
             .track_focus(&self.modal_focus)
+            .tab_group()
             .role(Role::Dialog)
+            .aria_label(title.to_owned())
+            .occlude()
             .flex()
             .items_center()
             .justify_center()
@@ -3875,155 +3290,27 @@ impl ZipBoxApp {
                 !cx.reduce_motion(),
                 "modal-scrim",
                 Animation::new(MOTION_FAST).with_easing(ease_standard()),
-                div()
-                    .absolute()
-                    .top(px(0.0))
-                    .left(px(0.0))
-                    .right(px(0.0))
-                    .bottom(px(0.0))
-                    .bg(palette.overlay),
+                modal_backdrop()
+                    .backdrop_blur(px(if self.quicklook.is_some() { 12.0 } else { 18.0 }))
+                    .bg(if self.quicklook.is_some() {
+                        palette
+                            .preview_scrim
+                            .alpha(if palette.dark { 0.34 } else { 0.16 })
+                    } else {
+                        palette.overlay
+                    }),
                 |this, progress| this.opacity(progress),
             ))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
-            )
+            .when(self.quicklook.is_none(), |this| {
+                this.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
+                )
+            })
             .child(card)
+            .focus_trap("modal-focus-trap", &self.modal_focus)
             .into_any_element()
     }
-}
-
-fn error_state(message: String, palette: Palette) -> impl IntoElement {
-    v_flex()
-        .size_full()
-        .items_center()
-        .justify_center()
-        .gap(px(8.0))
-        .p(px(22.0))
-        .child(
-            Icon::new(AppIcon::CircleAlert)
-                .size(px(28.0))
-                .text_color(palette.danger),
-        )
-        .child(
-            div()
-                .text_size(px(11.0))
-                .text_color(palette.secondary)
-                .text_center()
-                .child(message),
-        )
-}
-
-fn text_preview(
-    content: &str,
-    truncated: bool,
-    bytes: u64,
-    large: bool,
-    palette: Palette,
-    mono_font: SharedString,
-) -> AnyElement {
-    v_flex()
-        .id(if large {
-            "quicklook-preview"
-        } else {
-            "text-preview"
-        })
-        .size_full()
-        .overflow_y_scroll()
-        .p(if large { px(24.0) } else { px(12.0) })
-        .gap(px(4.0))
-        .child(
-            div()
-                .font_family(mono_font)
-                .text_size(if large { px(11.5) } else { px(9.5) })
-                .line_height(if large { px(18.0) } else { px(14.0) })
-                .text_color(palette.secondary)
-                .child(content.to_string()),
-        )
-        .when(truncated, |this| this.child(truncated_hint(bytes, palette)))
-        .into_any_element()
-}
-
-fn truncated_hint(bytes: u64, palette: Palette) -> impl IntoElement {
-    div()
-        .pt(px(5.0))
-        .text_size(px(10.0))
-        .text_color(palette.tertiary)
-        .child(format!("预览已截断 · 完整文件 {}", format_size(bytes)))
-}
-
-fn menu_separator(palette: Palette) -> impl IntoElement {
-    div()
-        .h(px(1.0))
-        .mx(px(6.0))
-        .my(px(3.0))
-        .bg(palette.separator)
-}
-
-fn context_item(
-    id: impl Into<ElementId>,
-    label: &str,
-    icon: AppIcon,
-    shortcut: Option<&'static str>,
-    danger: bool,
-    enabled: bool,
-    palette: Palette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let fg = if !enabled {
-        palette.tertiary
-    } else if danger {
-        palette.danger
-    } else {
-        palette.text
-    };
-    let mut item = h_flex()
-        .id(id)
-        .h(px(28.0))
-        .mx(px(5.0))
-        .px(px(8.0))
-        .gap(px(8.0))
-        .items_center()
-        .rounded(px(6.0))
-        .text_size(px(11.5))
-        .text_color(fg)
-        .when(enabled, |this| {
-            this.hover(move |style| {
-                if danger {
-                    style.bg(color(0xFF3B30, 0.12))
-                } else {
-                    style.bg(palette.hover)
-                }
-            })
-            .active(move |style| {
-                if danger {
-                    style.bg(color(0xFF3B30, 0.22))
-                } else {
-                    style.bg(palette.selected)
-                }
-            })
-            .cursor_pointer()
-            .on_click(on_click)
-        })
-        .child(Icon::new(icon).size(px(13.0)).text_color(if enabled {
-            if danger {
-                palette.danger
-            } else {
-                palette.secondary
-            }
-        } else {
-            palette.tertiary
-        }))
-        .child(div().flex_1().truncate().child(label.to_string()));
-    if let Some(shortcut) = shortcut {
-        item = item.child(
-            div()
-                .text_size(px(10.0))
-                .text_color(palette.tertiary)
-                .child(shortcut.to_string()),
-        );
-    }
-    item.into_any_element()
 }
 
 impl ZipBoxApp {
@@ -4086,17 +3373,13 @@ impl ZipBoxApp {
                     )
                     .when(modal.sources.is_empty(), |this| {
                         this.child(
-                            v_flex()
-                                .h(px(74.0))
+                            dropzone_surface(palette)
+                                .v_flex()
+                                .h(px(84.0))
                                 .w_full()
                                 .items_center()
                                 .justify_center()
-                                .gap(px(3.0))
-                                .rounded(px(6.0))
-                                .border_1()
-                                .border_dashed()
-                                .border_color(palette.border)
-                                .bg(color(0x000000, if palette.dark { 0.08 } else { 0.018 }))
+                                .gap(px(4.0))
                                 .child(
                                     Icon::new(AppIcon::Inbox)
                                         .size(px(19.0))
@@ -4104,7 +3387,7 @@ impl ZipBoxApp {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(px(12.0))
                                         .font_medium()
                                         .text_color(palette.secondary)
                                         .child("添加文件，或直接拖入文件"),
@@ -4128,8 +3411,8 @@ impl ZipBoxApp {
                                         .h(px(32.0))
                                         .gap(px(7.0))
                                         .px(px(8.0))
-                                        .rounded(px(6.0))
-                                        .bg(color(0x000000, if palette.dark { 0.08 } else { 0.025 }))
+                                        .rounded(px(RADIUS_CONTROL))
+                                        .bg(palette.hover)
                                         .child(
                                             Icon::new(if is_dir {
                                                 AppIcon::Folder
@@ -4195,7 +3478,8 @@ impl ZipBoxApp {
                             .child(
                                 div().flex_1().child(
                                     Input::new(&modal.dest)
-                                        .h(px(32.0))
+                                        .h(px(34.0))
+                                        .aria_label("压缩包保存位置")
                                         .cleanable(false),
                                 ),
                             )
@@ -4220,125 +3504,72 @@ impl ZipBoxApp {
             )
             .child(
                 h_flex()
-                    .gap(px(20.0))
+                    .gap(px(16.0))
                     .items_start()
                     .child(
                         v_flex()
-                            .gap(px(6.0))
+                            .gap(px(8.0))
                             .child(section_title("格式", palette))
-                            .child(
-                                h_flex()
-                                    .gap(px(5.0))
-                                    .child(chip(
-                                        "new-fmt-zip",
-                                        CreateFormat::Zip.label(),
-                                        modal.format == CreateFormat::Zip,
-                                        palette,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.set_new_archive_format(
-                                                CreateFormat::Zip,
-                                                window,
-                                                cx,
-                                            )
-                                        }),
-                                    ))
-                                    .child(chip(
-                                        "new-fmt-7z",
-                                        CreateFormat::SevenZ.label(),
-                                        modal.format == CreateFormat::SevenZ,
-                                        palette,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.set_new_archive_format(
-                                                CreateFormat::SevenZ,
-                                                window,
-                                                cx,
-                                            )
-                                        }),
-                                    ))
-                                    .child(chip(
-                                        "new-fmt-tgz",
-                                        CreateFormat::TarGz.label(),
-                                        modal.format == CreateFormat::TarGz,
-                                        palette,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.set_new_archive_format(
-                                                CreateFormat::TarGz,
-                                                window,
-                                                cx,
-                                            )
-                                        }),
-                                    )),
-                            ),
+                            .child(choice_group(
+                                ChoiceGroupSpec { id: "new-format", label: "压缩格式", segment_width: 66.0 },
+                                [
+                                    ("new-fmt-zip", CreateFormat::Zip, CreateFormat::Zip.label()),
+                                    ("new-fmt-7z", CreateFormat::SevenZ, CreateFormat::SevenZ.label()),
+                                    ("new-fmt-tgz", CreateFormat::TarGz, CreateFormat::TarGz.label()),
+                                ],
+                                modal.format, palette,
+                                cx.listener(|this, format: &CreateFormat, window, cx| {
+                                    this.set_new_archive_format(*format, window, cx)
+                                }),
+                                window, cx,
+                            )),
                     )
                     .child(
                         v_flex()
-                            .flex_1()
-                            .gap(px(6.0))
+                            .gap(px(8.0))
                             .child(section_title("压缩级别", palette))
-                            .child(
-                                h_flex()
-                                    .gap(px(5.0))
-                                    .child(level_chip(
-                                        "level-store",
-                                        CompressionLevel::Store,
-                                        modal.level,
-                                        palette,
-                                        cx,
-                                    ))
-                                    .child(level_chip(
-                                        "level-fast",
-                                        CompressionLevel::Fast,
-                                        modal.level,
-                                        palette,
-                                        cx,
-                                    ))
-                                    .child(level_chip(
-                                        "level-normal",
-                                        CompressionLevel::Normal,
-                                        modal.level,
-                                        palette,
-                                        cx,
-                                    ))
-                                    .child(level_chip(
-                                        "level-ultra",
-                                        CompressionLevel::Ultra,
-                                        modal.level,
-                                        palette,
-                                        cx,
-                                    )),
-                            ),
+                            .child(choice_group(
+                                ChoiceGroupSpec { id: "new-level", label: "压缩级别", segment_width: 64.0 },
+                                [
+                                    ("level-store", CompressionLevel::Store, CompressionLevel::Store.label()),
+                                    ("level-fast", CompressionLevel::Fast, CompressionLevel::Fast.label()),
+                                    ("level-normal", CompressionLevel::Normal, CompressionLevel::Normal.label()),
+                                    ("level-ultra", CompressionLevel::Ultra, CompressionLevel::Ultra.label()),
+                                ],
+                                modal.level, palette,
+                                cx.listener(|this, level: &CompressionLevel, _, cx| {
+                                    if let Some(Modal::NewArchive(modal)) = &mut this.modal {
+                                        modal.level = *level;
+                                        modal.error = None;
+                                    }
+                                    cx.notify();
+                                }),
+                                window, cx,
+                            )),
                     ),
             )
             .when(modal.format == CreateFormat::Zip, |this| {
                 this.child(
                     v_flex()
-                        .gap(px(6.0))
+                        .gap(px(8.0))
                         .child(section_title("ZIP 压缩方法", palette))
-                        .child(
-                            h_flex()
-                                .gap(px(5.0))
-                                .child(zip_method_chip(
-                                    "method-deflate",
-                                    ZipMethod::Deflate,
-                                    modal.method,
-                                    palette,
-                                    cx,
-                                ))
-                                .child(zip_method_chip(
-                                    "method-store",
-                                    ZipMethod::Store,
-                                    modal.method,
-                                    palette,
-                                    cx,
-                                ))
-                                .child(zip_method_chip(
-                                    "method-zstd",
-                                    ZipMethod::Zstd,
-                                    modal.method,
-                                    palette,
-                                    cx,
-                                )),
-                        ),
+                        .child(choice_group(
+                            ChoiceGroupSpec { id: "new-method", label: "ZIP 压缩方法", segment_width: 92.0 },
+                            [
+                                ("method-deflate", ZipMethod::Deflate, ZipMethod::Deflate.label()),
+                                ("method-store", ZipMethod::Store, ZipMethod::Store.label()),
+                                ("method-zstd", ZipMethod::Zstd, ZipMethod::Zstd.label()),
+                            ],
+                            modal.method, palette,
+                            cx.listener(|this, method: &ZipMethod, _, cx| {
+                                if let Some(Modal::NewArchive(modal)) = &mut this.modal {
+                                    modal.method = *method;
+                                    modal.error = None;
+                                }
+                                cx.notify();
+                            }),
+                            window, cx,
+                        )),
                 )
             })
             .when(password_enabled, |this| {
@@ -4352,14 +3583,16 @@ impl ZipBoxApp {
                                 .child(
                                     div().flex_1().child(
                                         Input::new(&modal.password)
-                                            .h(px(32.0))
+                                            .h(px(34.0))
+                                            .aria_label("密码（可选）")
                                             .mask_toggle(),
                                     ),
                                 )
                                 .child(
                                     div().flex_1().child(
                                         Input::new(&modal.password_confirm)
-                                            .h(px(32.0))
+                                            .h(px(34.0))
+                                            .aria_label("确认密码")
                                             .mask_toggle(),
                                     ),
                                 ),
@@ -4380,19 +3613,18 @@ impl ZipBoxApp {
                 this.child(
                     v_flex()
                         .gap(px(7.0))
-                        .rounded(px(6.0))
-                        .bg(color(0x000000, if palette.dark { 0.07 } else { 0.02 }))
+                        .rounded(px(RADIUS_CONTROL))
+                        .bg(palette.hover)
                         .p(px(10.0))
                         .child(toggle_row(
-                            switch_thumb_x(window, cx, "split-toggle", modal.split_enabled),
                             "split-toggle",
                             "创建分卷压缩包",
                             "拆分为 .001 / .002 分卷，适合网盘与 U 盘",
                             modal.split_enabled,
                             palette,
-                            cx.listener(|this, _, _window, cx| {
+                            cx.listener(|this, enabled: &bool, _window, cx| {
                                 if let Some(Modal::NewArchive(modal)) = &mut this.modal {
-                                    modal.split_enabled = !modal.split_enabled;
+                                    modal.split_enabled = *enabled;
                                     modal.error = None;
                                 }
                                 cx.notify();
@@ -4401,44 +3633,32 @@ impl ZipBoxApp {
                         .when(modal.split_enabled, |this| {
                             this.child(
                                 h_flex()
-                                    .gap(px(5.0))
-                                    .child(split_chip(
-                                        "split-100",
-                                        0,
-                                        "100 MB",
-                                        modal.split_preset,
-                                        palette,
-                                        cx,
-                                    ))
-                                    .child(split_chip(
-                                        "split-700",
-                                        1,
-                                        "700 MB",
-                                        modal.split_preset,
-                                        palette,
-                                        cx,
-                                    ))
-                                    .child(split_chip(
-                                        "split-1g",
-                                        2,
-                                        "1 GB",
-                                        modal.split_preset,
-                                        palette,
-                                        cx,
-                                    ))
-                                    .child(split_chip(
-                                        "split-custom",
-                                        3,
-                                        "自定义",
-                                        modal.split_preset,
-                                        palette,
-                                        cx,
+                                    .gap(px(8.0))
+                                    .items_center()
+                                    .child(choice_group(
+                                        ChoiceGroupSpec { id: "split-size", label: "分卷大小", segment_width: 76.0 },
+                                        [
+                                            ("split-100", 0_usize, "100 MB"),
+                                            ("split-700", 1, "700 MB"),
+                                            ("split-1g", 2, "1 GB"),
+                                            ("split-custom", 3, "自定义"),
+                                        ],
+                                        modal.split_preset, palette,
+                                        cx.listener(|this, preset: &usize, _, cx| {
+                                            if let Some(Modal::NewArchive(modal)) = &mut this.modal {
+                                                modal.split_preset = *preset;
+                                                modal.error = None;
+                                            }
+                                            cx.notify();
+                                        }),
+                                        window, cx,
                                     ))
                                     .when(modal.split_preset == 3, |this| {
                                         this.child(
                                             div().w(px(104.0)).child(
                                                 Input::new(&modal.split_custom)
-                                                    .h(px(30.0))
+                                                    .h(px(32.0))
+                                                    .aria_label("自定义分卷大小（MB）")
                                                     .cleanable(false),
                                             ),
                                         )
@@ -4458,43 +3678,40 @@ impl ZipBoxApp {
                     .gap(px(3.0))
                     .child(section_title("选项", palette))
                     .child(toggle_row(
-                        switch_thumb_x(window, cx, "opt-hidden", modal.include_hidden),
                         "opt-hidden",
                         "包含隐藏文件",
                         "包括以点开头的文件和文件夹",
                         modal.include_hidden,
                         palette,
-                        cx.listener(|this, _, _window, cx| {
+                        cx.listener(|this, enabled: &bool, _window, cx| {
                             if let Some(Modal::NewArchive(modal)) = &mut this.modal {
-                                modal.include_hidden = !modal.include_hidden;
+                                modal.include_hidden = *enabled;
                             }
                             cx.notify();
                         }),
                     ))
                     .child(toggle_row(
-                        switch_thumb_x(window, cx, "opt-junk", modal.exclude_junk),
                         "opt-junk",
                         "排除系统垃圾文件",
                         "忽略 .DS_Store、Thumbs.db、__MACOSX",
                         modal.exclude_junk,
                         palette,
-                        cx.listener(|this, _, _window, cx| {
+                        cx.listener(|this, enabled: &bool, _window, cx| {
                             if let Some(Modal::NewArchive(modal)) = &mut this.modal {
-                                modal.exclude_junk = !modal.exclude_junk;
+                                modal.exclude_junk = *enabled;
                             }
                             cx.notify();
                         }),
                     ))
                     .child(toggle_row(
-                        switch_thumb_x(window, cx, "opt-open-after", modal.open_after),
                         "opt-open-after",
                         "创建后打开",
                         "完成压缩后在新标签页中浏览",
                         modal.open_after,
                         palette,
-                        cx.listener(|this, _, _window, cx| {
+                        cx.listener(|this, enabled: &bool, _window, cx| {
                             if let Some(Modal::NewArchive(modal)) = &mut this.modal {
-                                modal.open_after = !modal.open_after;
+                                modal.open_after = *enabled;
                             }
                             cx.notify();
                         }),
@@ -4557,10 +3774,12 @@ impl ZipBoxApp {
         modal_shell(
             palette,
             !cx.reduce_motion(),
-            620.0,
             viewport_h,
-            "新建压缩包",
-            Some("支持 ZIP、7Z 与 TAR.GZ".to_string()),
+            DialogSpec {
+                width: 620.0,
+                title: "新建压缩包",
+                subtitle: Some("支持 ZIP、7Z 与 TAR.GZ".to_string()),
+            },
             body,
             footer,
             cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
@@ -4590,36 +3809,37 @@ impl ZipBoxApp {
                 v_flex()
                     .gap(px(6.0))
                     .child(section_title("解压范围", palette))
-                    .child(
-                        h_flex()
-                            .gap(px(5.0))
-                            .child(chip(
-                                "scope-all",
-                                format!("全部 {}", archive.file_count()),
-                                !modal.scope_selected,
-                                palette,
-                                cx.listener(|this, _, _window, cx| {
-                                    if let Some(Modal::Extract(modal)) = &mut this.modal {
-                                        modal.scope_selected = false;
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .when(selected_count > 0, |this| {
-                                this.child(chip(
+                    .when(selected_count > 0, |this| {
+                        this.child(choice_group(
+                            ChoiceGroupSpec {
+                                id: "extract-scope",
+                                label: "解压范围",
+                                segment_width: 144.0,
+                            },
+                            [
+                                (
+                                    "scope-all",
+                                    false,
+                                    format!("全部 {} 项", archive.file_count()),
+                                ),
+                                (
                                     "scope-selected",
+                                    true,
                                     format!("选中的 {selected_count} 项"),
-                                    modal.scope_selected,
-                                    palette,
-                                    cx.listener(|this, _, _window, cx| {
-                                        if let Some(Modal::Extract(modal)) = &mut this.modal {
-                                            modal.scope_selected = true;
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
+                                ),
+                            ],
+                            modal.scope_selected,
+                            palette,
+                            cx.listener(|this, selected: &bool, _, cx| {
+                                if let Some(Modal::Extract(modal)) = &mut this.modal {
+                                    modal.scope_selected = *selected;
+                                }
+                                cx.notify();
                             }),
-                    )
+                            window,
+                            cx,
+                        ))
+                    })
                     .child(
                         div()
                             .text_size(px(10.0))
@@ -4643,9 +3863,12 @@ impl ZipBoxApp {
                         h_flex()
                             .gap(px(6.0))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&modal.dest).h(px(32.0)).cleanable(false)),
+                                div().flex_1().child(
+                                    Input::new(&modal.dest)
+                                        .h(px(34.0))
+                                        .aria_label("解压到")
+                                        .cleanable(false),
+                                ),
                             )
                             .child(
                                 Button::new("extract-browse")
@@ -4670,53 +3893,51 @@ impl ZipBoxApp {
                 v_flex()
                     .gap(px(6.0))
                     .child(section_title("同名文件", palette))
-                    .child(
-                        h_flex()
-                            .gap(px(5.0))
-                            .child(overwrite_chip(
-                                "overwrite-replace",
-                                OverwriteMode::Overwrite,
-                                "覆盖",
-                                modal.overwrite,
-                                palette,
-                                cx,
-                            ))
-                            .child(overwrite_chip(
-                                "overwrite-skip",
-                                OverwriteMode::Skip,
-                                "跳过",
-                                modal.overwrite,
-                                palette,
-                                cx,
-                            ))
-                            .child(overwrite_chip(
-                                "overwrite-rename",
-                                OverwriteMode::Rename,
-                                "自动重命名",
-                                modal.overwrite,
-                                palette,
-                                cx,
-                            )),
-                    ),
+                    .child(choice_group(
+                        ChoiceGroupSpec {
+                            id: "extract-overwrite",
+                            label: "同名文件",
+                            segment_width: 88.0,
+                        },
+                        [
+                            ("overwrite-replace", OverwriteMode::Overwrite, "覆盖"),
+                            ("overwrite-skip", OverwriteMode::Skip, "跳过"),
+                            ("overwrite-rename", OverwriteMode::Rename, "自动重命名"),
+                        ],
+                        modal.overwrite,
+                        palette,
+                        cx.listener(|this, mode: &OverwriteMode, _, cx| {
+                            if let Some(Modal::Extract(modal)) = &mut this.modal {
+                                modal.overwrite = *mode;
+                            }
+                            cx.notify();
+                        }),
+                        window,
+                        cx,
+                    )),
             )
             .when_some(modal.password.as_ref(), |this, password| {
                 this.child(
                     v_flex()
                         .gap(px(6.0))
                         .child(section_title("密码", palette))
-                        .child(Input::new(password).h(px(32.0)).mask_toggle()),
+                        .child(
+                            Input::new(password)
+                                .h(px(34.0))
+                                .aria_label("解压密码")
+                                .mask_toggle(),
+                        ),
                 )
             })
             .child(toggle_row(
-                switch_thumb_x(window, cx, "extract-open-after", modal.open_after),
                 "extract-open-after",
                 "完成后打开文件夹",
                 "解压完成后显示所在文件夹",
                 modal.open_after,
                 palette,
-                cx.listener(|this, _, _window, cx| {
+                cx.listener(|this, enabled: &bool, _window, cx| {
                     if let Some(Modal::Extract(modal)) = &mut this.modal {
-                        modal.open_after = !modal.open_after;
+                        modal.open_after = *enabled;
                     }
                     cx.notify();
                 }),
@@ -4749,10 +3970,12 @@ impl ZipBoxApp {
         modal_shell(
             palette,
             !cx.reduce_motion(),
-            510.0,
             viewport_h,
-            "解压",
-            Some(format!("来自 {}", archive.display_name)),
+            DialogSpec {
+                width: 510.0,
+                title: "解压",
+                subtitle: Some(format!("来自 {}", archive.display_name)),
+            },
             body,
             footer,
             cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
@@ -4776,8 +3999,8 @@ impl ZipBoxApp {
                     .gap(px(9.0))
                     .items_center()
                     .p(px(10.0))
-                    .rounded(px(6.0))
-                    .bg(color(0xFFD60A, 0.10))
+                    .rounded(px(RADIUS_CONTROL))
+                    .bg(palette.warning.alpha(0.10))
                     .child(
                         Icon::new(AppIcon::Lock)
                             .size(px(17.0))
@@ -4791,7 +4014,12 @@ impl ZipBoxApp {
                             .child(modal.message.clone()),
                     ),
             )
-            .child(Input::new(&modal.input).h(px(34.0)).mask_toggle())
+            .child(
+                Input::new(&modal.input)
+                    .h(px(34.0))
+                    .aria_label("密码")
+                    .mask_toggle(),
+            )
             .when_some(modal.error.clone(), |this, error| {
                 this.child(
                     div()
@@ -4819,10 +4047,12 @@ impl ZipBoxApp {
         modal_shell(
             palette,
             !cx.reduce_motion(),
-            420.0,
             viewport_h,
-            "输入密码",
-            Some("密码仅保存在本次会话中".to_string()),
+            DialogSpec {
+                width: 420.0,
+                title: "输入密码",
+                subtitle: Some("密码仅保存在本次会话中".to_string()),
+            },
             body,
             footer,
             cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
@@ -4853,7 +4083,7 @@ impl ZipBoxApp {
                     .text_color(palette.tertiary)
                     .child(format!("当前名称：{old_name}")),
             )
-            .child(Input::new(&modal.input).h(px(34.0)))
+            .child(Input::new(&modal.input).h(px(34.0)).aria_label("新名称"))
             .when(modal.is_dir, |this| {
                 this.child(
                     div()
@@ -4889,10 +4119,12 @@ impl ZipBoxApp {
         modal_shell(
             palette,
             !cx.reduce_motion(),
-            440.0,
             viewport_h,
-            "重命名",
-            None,
+            DialogSpec {
+                width: 440.0,
+                title: "重命名",
+                subtitle: None,
+            },
             body,
             footer,
             cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
@@ -4919,26 +4151,13 @@ impl ZipBoxApp {
             .items_start()
             .pt(px(4.0))
             .child(
-                div()
-                    .size(px(38.0))
-                    .flex_shrink_0()
-                    .rounded(px(6.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(color(
-                        if palette.dark { 0xFFFFFF } else { 0x000000 },
-                        if palette.dark { 0.12 } else { 0.06 },
-                    ))
-                    .child(
-                        Icon::new(if modal.danger {
-                            AppIcon::Trash
-                        } else {
-                            AppIcon::Info
-                        })
-                        .size(px(19.0))
-                        .text_color(tone),
-                    ),
+                Icon::new(if modal.danger {
+                    AppIcon::TriangleAlert
+                } else {
+                    AppIcon::Info
+                })
+                .size(px(24.0))
+                .text_color(tone),
             )
             .child(
                 div()
@@ -4972,10 +4191,12 @@ impl ZipBoxApp {
         modal_shell(
             palette,
             !cx.reduce_motion(),
-            430.0,
             viewport_h,
-            &modal.title,
-            None,
+            DialogSpec {
+                width: 430.0,
+                title: &modal.title,
+                subtitle: None,
+            },
             body,
             footer,
             cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
@@ -4997,57 +4218,44 @@ impl ZipBoxApp {
                 v_flex()
                     .gap(px(7.0))
                     .child(section_title("外观", palette))
-                    .child(
-                        h_flex()
-                            .gap(px(5.0))
-                            .child(chip(
-                                "theme-system",
-                                "跟随系统",
-                                self.settings.appearance == AppearanceMode::System,
-                                palette,
-                                cx.listener(|this, _, window, cx| {
-                                    this.set_appearance(AppearanceMode::System, window, cx)
-                                }),
-                            ))
-                            .child(chip(
-                                "theme-light",
-                                "浅色",
-                                self.settings.appearance == AppearanceMode::Light,
-                                palette,
-                                cx.listener(|this, _, window, cx| {
-                                    this.set_appearance(AppearanceMode::Light, window, cx)
-                                }),
-                            ))
-                            .child(chip(
-                                "theme-dark",
-                                "深色",
-                                self.settings.appearance == AppearanceMode::Dark,
-                                palette,
-                                cx.listener(|this, _, window, cx| {
-                                    this.set_appearance(AppearanceMode::Dark, window, cx)
-                                }),
-                            )),
-                    ),
+                    .child(choice_group(
+                        ChoiceGroupSpec {
+                            id: "appearance",
+                            label: "外观",
+                            segment_width: 104.0,
+                        },
+                        [
+                            ("theme-system", AppearanceMode::System, "跟随系统"),
+                            ("theme-light", AppearanceMode::Light, "浅色"),
+                            ("theme-dark", AppearanceMode::Dark, "深色"),
+                        ],
+                        self.settings.appearance,
+                        palette,
+                        cx.listener(|this, appearance: &AppearanceMode, window, cx| {
+                            this.set_appearance(*appearance, window, cx)
+                        }),
+                        window,
+                        cx,
+                    )),
             )
             .child(
                 v_flex()
                     .gap(px(2.0))
                     .child(section_title("交互", palette))
                     .child(toggle_row(
-                        switch_thumb_x(window, cx, "setting-hover", self.settings.hover_preview),
                         "setting-hover",
                         "悬浮预览",
                         "鼠标停留时显示文件预览",
                         self.settings.hover_preview,
                         palette,
-                        cx.listener(|this, _, _window, cx| {
-                            this.settings.hover_preview = !this.settings.hover_preview;
+                        cx.listener(|this, enabled: &bool, _window, cx| {
+                            this.settings.hover_preview = *enabled;
                             this.settings.save();
                             cx.notify();
                         }),
                     ))
+                    .child(div().h(px(1.0)).bg(palette.separator))
                     .child(toggle_row(
-                        switch_thumb_x(window, cx, "setting-preview-pane", self.settings.show_preview),
                         "setting-preview-pane",
                         "显示预览侧栏",
                         "在右侧显示所选文件的内容",
@@ -5061,38 +4269,25 @@ impl ZipBoxApp {
                     .gap(px(6.0))
                     .child(section_title("关于", palette))
                     .child(
-                    inner_card(palette)
-                        .p(px(11.0))
-                        .gap(px(5.0))
+                    v_flex()
+                        .gap(px(8.0))
                         .child(
                             h_flex()
                                 .gap(px(8.0))
                                 .items_center()
                                 .child(
-                                    div()
-                                        .size(px(28.0))
-                                        .rounded(px(6.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .bg(linear_gradient(
-                                            145.0,
-                                            linear_color_stop(palette.accent, 1.0),
-                                            linear_color_stop(color(0x7B61FF, 1.0), 1.0),
-                                        ))
-                                        .child(
-                                            Icon::new(AppIcon::Archive)
-                                                .size(px(15.0))
-                                                .text_color(palette.on_accent),
-                                        ),
+                                    Icon::new(AppIcon::Archive)
+                                        .size(px(24.0))
+                                        .text_color(palette.secondary),
                                 )
                                 .child(
                                     v_flex()
                                         .gap(px(0.5))
                                         .child(
-                                            div().text_size(px(12.5)).font_semibold().child(
-                                                format!("ZipBox {}", env!("CARGO_PKG_VERSION")),
-                                            ),
+                                            div().text_size(px(12.5)).font_medium().child(format!(
+                                                "ZipBox {}",
+                                                env!("CARGO_PKG_VERSION")
+                                            )),
                                         )
                                         .child(
                                             div()
@@ -5124,107 +4319,16 @@ impl ZipBoxApp {
         modal_shell(
             palette,
             !cx.reduce_motion(),
-            560.0,
             viewport_h,
-            "设置",
-            None,
+            DialogSpec {
+                width: 560.0,
+                title: "设置",
+                subtitle: None,
+            },
             body,
             footer,
             cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
         )
         .into_any_element()
     }
-}
-
-fn level_chip(
-    id: &'static str,
-    level: CompressionLevel,
-    current: CompressionLevel,
-    palette: Palette,
-    cx: &mut Context<ZipBoxApp>,
-) -> AnyElement {
-    chip(
-        id,
-        level.label(),
-        level == current,
-        palette,
-        cx.listener(move |this, _, _window, cx| {
-            if let Some(Modal::NewArchive(modal)) = &mut this.modal {
-                modal.level = level;
-                modal.error = None;
-            }
-            cx.notify();
-        }),
-    )
-    .into_any_element()
-}
-
-fn zip_method_chip(
-    id: &'static str,
-    method: ZipMethod,
-    current: ZipMethod,
-    palette: Palette,
-    cx: &mut Context<ZipBoxApp>,
-) -> AnyElement {
-    chip(
-        id,
-        method.label(),
-        method == current,
-        palette,
-        cx.listener(move |this, _, _window, cx| {
-            if let Some(Modal::NewArchive(modal)) = &mut this.modal {
-                modal.method = method;
-                modal.error = None;
-            }
-            cx.notify();
-        }),
-    )
-    .into_any_element()
-}
-
-fn overwrite_chip(
-    id: &'static str,
-    mode: OverwriteMode,
-    label: &'static str,
-    current: OverwriteMode,
-    palette: Palette,
-    cx: &mut Context<ZipBoxApp>,
-) -> AnyElement {
-    chip(
-        id,
-        label,
-        mode == current,
-        palette,
-        cx.listener(move |this, _, _window, cx| {
-            if let Some(Modal::Extract(modal)) = &mut this.modal {
-                modal.overwrite = mode;
-            }
-            cx.notify();
-        }),
-    )
-    .into_any_element()
-}
-
-fn split_chip(
-    id: &'static str,
-    preset: usize,
-    label: &'static str,
-    current: usize,
-    palette: Palette,
-    cx: &mut Context<ZipBoxApp>,
-) -> AnyElement {
-    chip(
-        id,
-        label,
-        preset == current,
-        palette,
-        cx.listener(move |this, _, _window, cx| {
-            if let Some(Modal::NewArchive(modal)) = &mut this.modal {
-                modal.split_preset = preset;
-                modal.error = None;
-            }
-            cx.notify();
-        }),
-    )
-    .into_any_element()
 }

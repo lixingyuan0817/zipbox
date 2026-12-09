@@ -1,8 +1,10 @@
 #![recursion_limit = "512"]
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
 mod app;
 mod engine;
 mod settings;
+mod shelf;
 mod theme;
 mod ui;
 mod util;
@@ -16,8 +18,8 @@ use gpui_kit::*;
 use app::{
     CloseTab, DeleteSelection, EscapeAction, ExtendSelectionDown, ExtendSelectionUp, ExtractAction,
     FocusSearch, GoParent, MoveSelectionDown, MoveSelectionEnd, MoveSelectionHome, MoveSelectionUp,
-    NewArchive, OpenFile, OpenSelection, QuickLookAction, QuitZipBox, SelectAllFiles,
-    SettingsAction, TogglePreview, ZipBoxApp,
+    NewArchive, OpenFile, OpenSelection, QuickLookAction, QuitZipBox, SaveQuickLook,
+    SelectAllFiles, SettingsAction, TogglePreview, ZipBoxApp,
 };
 use settings::AppearanceMode;
 
@@ -77,13 +79,9 @@ fn main() {
 }
 
 fn window_background() -> WindowBackgroundAppearance {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         WindowBackgroundAppearance::Blurred
-    }
-    #[cfg(target_os = "windows")]
-    {
-        WindowBackgroundAppearance::MicaBackdrop
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -115,6 +113,9 @@ fn register_keys(cx: &mut App) {
         KeyBinding::new("cmd-,", SettingsAction, context),
         KeyBinding::new("cmd-q", QuitZipBox, context),
     ]);
+    bindings.push(KeyBinding::new("ctrl-s", SaveQuickLook, Some("QuickLook")));
+    #[cfg(target_os = "macos")]
+    bindings.push(KeyBinding::new("cmd-s", SaveQuickLook, Some("QuickLook")));
     let list_context = Some("FileList");
     bindings.extend([
         KeyBinding::new("up", MoveSelectionUp, list_context),

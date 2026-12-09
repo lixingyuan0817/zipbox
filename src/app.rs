@@ -3,12 +3,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui_kit::base::ScrollbarHandle as _;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, h_flex,
-    input::{InputEvent, InputState},
+    input::{InputEvent, InputState, TextareaState},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -18,6 +18,7 @@ use crate::engine::{
     OpenedArchive, OverwriteMode, PreviewPayload, ProgressUpdate, ZipEdits, ZipMethod,
 };
 use crate::settings::{AppearanceMode, Settings};
+use crate::shelf::{self, Shelf};
 use crate::theme::{self, Palette};
 use crate::util::*;
 
@@ -33,6 +34,7 @@ actions!(
         CloseTab,
         SelectAllFiles,
         QuickLookAction,
+        SaveQuickLook,
         EscapeAction,
         QuitZipBox,
         MoveSelectionUp,
@@ -311,15 +313,6 @@ pub(crate) struct JobState {
 }
 
 #[derive(Clone)]
-pub(crate) struct ShelfItem {
-    pub id: u64,
-    pub name: String,
-    pub path: PathBuf,
-    pub is_dir: bool,
-    pub source: String,
-}
-
-#[derive(Clone)]
 pub(crate) struct ArchiveDragPayload {
     pub tab_id: u64,
     pub paths: Vec<String>,
@@ -339,11 +332,13 @@ pub(crate) struct DragGhost {
 }
 
 pub(crate) struct ShelfDragPayload {
+    pub id: u64,
     pub path: PathBuf,
     pub name: String,
     pub is_dir: bool,
 }
 
+#[derive(Default)]
 pub(crate) struct PreviewState {
     pub key: Option<String>,
     pub payload: Option<PreviewPayload>,
@@ -351,19 +346,6 @@ pub(crate) struct PreviewState {
     pub password_needed: bool,
     pub error: Option<String>,
     pub generation: u64,
-}
-
-impl Default for PreviewState {
-    fn default() -> Self {
-        Self {
-            key: None,
-            payload: None,
-            loading: false,
-            password_needed: false,
-            error: None,
-            generation: 0,
-        }
-    }
 }
 
 pub(crate) struct HoverPreview {
@@ -377,21 +359,63 @@ pub(crate) struct HoverPreview {
 
 pub(crate) struct QuickLookState {
     pub tab_id: u64,
-    pub key: String,
-    pub path: String,
-    pub name: String,
+    pub archive: Arc<OpenedArchive>,
+    pub entry: engine::ArchiveEntry,
     pub payload: Option<PreviewPayload>,
     pub loading: bool,
     pub password_needed: bool,
     pub error: Option<String>,
-    pub generation: u64,
+    pub edit: Option<QuickLookEdit>,
+    pub saved: bool,
+    writable: bool,
+}
+
+pub(crate) struct QuickLookEdit {
+    pub input: Entity<TextareaState>,
+    _subscription: Subscription,
+    pub saving: bool,
+    pub error: Option<String>,
+}
+
+impl QuickLookState {
+    pub fn can_edit(&self) -> bool {
+        self.writable && self.editable_text().is_some()
+    }
+
+    fn editable_text(&self) -> Option<(&str, engine::TextEncoding)> {
+        match self.payload.as_ref()? {
+            PreviewPayload::Text {
+                content,
+                encoding: Some(encoding),
+                truncated: false,
+                ..
+            }
+            | PreviewPayload::Markdown {
+                content,
+                encoding: Some(encoding),
+                truncated: false,
+                ..
+            } => Some((content, *encoding)),
+            _ => None,
+        }
+    }
+
+    pub fn dirty(&self, cx: &App) -> bool {
+        match (&self.edit, self.editable_text()) {
+            (Some(edit), Some((original, _))) => edit.input.read(cx).text() != original,
+            _ => false,
+        }
+    }
 }
 
 pub(crate) enum UnlockAfter {
     RefreshPreview,
     QuickLook(String),
     OpenNested(String),
-    AddToShelf(Vec<String>),
+    AddToShelf {
+        paths: Vec<String>,
+        parent: Option<u64>,
+    },
 }
 
 pub(crate) enum PasswordPurpose {
@@ -455,8 +479,24 @@ pub(crate) struct RenameModal {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ShelfNameAction {
+    Create(Option<u64>),
+    Rename(u64),
+}
+
+pub(crate) struct ShelfNameModal {
+    pub action: ShelfNameAction,
+    pub input: Entity<InputState>,
+    pub error: Option<String>,
+    _subscription: Subscription,
+}
+
 pub(crate) enum ConfirmAction {
     DeleteEntries { tab_id: u64, paths: Vec<String> },
+    DiscardQuickLook { close: bool },
+    RemoveShelfItem { id: u64 },
+    ClearShelf,
 }
 
 pub(crate) struct ConfirmModal {
@@ -472,6 +512,7 @@ pub(crate) enum Modal {
     Extract(ExtractModal),
     Password(PasswordModal),
     Rename(RenameModal),
+    ShelfName(ShelfNameModal),
     Confirm(ConfirmModal),
     Settings,
 }
@@ -488,6 +529,7 @@ pub(crate) struct MenuState {
     pub pos: Point<Pixels>,
     pub kind: MenuKind,
     pub target_path: Option<String>,
+    pub return_focus: Option<FocusHandle>,
 }
 
 pub(crate) struct ZipBoxApp {
@@ -500,11 +542,10 @@ pub(crate) struct ZipBoxApp {
     pub(crate) list_focus: FocusHandle,
     pub(crate) quicklook_focus: FocusHandle,
     pub(crate) modal_focus: FocusHandle,
+    pub(crate) menu_focus: FocusHandle,
     pub(crate) titlebar_drag_armed: bool,
     pub(crate) window_menu_open: bool,
-    pub(crate) window_menu_anim: f32,
     window_menu_task: Option<Task<()>>,
-    window_menu_anim_task: Option<Task<()>>,
     window_menu_watch_task: Option<Task<()>>,
     pub(crate) window_menu_generation: u64,
     pub(crate) search_input: Entity<InputState>,
@@ -518,9 +559,11 @@ pub(crate) struct ZipBoxApp {
     job_task: Option<Task<()>>,
     next_job_id: u64,
     next_tab_id: u64,
-    next_shelf_id: u64,
     pub(crate) open_queue: VecDeque<PathBuf>,
-    pub(crate) shelf: Vec<ShelfItem>,
+    pub(crate) shelf: Shelf,
+    pub(crate) shelf_focus: FocusHandle,
+    pub(crate) shelf_selected: Option<u64>,
+    pub(crate) shelf_scroll: UniformListScrollHandle,
     pub(crate) preview: PreviewState,
     preview_task: Option<Task<()>>,
     pub(crate) preview_cache: HashMap<String, PreviewPayload>,
@@ -540,8 +583,10 @@ impl ZipBoxApp {
         let system_dark = is_dark_appearance(window.appearance());
         let palette = Palette::new(settings.appearance.resolve_dark(system_dark));
         let list_focus = cx.focus_handle().tab_stop(true);
+        let shelf_focus = cx.focus_handle().tab_stop(true);
         let quicklook_focus = cx.focus_handle().tab_stop(false);
         let modal_focus = cx.focus_handle().tab_stop(false);
+        let menu_focus = cx.focus_handle().tab_stop(false);
         let appearance_weak = cx.entity().downgrade();
         let appearance_subscription = window.observe_window_appearance(move |window, cx| {
             let system_dark = is_dark_appearance(window.appearance());
@@ -578,11 +623,10 @@ impl ZipBoxApp {
             list_focus,
             quicklook_focus,
             modal_focus,
+            menu_focus,
             titlebar_drag_armed: false,
             window_menu_open: false,
-            window_menu_anim: 0.0,
             window_menu_task: None,
-            window_menu_anim_task: None,
             window_menu_watch_task: None,
             window_menu_generation: 0,
             search_input,
@@ -596,9 +640,11 @@ impl ZipBoxApp {
             job_task: None,
             next_job_id: 1,
             next_tab_id: 1,
-            next_shelf_id: 1,
             open_queue: VecDeque::new(),
-            shelf: Vec::new(),
+            shelf: Shelf::new(cache_dir.path().join("shelf")),
+            shelf_focus,
+            shelf_selected: None,
+            shelf_scroll: UniformListScrollHandle::new(),
             preview: PreviewState::default(),
             preview_task: None,
             preview_cache: HashMap::new(),
@@ -694,14 +740,17 @@ impl ZipBoxApp {
     }
 
     pub fn close_tab(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quicklook.is_some() {
+            return;
+        }
         let Some(index) = self.tab_index_by_id(tab_id) else {
             return;
         };
         self.tabs.remove(index);
+        self.menu = None;
         if self.tabs.is_empty() {
             self.active = None;
             self.preview = PreviewState::default();
-            self.quicklook = None;
             self.hover = None;
             self.search_input.update(cx, |state, cx| {
                 state.set_value(String::new(), window, cx);
@@ -746,7 +795,7 @@ impl ZipBoxApp {
     }
 
     fn start_next_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.job.is_some() {
+        if self.job.is_some() || self.quicklook.is_some() {
             return;
         }
         let Some(path) = self.open_queue.pop_front() else {
@@ -1050,17 +1099,16 @@ impl ZipBoxApp {
             return;
         };
         if shift {
-            if let Some(last) = last_clicked.clone() {
-                if let Some(from) = visible.iter().position(|r| r.path == last) {
-                    if let Some(to) = visible.iter().position(|r| r.path == row.path) {
-                        let (start, end) = if from <= to { (from, to) } else { (to, from) };
-                        let mut selection = BTreeSet::new();
-                        for item in &visible[start..=end] {
-                            selection.insert(item.path.clone());
-                        }
-                        tab.selection = Arc::new(selection);
-                    }
+            if let Some(last) = last_clicked
+                && let Some(from) = visible.iter().position(|r| r.path == last)
+                && let Some(to) = visible.iter().position(|r| r.path == row.path)
+            {
+                let (start, end) = if from <= to { (from, to) } else { (to, from) };
+                let mut selection = BTreeSet::new();
+                for item in &visible[start..=end] {
+                    selection.insert(item.path.clone());
                 }
+                tab.selection = Arc::new(selection);
             }
         } else if secondary {
             let mut selection = (*tab.selection).clone();
@@ -1324,10 +1372,10 @@ impl ZipBoxApp {
     }
 
     fn cache_preview(&mut self, key: String, payload: PreviewPayload) {
-        if self.preview_cache.len() > 80 {
-            if let Some(first) = self.preview_cache.keys().next().cloned() {
-                self.preview_cache.remove(&first);
-            }
+        if self.preview_cache.len() > 80
+            && let Some(first) = self.preview_cache.keys().next().cloned()
+        {
+            self.preview_cache.remove(&first);
         }
         self.preview_cache.insert(key, payload);
     }
@@ -1348,7 +1396,16 @@ impl ZipBoxApp {
             }
             return;
         }
-        if !self.settings.hover_preview || row.is_dir {
+        if !self.settings.hover_preview
+            || row.is_dir
+            || self.modal.is_some()
+            || self.menu.is_some()
+            || self.quicklook.is_some()
+            || (self.settings.show_preview
+                && self.active_tab().is_some_and(|tab| {
+                    tab.id == tab_id && tab.preview_path.as_deref() == Some(row.path.as_str())
+                }))
+        {
             return;
         }
         if self.hover.as_ref().map(|hover| hover.path.as_str()) == Some(row.path.as_str()) {
@@ -1441,11 +1498,11 @@ impl ZipBoxApp {
         path: &str,
         cx: &mut Context<Self>,
     ) {
-        if let Some(hover) = &mut self.hover {
-            if hover.path == path {
-                hover.pos = position;
-                cx.notify();
-            }
+        if let Some(hover) = &mut self.hover
+            && hover.path == path
+        {
+            hover.pos = position;
+            cx.notify();
         }
     }
 
@@ -1456,45 +1513,70 @@ impl ZipBoxApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let resolved = {
-            let Some(tab) = self.tab_by_id(tab_id) else {
-                return;
-            };
-            let level = tab.level();
-            level
-                .archive
-                .entry_by_path(&path)
-                .cloned()
-                .map(|entry| (level.archive.clone(), entry, level.password.clone()))
-        };
-        let Some((archive, entry, password)) = resolved else {
-            return;
-        };
-        if entry.is_dir {
+        if self.quicklook.is_some() || self.modal.is_some() {
             return;
         }
-        let key = Self::preview_key(&archive, &path);
+        if self.job.is_some() {
+            self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+            return;
+        }
+        self.load_quick_look(tab_id, path, window, cx);
+    }
+
+    fn load_quick_look(
+        &mut self,
+        tab_id: u64,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tab_by_id(tab_id) else {
+            return;
+        };
+        let archive = tab.archive().clone();
+        let Some(entry) = archive
+            .entry_by_path(&path)
+            .filter(|entry| !entry.is_dir)
+            .cloned()
+        else {
+            return;
+        };
+        let password = tab.level().password.clone();
         let password_needed = entry.encrypted && password.is_none();
-        let cached = self.preview_cache.get(&key).cloned();
+        let writable = tab.editable()
+            && !entry.encrypted
+            && !entry.is_symlink
+            && archive
+                .entries
+                .iter()
+                .filter(|other| other.path == path)
+                .take(2)
+                .count()
+                == 1;
         self.quicklook = Some(QuickLookState {
             tab_id,
-            key: key.clone(),
-            path: path.clone(),
-            name: entry.name().to_string(),
-            payload: cached.clone(),
-            loading: cached.is_none() && !password_needed,
+            archive: archive.clone(),
+            entry: entry.clone(),
+            payload: None,
+            loading: !password_needed,
             password_needed,
             error: None,
-            generation: self.quicklook.as_ref().map(|q| q.generation).unwrap_or(0) + 1,
+            edit: None,
+            saved: false,
+            writable,
         });
+        self.quicklook_task = None;
+        self.menu = None;
+        self.hover = None;
+        self.hover_task = None;
         self.quicklook_focus.focus(window, cx);
-        if cached.is_some() || password_needed {
-            cx.notify();
+        cx.notify();
+        if password_needed {
             return;
         }
-        let generation = self.quicklook.as_ref().unwrap().generation;
         let cache_dir = self.cache_dir.path().join("preview");
-        let task = cx.spawn(async move |this, cx| {
+        // Do not seed the editor from a cached or shorter sidebar preview.
+        self.quicklook_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -1503,48 +1585,197 @@ impl ZipBoxApp {
                         &entry,
                         &cache_dir,
                         password.as_deref(),
-                        768 * 1024,
+                        engine::QUICK_LOOK_TEXT_LIMIT,
                     )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.quicklook.as_ref().map(|q| q.generation) != Some(generation)
-                    || this.quicklook.as_ref().map(|q| q.key.as_str()) != Some(key.as_str())
-                {
-                    return;
-                }
-                match result {
-                    Ok(payload) => {
-                        this.cache_preview(key.clone(), payload.clone());
-                        if let Some(quicklook) = &mut this.quicklook {
-                            quicklook.loading = false;
-                            quicklook.payload = Some(payload);
-                        }
-                    }
-                    Err(EngineError::PasswordRequired | EngineError::WrongPassword) => {
-                        if let Some(quicklook) = &mut this.quicklook {
-                            quicklook.loading = false;
+                if let Some(quicklook) = &mut this.quicklook {
+                    quicklook.loading = false;
+                    match result {
+                        Ok(payload) => quicklook.payload = Some(payload),
+                        Err(EngineError::PasswordRequired | EngineError::WrongPassword) => {
                             quicklook.password_needed = true;
                         }
+                        Err(error) => quicklook.error = Some(error.to_string()),
                     }
-                    Err(error) => {
-                        if let Some(quicklook) = &mut this.quicklook {
-                            quicklook.loading = false;
-                            quicklook.error = Some(error.to_string());
-                        }
-                    }
+                    cx.notify();
                 }
-                cx.notify();
             });
+        }));
+    }
+
+    pub fn edit_quick_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(quicklook) = &self.quicklook else {
+            return;
+        };
+        if !quicklook.can_edit() || quicklook.edit.is_some() || self.job.is_some() {
+            return;
+        }
+        let Some((content, _)) = quicklook.editable_text() else {
+            return;
+        };
+        let input = cx.new(|cx| TextareaState::new(window, cx).default_value(content.to_owned()));
+        let subscription = cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
         });
-        self.quicklook_task = Some(task);
+        let quicklook = self.quicklook.as_mut().unwrap();
+        quicklook.saved = false;
+        quicklook.edit = Some(QuickLookEdit {
+            input,
+            _subscription: subscription,
+            saving: false,
+            error: None,
+        });
+        self.focus_quick_look(window, cx);
         cx.notify();
     }
 
-    pub fn close_quick_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.quicklook = None;
-        self.quicklook_task = None;
-        self.list_focus.focus(window, cx);
+    pub fn save_quick_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(quicklook) = &self.quicklook else {
+            return;
+        };
+        let Some(edit) = &quicklook.edit else { return };
+        if self.modal.is_some() || self.job.is_some() || !quicklook.dirty(cx) {
+            return;
+        }
+        if !self
+            .tab_by_id(quicklook.tab_id)
+            .is_some_and(|tab| Arc::ptr_eq(tab.archive(), &quicklook.archive))
+        {
+            return;
+        }
+        let Some((original, encoding)) = quicklook.editable_text() else {
+            return;
+        };
+        let draft = edit.input.read(cx).value();
+        let saved = engine::preserve_line_endings(original, &draft).into_owned();
+        let replacement = encoding.encode(&saved);
+        if replacement.len() > engine::QUICK_LOOK_TEXT_LIMIT || saved.contains('\0') {
+            if let Some(edit) = self.quicklook.as_mut().and_then(|q| q.edit.as_mut()) {
+                edit.error = Some("只能保存不超过 768 KB 且不含空字符的文本".into());
+            }
+            cx.notify();
+            return;
+        }
+        let expected = encoding.encode(original);
+        let archive = quicklook.archive.clone();
+        let entry = quicklook.entry.clone();
+        if let Some(edit) = self.quicklook.as_mut().and_then(|q| q.edit.as_mut()) {
+            edit.saving = true;
+            edit.error = None;
+        }
+        self.run_job(
+            window,
+            cx,
+            "正在保存到压缩包",
+            move |progress, cancel| {
+                let mut report = |update| {
+                    if let Ok(mut slot) = progress.lock() {
+                        *slot = update;
+                    }
+                };
+                let reopened = engine::replace_zip_entry(
+                    &archive,
+                    &entry,
+                    &expected,
+                    &replacement,
+                    &mut report,
+                    &cancel,
+                )?;
+                Ok((reopened, saved, replacement.len() as u64))
+            },
+            |this, result, window, cx| {
+                let Some(quicklook) = &mut this.quicklook else {
+                    return;
+                };
+                match result {
+                    Ok((archive, saved, size)) => {
+                        let archive = Arc::new(archive);
+                        let tab_id = quicklook.tab_id;
+                        if let Some(entry) = archive.entry_by_path(&quicklook.entry.path) {
+                            quicklook.entry = entry.clone();
+                        }
+                        quicklook.archive = archive.clone();
+                        match quicklook.payload.as_mut() {
+                            Some(PreviewPayload::Text { content, bytes, .. })
+                            | Some(PreviewPayload::Markdown { content, bytes, .. }) => {
+                                *content = saved;
+                                *bytes = size;
+                            }
+                            _ => {}
+                        }
+                        quicklook.saved = true;
+                        quicklook.edit = None;
+                        let prefix = Self::preview_key(&archive, "");
+                        this.preview_cache
+                            .retain(|key, _| !key.starts_with(&prefix));
+                        this.preview_task = None;
+                        if let Some(tab) = this.tab_by_id_mut(tab_id) {
+                            tab.stack[0].archive = archive;
+                            tab.rebuild();
+                        }
+                        this.refresh_preview(cx);
+                    }
+                    Err(error) => {
+                        if let Some(edit) = &mut quicklook.edit {
+                            edit.saving = false;
+                            edit.error = Some(format!("保存未完成：{error}"));
+                        }
+                    }
+                }
+                this.focus_quick_look(window, cx);
+            },
+        );
+    }
+
+    fn focus_quick_look(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(edit) = self.quicklook.as_ref().and_then(|q| q.edit.as_ref()) {
+            edit.input.update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            self.quicklook_focus.focus(window, cx);
+        }
+    }
+
+    pub fn leave_quick_look(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(quicklook) = &self.quicklook else {
+            return;
+        };
+        if self.modal.is_some() || self.job.is_some() {
+            return;
+        }
+        if quicklook.dirty(cx) {
+            self.modal = Some(Modal::Confirm(ConfirmModal {
+                title: "放弃未保存的修改？".into(),
+                message: "放弃后，压缩包中的文件将保持原样。".into(),
+                confirm_label: "放弃修改".into(),
+                danger: true,
+                action: ConfirmAction::DiscardQuickLook { close },
+            }));
+            self.modal_focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        self.discard_quick_look_edit(close, window, cx);
+    }
+
+    fn discard_quick_look_edit(
+        &mut self,
+        close: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if close {
+            self.quicklook = None;
+            self.quicklook_task = None;
+            self.list_focus.focus(window, cx);
+            self.start_next_open(window, cx);
+        } else if let Some(quicklook) = &mut self.quicklook {
+            quicklook.edit = None;
+            self.focus_quick_look(window, cx);
+        }
         cx.notify();
     }
 
@@ -1575,11 +1806,25 @@ impl ZipBoxApp {
                 ..
             }))
         );
+        let shelf_modal = matches!(
+            &self.modal,
+            Some(Modal::ShelfName(_))
+                | Some(Modal::Confirm(ConfirmModal {
+                    action: ConfirmAction::RemoveShelfItem { .. } | ConfirmAction::ClearShelf,
+                    ..
+                }))
+        );
         self.modal = None;
         if was_open_password {
             self.start_next_open(window, cx);
         }
-        self.list_focus.focus(window, cx);
+        if self.quicklook.is_some() {
+            self.focus_quick_look(window, cx);
+        } else if shelf_modal {
+            self.shelf_focus.focus(window, cx);
+        } else {
+            self.list_focus.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -1616,10 +1861,10 @@ impl ZipBoxApp {
                 }
                 match after {
                     UnlockAfter::RefreshPreview => self.refresh_preview(cx),
-                    UnlockAfter::QuickLook(path) => self.open_quick_look(tab_id, path, window, cx),
+                    UnlockAfter::QuickLook(path) => self.load_quick_look(tab_id, path, window, cx),
                     UnlockAfter::OpenNested(path) => self.open_nested(tab_id, path, window, cx),
-                    UnlockAfter::AddToShelf(paths) => {
-                        self.shelf_add_from_archive(tab_id, paths, window, cx)
+                    UnlockAfter::AddToShelf { paths, parent } => {
+                        self.shelf_add_from_archive(tab_id, paths, parent, window, cx)
                     }
                 }
             }
@@ -1922,44 +2167,68 @@ impl ZipBoxApp {
         cx.notify();
     }
 
+    fn shelf_ready(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.job.is_some() {
+            self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+            return false;
+        }
+        true
+    }
+
     pub fn add_archive_to_shelf_from_payload(
         &mut self,
         payload: ArchiveDragPayload,
+        parent: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.shelf_add_from_archive(payload.tab_id, payload.paths, window, cx);
+        self.shelf_add_from_archive(payload.tab_id, payload.paths, parent, window, cx);
     }
 
     pub fn shelf_add_from_archive(
         &mut self,
         tab_id: u64,
         paths: Vec<String>,
+        parent: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if paths.is_empty() {
+        if paths.is_empty() || !self.shelf_ready(cx) {
             return;
         }
+        let target = match self.shelf.folder_path(parent) {
+            Ok(path) => path,
+            Err(error) => {
+                self.show_toast(error.to_string(), ToastKind::Error, cx);
+                return;
+            }
+        };
         let Some(tab) = self.tab_by_id(tab_id) else {
             return;
         };
         let level_index = tab.stack.len() - 1;
         let level = tab.level();
         let archive = level.archive.clone();
+        let paths = shelf::archive_selection(&archive, paths);
+        if paths.is_empty() {
+            return;
+        }
+        let selected: BTreeSet<_> = paths.iter().map(String::as_str).collect();
         let needs_password = level.password.is_none()
-            && paths.iter().any(|path| {
-                archive
-                    .entry_by_path(path)
-                    .map(|entry| entry.encrypted)
-                    .unwrap_or(false)
+            && archive.entries.iter().any(|entry| {
+                entry.encrypted
+                    && (selected.contains(entry.path.as_str())
+                        || entry
+                            .path
+                            .match_indices('/')
+                            .any(|(index, _)| selected.contains(&entry.path[..index])))
             });
         if needs_password {
             self.show_password_modal(
                 PasswordPurpose::Unlock {
                     tab_id,
                     level_index,
-                    after: UnlockAfter::AddToShelf(paths),
+                    after: UnlockAfter::AddToShelf { paths, parent },
                 },
                 "这些文件已加密，请输入密码后加入文件盒",
                 window,
@@ -1967,120 +2236,337 @@ impl ZipBoxApp {
             );
             return;
         }
-        let archive = archive.clone();
         let password = level.password.clone();
-        self.next_cache_id += 1;
-        let staging = self
-            .cache_dir
-            .path()
-            .join("shelf")
-            .join(self.next_cache_id.to_string());
-        let archive_clone = archive.clone();
+        let cache = self.cache_dir.clone();
         let paths_for_work = paths.clone();
-        let staging_for_work = staging.clone();
-        let archive_label = archive.display_name.clone();
+        let source = format!("来自 {}", archive.display_name);
         self.run_job(
             window,
             cx,
             "正在将项目加入文件盒",
             move |progress, cancel| {
+                let staging = tempfile::tempdir_in(cache.path())?;
                 let mut report = |update: ProgressUpdate| {
                     if let Ok(mut slot) = progress.lock() {
                         *slot = update;
                     }
                 };
-                let report = engine::extract_archive(
-                    &archive_clone,
-                    &staging_for_work,
+                let extracted = engine::extract_archive(
+                    &archive,
+                    staging.path(),
                     Some(&paths_for_work),
                     OverwriteMode::Overwrite,
                     password.as_deref(),
                     &mut report,
                     &cancel,
                 )?;
-                Ok((report, paths_for_work))
+                let mut staged = Vec::new();
+                let mut skipped = extracted.warnings.len();
+                for path in &paths_for_work {
+                    let path = staging.path().join(path);
+                    if path.exists() {
+                        staged.push(path);
+                    } else {
+                        skipped += 1;
+                    }
+                }
+                if staged.is_empty() {
+                    return Err(EngineError::message("没有可加入文件盒的项目"));
+                }
+                let items = shelf::install_staged(staged, &target, &source, &cancel)?;
+                Ok((items, skipped))
             },
             move |this, result, window, cx| match result {
-                Ok((_report, extracted)) => {
-                    for path in &extracted {
-                        let staged = staging.join(path);
-                        if !staged.exists() {
-                            continue;
-                        }
-                        let id = this.next_shelf_id;
-                        this.next_shelf_id += 1;
-                        let name = staged
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "项目".to_string());
-                        this.shelf.push(ShelfItem {
-                            id,
-                            name,
-                            is_dir: staged.is_dir(),
-                            path: staged,
-                            source: format!("来自 {}", archive_label),
-                        });
+                Ok((items, skipped)) => {
+                    this.shelf.attach(parent, items);
+                    if skipped > 0 {
+                        this.show_toast(
+                            format!("已加入文件盒，{skipped} 项提取提示或跳过"),
+                            ToastKind::Warning,
+                            cx,
+                        );
+                    } else {
+                        this.show_toast("已加入文件盒", ToastKind::Success, cx);
                     }
-                    this.show_toast("已加入文件盒", ToastKind::Success, cx);
-                    let _ = window;
                 }
                 Err(EngineError::PasswordRequired | EngineError::WrongPassword) => {
-                    this.show_password_modal(
-                        PasswordPurpose::Unlock {
-                            tab_id,
-                            level_index,
-                            after: UnlockAfter::AddToShelf(paths),
-                        },
-                        "密码不正确，请重新输入",
-                        window,
-                        cx,
-                    );
+                    if this
+                        .tab_by_id(tab_id)
+                        .is_some_and(|tab| tab.stack.len() - 1 == level_index)
+                    {
+                        this.show_password_modal(
+                            PasswordPurpose::Unlock {
+                                tab_id,
+                                level_index,
+                                after: UnlockAfter::AddToShelf { paths, parent },
+                            },
+                            "请输入正确的密码后加入文件盒",
+                            window,
+                            cx,
+                        );
+                    } else {
+                        this.show_toast("请重新打开来源压缩包后重试", ToastKind::Warning, cx);
+                    }
                 }
-                Err(error) => {
-                    this.show_toast(format!("加入文件盒失败：{error}"), ToastKind::Error, cx);
+                Err(_) => {}
+            },
+        );
+    }
+
+    pub fn shelf_add_external(
+        &mut self,
+        paths: &[PathBuf],
+        parent: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() || !self.shelf_ready(cx) {
+            return;
+        }
+        let target = match self.shelf.folder_path(parent) {
+            Ok(path) => path,
+            Err(error) => {
+                self.show_toast(error.to_string(), ToastKind::Error, cx);
+                return;
+            }
+        };
+        let paths = paths.to_vec();
+        let cache = self.cache_dir.clone();
+        self.run_job(
+            window,
+            cx,
+            "正在复制项目到文件盒",
+            move |progress, cancel| {
+                let staging = tempfile::tempdir_in(cache.path())?;
+                let mut report = |update: ProgressUpdate| {
+                    if let Ok(mut slot) = progress.lock() {
+                        *slot = update;
+                    }
+                };
+                let copied = shelf::copy_external(&paths, staging.path(), &mut report, &cancel)?;
+                shelf::install_staged(copied, &target, "来自外部", &cancel)
+            },
+            move |this, result, _window, cx| {
+                if let Ok(items) = result {
+                    let count = items.len();
+                    this.shelf.attach(parent, items);
+                    this.show_toast(format!("已加入 {count} 个项目"), ToastKind::Success, cx);
                 }
             },
         );
     }
 
-    pub fn shelf_add_external(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        for path in paths {
-            let id = self.next_shelf_id;
-            self.next_shelf_id += 1;
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| path.display().to_string());
-            let is_dir = path.is_dir();
-            self.shelf.push(ShelfItem {
-                id,
-                name,
-                path: path.clone(),
-                is_dir,
-                source: "来自外部".to_string(),
-            });
+    pub fn shelf_pick_files(
+        &mut self,
+        parent: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        if !self.shelf_ready(cx) {
+            return;
         }
-        if !paths.is_empty() {
-            self.show_toast(
-                format!("已向文件盒添加 {} 个条目", paths.len()),
-                ToastKind::Success,
-                cx,
-            );
-        }
-    }
-
-    pub fn remove_shelf_item(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.shelf.retain(|item| item.id != id);
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: true,
+            prompt: Some("选择要加入文件盒的文件或文件夹".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                let _ = cx.update(|window, app| {
+                    let _ = this.update(app, |this, cx| {
+                        this.shelf_add_external(&paths, parent, window, cx)
+                    });
+                });
+            }
+        })
+        .detach();
         cx.notify();
     }
 
-    pub fn clear_shelf(&mut self, cx: &mut Context<Self>) {
-        self.shelf.clear();
+    pub fn select_shelf_item(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.blur_search(window, cx);
+        self.shelf_selected = Some(id);
+        self.shelf_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_shelf_folder(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = self.shelf.get(id).filter(|item| item.is_dir) {
+            self.shelf.set_expanded(id, !item.expanded);
+            self.select_shelf_item(id, window, cx);
+        }
+    }
+
+    pub fn move_shelf_item(&mut self, id: u64, parent: Option<u64>, cx: &mut Context<Self>) {
+        if !self.shelf_ready(cx) || !self.shelf.can_move(id, parent) {
+            return;
+        }
+        match self.shelf.move_item(id, parent) {
+            Ok(()) => {
+                self.shelf_selected = Some(id);
+                self.show_toast("已移动文件盒项目", ToastKind::Success, cx);
+            }
+            Err(error) => self.show_toast(error.to_string(), ToastKind::Warning, cx),
+        }
+        cx.notify();
+    }
+
+    pub fn open_shelf_name_dialog(
+        &mut self,
+        action: ShelfNameAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        if !self.shelf_ready(cx) {
+            return;
+        }
+        let name = match action {
+            ShelfNameAction::Create(_) => "新建文件夹".to_string(),
+            ShelfNameAction::Rename(id) => {
+                let Some(item) = self.shelf.get(id) else {
+                    return;
+                };
+                item.name.clone()
+            }
+        };
+        let input = new_input(cx, window, "名称", &name, false);
+        input.update(cx, |state, cx| state.select_all(window, cx));
+        let focus = input.read(cx).focus_handle(cx);
+        let subscription =
+            cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_shelf_name(window, cx);
+                }
+            });
+        self.modal = Some(Modal::ShelfName(ShelfNameModal {
+            action,
+            input,
+            error: None,
+            _subscription: subscription,
+        }));
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    pub fn submit_shelf_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.shelf_ready(cx) {
+            return;
+        }
+        let Some(Modal::ShelfName(modal)) = &self.modal else {
+            return;
+        };
+        let name = modal.input.read(cx).value().trim().to_string();
+        let result = match modal.action {
+            ShelfNameAction::Create(parent) => self.shelf.create_folder(parent, &name),
+            ShelfNameAction::Rename(id) => self.shelf.rename(id, &name).map(|()| id),
+        };
+        match result {
+            Ok(id) => {
+                self.close_modal(window, cx);
+                self.select_shelf_item(id, window, cx);
+                if let Some(index) = self
+                    .shelf
+                    .visible_rows()
+                    .iter()
+                    .position(|row| row.id == id)
+                {
+                    self.shelf_scroll
+                        .scroll_to_item(index, ScrollStrategy::Nearest);
+                }
+                self.show_toast("文件盒已更新", ToastKind::Success, cx);
+            }
+            Err(error) => {
+                if let Some(Modal::ShelfName(modal)) = &mut self.modal {
+                    modal.error = Some(error.to_string());
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn request_remove_shelf_item(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        if !self.shelf_ready(cx) {
+            return;
+        }
+        let Some(item) = self.shelf.get(id) else {
+            return;
+        };
+        if item.is_dir {
+            self.modal = Some(Modal::Confirm(ConfirmModal {
+                title: "移除文件夹？".into(),
+                message: format!("将从文件盒移除“{}”及其全部内容。", item.name),
+                confirm_label: "移除".into(),
+                danger: true,
+                action: ConfirmAction::RemoveShelfItem { id },
+            }));
+            self.modal_focus.focus(window, cx);
+        } else {
+            self.remove_shelf_item(id, cx);
+        }
+        cx.notify();
+    }
+
+    fn remove_shelf_item(&mut self, id: u64, cx: &mut Context<Self>) {
+        match self.shelf.remove(id) {
+            Ok(trash) => {
+                if self
+                    .shelf_selected
+                    .is_some_and(|selected| self.shelf.get(selected).is_none())
+                {
+                    self.shelf_selected = None;
+                }
+                cx.background_executor()
+                    .spawn(async move {
+                        drop(trash);
+                    })
+                    .detach();
+            }
+            Err(error) => self.show_toast(error.to_string(), ToastKind::Error, cx),
+        }
+        cx.notify();
+    }
+
+    pub fn request_clear_shelf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shelf.is_empty() || !self.shelf_ready(cx) {
+            return;
+        }
+        self.modal = Some(Modal::Confirm(ConfirmModal {
+            title: "清空文件盒？".into(),
+            message: "将移除本次会话中暂存的全部文件和文件夹。".into(),
+            confirm_label: "清空".into(),
+            danger: true,
+            action: ConfirmAction::ClearShelf,
+        }));
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn clear_shelf(&mut self, cx: &mut Context<Self>) {
+        match self.shelf.clear() {
+            Ok(trash) => {
+                self.shelf_selected = None;
+                cx.background_executor()
+                    .spawn(async move {
+                        drop(trash);
+                    })
+                    .detach();
+            }
+            Err(error) => self.show_toast(error.to_string(), ToastKind::Error, cx),
+        }
         cx.notify();
     }
 
     pub fn shelf_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shelf.is_empty() {
+        if self.shelf.is_empty() || !self.shelf_ready(cx) {
             return;
         }
         let receiver = cx.prompt_for_paths(PathPromptOptions {
@@ -2090,60 +2576,73 @@ impl ZipBoxApp {
             prompt: Some("选择文件盒导出位置".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await {
-                if let Some(dest) = paths.first().cloned() {
-                    let _ = cx.update(|window, app| {
-                        let _ = this.update(app, |this, cx| this.export_shelf_to(dest, window, cx));
-                    });
-                }
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(dest) = paths.first().cloned()
+            {
+                let _ = cx.update(|window, app| {
+                    let _ = this.update(app, |this, cx| this.export_shelf_to(dest, window, cx));
+                });
             }
         })
         .detach();
     }
 
     fn export_shelf_to(&mut self, dest: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let items = self.shelf.clone();
-        if items.is_empty() {
+        if self.shelf.is_empty() || !self.shelf_ready(cx) {
             return;
         }
-        let total: u64 = items.iter().map(|item| path_size(&item.path)).sum();
+        let items: Vec<_> = self
+            .shelf
+            .roots()
+            .iter()
+            .map(|item| (item.path.clone(), item.is_dir))
+            .collect();
+        let cache = self.cache_dir.clone();
         let dest_for_done = dest.clone();
         self.run_job(
             window,
             cx,
             "正在导出文件盒",
             move |progress, cancel| {
+                let dest = std::fs::canonicalize(dest)?;
+                if dest.starts_with(std::fs::canonicalize(cache.path())?) {
+                    return Err(EngineError::message("请选择文件盒缓存以外的导出目录"));
+                }
+                let total = items
+                    .iter()
+                    .map(|(path, _)| path_size(path))
+                    .fold(0u64, u64::saturating_add);
                 let mut done = 0u64;
-                for item in &items {
-                    let target = dest.join(&item.name);
-                    let target = if target.exists() {
-                        unique_file(&target)
-                    } else {
-                        target
-                    };
+                for (path, is_dir) in &items {
+                    let name = path.file_name().unwrap();
+                    let target = shelf::available_path(&dest, name, *is_dir)?;
+                    let label = name.to_string_lossy().into_owned();
                     if let Ok(mut slot) = progress.lock() {
-                        slot.current = item.name.clone();
+                        slot.current = label.clone();
                     }
-                    let mut report = |bytes: u64| {
-                        done = done.saturating_add(bytes);
-                        if let Ok(mut slot) = progress.lock() {
-                            *slot = ProgressUpdate {
-                                done,
-                                total,
-                                current: item.name.clone(),
-                                files_done: 0,
-                                files_total: 0,
-                            };
-                        }
-                    };
-                    copy_recursive(&item.path, &target, &mut |bytes| report(bytes), &cancel)
-                        .map_err(|error| {
-                            if cancel.load(Ordering::Relaxed) {
-                                EngineError::Cancelled
-                            } else {
-                                EngineError::message(format!("{}：{error}", item.name))
+                    copy_recursive(
+                        path,
+                        &target,
+                        &mut |bytes| {
+                            done = done.saturating_add(bytes);
+                            if let Ok(mut slot) = progress.lock() {
+                                *slot = ProgressUpdate {
+                                    done,
+                                    total,
+                                    current: label.clone(),
+                                    ..Default::default()
+                                };
                             }
-                        })?;
+                        },
+                        &cancel,
+                    )
+                    .map_err(|error| {
+                        if cancel.load(Ordering::Relaxed) {
+                            EngineError::Cancelled
+                        } else {
+                            EngineError::message(format!("{label}：{error}"))
+                        }
+                    })?;
                 }
                 Ok(())
             },
@@ -2159,8 +2658,13 @@ impl ZipBoxApp {
     }
 
     pub fn shelf_new_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let sources: Vec<PathBuf> = self.shelf.iter().map(|item| item.path.clone()).collect();
-        if sources.is_empty() {
+        let sources: Vec<PathBuf> = self
+            .shelf
+            .roots()
+            .iter()
+            .map(|item| item.path.clone())
+            .collect();
+        if sources.is_empty() || !self.shelf_ready(cx) {
             return;
         }
         self.open_new_archive_with_sources(sources, window, cx);
@@ -2170,6 +2674,8 @@ impl ZipBoxApp {
             .join("Archive.zip");
         let dest = unique_file(&dest);
         if let Some(Modal::NewArchive(modal)) = &mut self.modal {
+            modal.include_hidden = true;
+            modal.exclude_junk = false;
             modal.dest.update(cx, |state, cx| {
                 state.set_value(dest.to_string_lossy().to_string(), window, cx);
             });
@@ -2212,9 +2718,15 @@ impl ZipBoxApp {
         cx.notify();
     }
 
-    pub fn close_menu(&mut self, cx: &mut Context<Self>) {
-        self.menu = None;
-        cx.notify();
+    pub fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.menu.take() {
+            if let Some(handle) = menu.return_focus {
+                window.focus(&handle, cx);
+            } else {
+                window.blur(cx);
+            }
+            cx.notify();
+        }
     }
 
     pub fn move_selection(
@@ -2364,12 +2876,13 @@ impl ZipBoxApp {
     }
 
     pub fn close_top_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quicklook.is_some() {
+            return;
+        }
         if self.modal.is_some() {
             self.close_modal(window, cx);
-        } else if self.quicklook.is_some() {
-            self.close_quick_look(window, cx);
         } else if self.menu.is_some() {
-            self.close_menu(cx);
+            self.close_menu(window, cx);
         } else if self
             .search_input
             .read(cx)
@@ -2791,7 +3304,7 @@ impl ZipBoxApp {
         let directory = Path::new(&current)
             .parent()
             .map(|p| p.to_path_buf())
-            .or_else(|| dirs::home_dir())
+            .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("."));
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -2801,20 +3314,20 @@ impl ZipBoxApp {
         });
         let _ = directory;
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await {
-                if let Some(path) = paths.first().cloned() {
-                    let _ = cx.update(|window, app| {
-                        let _ = this.update(app, |this, cx| {
-                            if let Some(Modal::Extract(modal)) = &mut this.modal {
-                                modal.dest.update(cx, |state, cx| {
-                                    state.set_value(path.to_string_lossy().to_string(), window, cx);
-                                });
-                                modal.error = None;
-                                cx.notify();
-                            }
-                        });
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(path) = paths.first().cloned()
+            {
+                let _ = cx.update(|window, app| {
+                    let _ = this.update(app, |this, cx| {
+                        if let Some(Modal::Extract(modal)) = &mut this.modal {
+                            modal.dest.update(cx, |state, cx| {
+                                state.set_value(path.to_string_lossy().to_string(), window, cx);
+                            });
+                            modal.error = None;
+                            cx.notify();
+                        }
                     });
-                }
+                });
             }
         })
         .detach();
@@ -2870,6 +3383,9 @@ impl ZipBoxApp {
         let dest = PathBuf::from(dest_text);
         let selection = if scope_selected { Some(selected) } else { None };
         self.modal = None;
+        if self.quicklook.is_some() {
+            self.focus_quick_look(window, cx);
+        }
         let dest_for_done = dest.clone();
         let password_for_done = password.clone();
         self.run_job(
@@ -2894,12 +3410,11 @@ impl ZipBoxApp {
             },
             move |this, result, _window, cx| match result {
                 Ok(report) => {
-                    if let Some(password) = &password_for_done {
-                        if let Some(tab) = this.tab_by_id_mut(tab_id) {
-                            if let Some(level) = tab.stack.get_mut(level_index) {
-                                level.password = Some(password.clone());
-                            }
-                        }
+                    if let Some(password) = &password_for_done
+                        && let Some(tab) = this.tab_by_id_mut(tab_id)
+                        && let Some(level) = tab.stack.get_mut(level_index)
+                    {
+                        level.password = Some(password.clone());
                     }
                     let mut message = format!("已解压 {} 个文件", report.files);
                     if !report.warnings.is_empty() {
@@ -2912,10 +3427,10 @@ impl ZipBoxApp {
                 }
                 Err(EngineError::Cancelled) => {}
                 Err(EngineError::PasswordRequired | EngineError::WrongPassword) => {
-                    if let Some(tab) = this.tab_by_id_mut(tab_id) {
-                        if let Some(level) = tab.stack.get_mut(level_index) {
-                            level.password = None;
-                        }
+                    if let Some(tab) = this.tab_by_id_mut(tab_id)
+                        && let Some(level) = tab.stack.get_mut(level_index)
+                    {
+                        level.password = None;
                     }
                     this.show_toast("密码不正确，请重试", ToastKind::Error, cx);
                 }
@@ -3128,6 +3643,17 @@ impl ZipBoxApp {
                 };
                 self.start_edit_job(tab_id, edits, dest, "正在删除条目", window, cx);
             }
+            ConfirmAction::DiscardQuickLook { close } => {
+                self.discard_quick_look_edit(close, window, cx);
+            }
+            ConfirmAction::RemoveShelfItem { id } => {
+                self.remove_shelf_item(id, cx);
+                self.shelf_focus.focus(window, cx);
+            }
+            ConfirmAction::ClearShelf => {
+                self.clear_shelf(cx);
+                self.shelf_focus.focus(window, cx);
+            }
         }
         cx.notify();
     }
@@ -3275,17 +3801,17 @@ impl ZipBoxApp {
             if let Ok(Ok(Some(path))) = receiver.await {
                 let _ = cx.update(|window, app| {
                     let _ = this.update(app, |this, cx| {
-                        if let Some(tab) = this.tab_by_id(tab_id) {
-                            if tab.editable() {
-                                this.start_edit_job(
-                                    tab_id,
-                                    ZipEdits::default(),
-                                    path,
-                                    "正在另存为",
-                                    window,
-                                    cx,
-                                );
-                            }
+                        if let Some(tab) = this.tab_by_id(tab_id)
+                            && tab.editable()
+                        {
+                            this.start_edit_job(
+                                tab_id,
+                                ZipEdits::default(),
+                                path,
+                                "正在另存为",
+                                window,
+                                cx,
+                            );
                         }
                     });
                 });
@@ -3392,29 +3918,49 @@ impl ZipBoxApp {
             tab.last_clicked = Some(row.path.clone());
         }
         self.refresh_preview(cx);
-        self.menu = Some(MenuState {
-            pos,
-            kind: MenuKind::Row,
-            target_path: Some(row.path),
-        });
-        cx.notify();
+        self.list_focus.focus(window, cx);
+        self.present_menu(MenuKind::Row, pos, Some(row.path), window, cx);
     }
 
-    pub fn open_more_menu(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        self.menu = Some(MenuState {
-            pos,
-            kind: MenuKind::More,
-            target_path: None,
-        });
-        cx.notify();
+    pub fn open_more_menu(
+        &mut self,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.present_menu(MenuKind::More, pos, None, window, cx);
     }
 
-    pub fn open_documents_menu(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+    pub fn open_documents_menu(
+        &mut self,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.present_menu(MenuKind::Documents, pos, None, window, cx);
+    }
+
+    fn present_menu(
+        &mut self,
+        kind: MenuKind,
+        pos: Point<Pixels>,
+        target_path: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let return_focus = self
+            .menu
+            .as_ref()
+            .and_then(|menu| menu.return_focus.clone())
+            .or_else(|| window.focused(cx));
         self.menu = Some(MenuState {
             pos,
-            kind: MenuKind::Documents,
-            target_path: None,
+            kind,
+            target_path,
+            return_focus,
         });
+        self.menu_focus.focus(window, cx);
+        self.hover = None;
         cx.notify();
     }
 
@@ -3422,8 +3968,8 @@ impl ZipBoxApp {
         self.window_menu_task = None;
         if !self.window_menu_open {
             self.window_menu_open = true;
-            self.animate_window_menu(1.0, cx);
             self.watch_window_menu_hover(window, cx);
+            cx.notify();
         }
     }
 
@@ -3468,8 +4014,7 @@ impl ZipBoxApp {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.window_menu_generation == generation && this.window_menu_open {
-                    this.window_menu_open = false;
-                    this.animate_window_menu(0.0, cx);
+                    this.hide_window_menu(cx);
                 }
             });
         }));
@@ -3478,49 +4023,10 @@ impl ZipBoxApp {
     pub fn hide_window_menu(&mut self, cx: &mut Context<Self>) {
         self.window_menu_generation += 1;
         self.window_menu_task = None;
-        if self.window_menu_open || self.window_menu_anim > 0.0 {
+        if self.window_menu_open {
             self.window_menu_open = false;
-            self.animate_window_menu(0.0, cx);
-        }
-    }
-
-    fn animate_window_menu(&mut self, target: f32, cx: &mut Context<Self>) {
-        if cx.reduce_motion() {
-            self.window_menu_anim = target;
-            self.window_menu_anim_task = None;
             cx.notify();
-            return;
         }
-        let from = self.window_menu_anim;
-        if (from - target).abs() < 0.001 {
-            self.window_menu_anim = target;
-            cx.notify();
-            return;
-        }
-        let duration = if target > from { 0.30 } else { 0.18 };
-        self.window_menu_anim_task = Some(cx.spawn(async move |this, cx| {
-            let started = Instant::now();
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                let done = this
-                    .update(cx, |this, cx| {
-                        let t = (started.elapsed().as_secs_f32() / duration).min(1.0);
-                        let eased = 1.0 - (1.0 - t).powi(5);
-                        this.window_menu_anim = from + (target - from) * eased;
-                        if t >= 1.0 {
-                            this.window_menu_anim = target;
-                        }
-                        cx.notify();
-                        t >= 1.0
-                    })
-                    .unwrap_or(true);
-                if done {
-                    break;
-                }
-            }
-        }));
     }
 
     pub fn open_shelf_menu(
@@ -3530,13 +4036,8 @@ impl ZipBoxApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.blur_search(window, cx);
-        self.menu = Some(MenuState {
-            pos,
-            kind: MenuKind::Shelf(item),
-            target_path: None,
-        });
-        cx.notify();
+        self.select_shelf_item(item, window, cx);
+        self.present_menu(MenuKind::Shelf(item), pos, None, window, cx);
     }
 
     pub fn menu_add_to_shelf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3553,16 +4054,12 @@ impl ZipBoxApp {
             return;
         };
         let tab_id = tab.id;
-        let mut paths = if tab.selection.contains(&path) {
+        let paths = if tab.selection.contains(&path) {
             tab.selected_paths()
         } else {
             vec![path]
         };
-        if paths.is_empty() {
-            return;
-        }
-        paths.retain(|path| tab.archive().entry_by_path(path).is_some());
-        self.shelf_add_from_archive(tab_id, paths, window, cx);
+        self.shelf_add_from_archive(tab_id, paths, None, window, cx);
         cx.notify();
     }
 
@@ -3668,24 +4165,13 @@ impl ZipBoxApp {
         cx.notify();
     }
 
-    pub fn reveal_shelf_item(&mut self, cx: &mut Context<Self>) {
-        let Some(menu) = self.menu.take() else {
-            return;
-        };
-        if let MenuKind::Shelf(id) = menu.kind {
-            if let Some(item) = self.shelf.iter().find(|item| item.id == id) {
-                reveal_in_file_manager(&item.path);
-            }
-        }
-        cx.notify();
-    }
-
-    pub fn remove_shelf_from_menu(&mut self, cx: &mut Context<Self>) {
-        let Some(menu) = self.menu.take() else {
-            return;
-        };
-        if let MenuKind::Shelf(id) = menu.kind {
-            self.shelf.retain(|item| item.id != id);
+    pub fn remove_shelf_from_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(MenuState {
+            kind: MenuKind::Shelf(id),
+            ..
+        }) = self.menu.take()
+        {
+            self.request_remove_shelf_item(id, window, cx);
         }
         cx.notify();
     }
@@ -3710,7 +4196,7 @@ impl ZipBoxApp {
         let Some(path) = tab.preview_path.clone() else {
             return;
         };
-        self.shelf_add_from_archive(tab_id, vec![path], window, cx);
+        self.shelf_add_from_archive(tab_id, vec![path], None, window, cx);
     }
 
     pub fn unlock_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3735,12 +4221,27 @@ impl ZipBoxApp {
         let _ = path;
     }
 
+    pub fn browse_quick_look_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(quicklook) = &self.quicklook else {
+            return;
+        };
+        if self.job.is_some() || self.modal.is_some() || !quicklook.entry.is_archive() {
+            return;
+        }
+        let (tab_id, path) = (quicklook.tab_id, quicklook.entry.path.clone());
+        self.quicklook = None;
+        self.quicklook_task = None;
+        self.list_focus.focus(window, cx);
+        self.open_nested(tab_id, path, window, cx);
+        cx.notify();
+    }
+
     pub fn unlock_quicklook(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(quicklook) = &self.quicklook else {
             return;
         };
         let tab_id = quicklook.tab_id;
-        let path = quicklook.path.clone();
+        let path = quicklook.entry.path.clone();
         let Some(tab) = self.tab_by_id(tab_id) else {
             return;
         };

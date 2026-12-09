@@ -169,6 +169,10 @@ pub struct ArchiveEntry {
     pub crc: Option<u32>,
     pub encrypted: bool,
     pub is_symlink: bool,
+    #[cfg_attr(
+        not(any(unix, test)),
+        expect(dead_code, reason = "used for Unix permissions")
+    )]
     pub mode: Option<u32>,
 }
 

@@ -31,6 +31,11 @@ cab = "0.6.0"
 apple-xar = { version = "0.20.0", default-features = false }
 base64 = "0.23.1"
 
+[patch.crates-io]
+gpui-pre = { path = "vendor/gpui-pre" }
+gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
+gpui-pre-d3d11 = { path = "vendor/gpui-pre-d3d11" }
+
 [profile.release]
 lto = "thin"
 opt-level = 3

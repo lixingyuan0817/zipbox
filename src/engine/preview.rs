@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -5,17 +6,61 @@ use std::path::{Path, PathBuf};
 use super::extract::{extract_entry_to, read_entry_bytes};
 use super::types::{ArchiveEntry, ArchiveFormat, EngineError, EngineResult, OpenedArchive};
 
+pub const QUICK_LOOK_TEXT_LIMIT: usize = 768 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextEncoding {
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl TextEncoding {
+    pub fn encode(self, text: &str) -> Vec<u8> {
+        match self {
+            Self::Utf8 => text.as_bytes().to_vec(),
+            Self::Utf8Bom => [b"\xef\xbb\xbf", text.as_bytes()].concat(),
+            Self::Utf16Le => [0xff, 0xfe]
+                .into_iter()
+                .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+                .collect(),
+            Self::Utf16Be => [0xfe, 0xff]
+                .into_iter()
+                .chain(text.encode_utf16().flat_map(u16::to_be_bytes))
+                .collect(),
+        }
+    }
+}
+
+pub fn preserve_line_endings<'a>(original: &str, edited: &'a str) -> Cow<'a, str> {
+    let original = original.as_bytes();
+    let has_crlf = original.windows(2).any(|pair| pair == b"\r\n");
+    let has_other_endings = original.iter().enumerate().any(|(index, byte)| match byte {
+        b'\n' => index == 0 || original[index - 1] != b'\r',
+        b'\r' => original.get(index + 1) != Some(&b'\n'),
+        _ => false,
+    });
+    if has_crlf && !has_other_endings {
+        Cow::Owned(edited.replace("\r\n", "\n").replace('\n', "\r\n"))
+    } else {
+        Cow::Borrowed(edited)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum PreviewPayload {
     Text {
         content: String,
         truncated: bool,
         bytes: u64,
+        encoding: Option<TextEncoding>,
     },
     Markdown {
         content: String,
         truncated: bool,
         bytes: u64,
+        encoding: Option<TextEncoding>,
     },
     Image {
         path: PathBuf,
@@ -136,22 +181,23 @@ fn has_binary_content(bytes: &[u8]) -> bool {
     controls > sample.len() / 20 && !sample.is_empty()
 }
 
-fn decode_text(bytes: &[u8]) -> Option<String> {
-    if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
-        return std::str::from_utf8(&bytes[3..])
+fn decode_text(bytes: &[u8]) -> Option<(String, Option<TextEncoding>)> {
+    if let Some(content) = bytes.strip_prefix(b"\xef\xbb\xbf") {
+        return std::str::from_utf8(content)
             .ok()
-            .map(ToString::to_string);
+            .map(|text| (text.to_string(), Some(TextEncoding::Utf8Bom)));
     }
-    if bytes.starts_with(&[0xff, 0xfe]) {
-        let (text, _, _) = encoding_rs::UTF_16LE.decode(&bytes[2..]);
-        return Some(text.into_owned());
-    }
-    if bytes.starts_with(&[0xfe, 0xff]) {
-        let (text, _, _) = encoding_rs::UTF_16BE.decode(&bytes[2..]);
-        return Some(text.into_owned());
+    for (bom, decoder, encoding) in [
+        ([0xff, 0xfe], encoding_rs::UTF_16LE, TextEncoding::Utf16Le),
+        ([0xfe, 0xff], encoding_rs::UTF_16BE, TextEncoding::Utf16Be),
+    ] {
+        if let Some(content) = bytes.strip_prefix(&bom) {
+            let (text, had_errors) = decoder.decode_without_bom_handling(content);
+            return Some((text.into_owned(), (!had_errors).then_some(encoding)));
+        }
     }
     if let Ok(text) = std::str::from_utf8(bytes) {
-        return Some(text.to_string());
+        return Some((text.to_string(), Some(TextEncoding::Utf8)));
     }
     let mut detector = chardetng::EncodingDetector::new();
     detector.feed(bytes, true);
@@ -160,11 +206,11 @@ fn decode_text(bytes: &[u8]) -> Option<String> {
     if had_errors {
         let (fallback, _, fallback_errors) = encoding_rs::GB18030.decode(bytes);
         if !fallback_errors {
-            return Some(fallback.into_owned());
+            return Some((fallback.into_owned(), None));
         }
         None
     } else {
-        Some(text.into_owned())
+        Some((text.into_owned(), None))
     }
 }
 
@@ -258,30 +304,25 @@ pub fn preview_entry(
     let (bytes, truncated) = read_entry_bytes(archive, entry, limit, password)?;
     let bytes_len = bytes.len() as u64;
     let binary = has_binary_content(&bytes);
-    if !binary {
-        if let Some(content) = decode_text(&bytes) {
-            if is_markdown {
-                return Ok(PreviewPayload::Markdown {
-                    content,
-                    truncated: truncated || entry.size > bytes_len,
-                    bytes: entry.size,
-                });
-            }
-            if known_text || looks_like_text(archive, entry) {
-                return Ok(PreviewPayload::Text {
-                    content,
-                    truncated: truncated || entry.size > bytes_len,
-                    bytes: entry.size,
-                });
-            }
+    if !binary && let Some((content, encoding)) = decode_text(&bytes) {
+        let truncated = truncated || entry.size != bytes_len;
+        let encoding = encoding.filter(|_| !truncated && !content.contains('\0'));
+        if is_markdown {
+            return Ok(PreviewPayload::Markdown {
+                content,
+                truncated,
+                bytes: entry.size,
+                encoding,
+            });
         }
-    }
-    if known_text && bytes.is_empty() {
-        return Ok(PreviewPayload::Text {
-            content: String::new(),
-            truncated: false,
-            bytes: entry.size,
-        });
+        if known_text || looks_like_text(archive, entry) {
+            return Ok(PreviewPayload::Text {
+                content,
+                truncated,
+                bytes: entry.size,
+                encoding,
+            });
+        }
     }
     Ok(PreviewPayload::Binary {
         hex: hex_dump(&bytes, 4096),

@@ -264,6 +264,176 @@ fn edit_zip_rename_remove_add() {
 }
 
 #[test]
+fn replace_zip_entry_preserves_other_members_and_readback() {
+    let td = tempfile::tempdir().unwrap();
+    let zip_path = td.path().join("编辑.zip");
+    let encoding = TextEncoding::Utf16Le;
+    let original = encoding.encode("# Hello\r\n");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+    let options = zip::write::SimpleFileOptions::default().unix_permissions(0o640);
+    zip.set_comment("archive comment").unwrap();
+    zip.add_directory("notes/", options).unwrap();
+    zip.start_file("notes/指南.md", options).unwrap();
+    zip.write_all(&original).unwrap();
+    zip.start_file("keep.bin", options).unwrap();
+    zip.write_all(b"\0\xfa\xff").unwrap();
+    zip.finish().unwrap();
+
+    let opened = open_archive(&zip_path, None, &mut no_progress).unwrap();
+    let target = opened.entry_by_path("notes/指南.md").unwrap();
+    let replacement = encoding.encode(&preserve_line_endings("# Hello\r\n", "# 更新\r\n\n"));
+    let after = replace_zip_entry(
+        &opened,
+        target,
+        &original,
+        &replacement,
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(after.display_path, zip_path);
+    let edited = after.entry_by_path(&target.path).unwrap();
+    assert_eq!((edited.index, edited.mode), (target.index, target.mode));
+    assert_eq!(
+        read_entry_bytes(&after, edited, 1024, None).unwrap(),
+        (replacement, false)
+    );
+    assert!(after.entry_by_path("notes").unwrap().is_dir);
+    let keep = after.entry_by_path("keep.bin").unwrap();
+    assert_eq!(
+        read_entry_bytes(&after, keep, 1024, None).unwrap().0,
+        b"\0\xfa\xff"
+    );
+    let zip = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
+    assert_eq!(zip.comment(), b"archive comment");
+    assert_eq!(zip.len(), 3);
+    match preview_entry(&after, edited, td.path(), None, 1024).unwrap() {
+        PreviewPayload::Markdown {
+            content,
+            encoding: Some(TextEncoding::Utf16Le),
+            truncated: false,
+            ..
+        } => {
+            assert_eq!(content, "# 更新\r\n\r\n");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn replace_zip_entry_leaves_original_on_conflict_or_cancellation() {
+    let td = tempfile::tempdir().unwrap();
+    let zip_path = td.path().join("edit.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+    zip.start_file("note.txt", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(b"current text").unwrap();
+    zip.finish().unwrap();
+    let before = std::fs::read(&zip_path).unwrap();
+    let opened = open_archive(&zip_path, None, &mut no_progress).unwrap();
+    let target = opened.entry_by_path("note.txt").unwrap();
+    let result = replace_zip_entry(
+        &opened,
+        target,
+        b"stale   text",
+        b"draft",
+        &mut no_progress,
+        &AtomicBool::new(false),
+    );
+    assert!(matches!(result, Err(EngineError::Message(_))));
+    assert_eq!(std::fs::read(&zip_path).unwrap(), before);
+    let cancel = AtomicBool::new(false);
+    let result = replace_zip_entry(
+        &opened,
+        target,
+        b"current text",
+        b"draft",
+        &mut |_| cancel.store(true, std::sync::atomic::Ordering::Relaxed),
+        &cancel,
+    );
+    assert!(matches!(result, Err(EngineError::Cancelled)));
+    assert_eq!(std::fs::read(&zip_path).unwrap(), before);
+    assert_eq!(std::fs::read_dir(td.path()).unwrap().count(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn replace_zip_entry_preserves_original_when_windows_denies_replacement() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let td = tempfile::tempdir().unwrap();
+    let zip_path = td.path().join("locked.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+    zip.start_file("note.txt", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(b"before").unwrap();
+    zip.finish().unwrap();
+    let before = std::fs::read(&zip_path).unwrap();
+    let opened = open_archive(&zip_path, None, &mut no_progress).unwrap();
+    let target = opened.entry_by_path("note.txt").unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1)
+        .open(&zip_path)
+        .unwrap();
+    let result = replace_zip_entry(
+        &opened,
+        target,
+        b"before",
+        b"after",
+        &mut no_progress,
+        &AtomicBool::new(false),
+    );
+    assert!(matches!(result, Err(EngineError::Io(_))));
+    assert_eq!(std::fs::read(&zip_path).unwrap(), before);
+    assert_eq!(std::fs::read_dir(td.path()).unwrap().count(), 1);
+    drop(lock);
+}
+
+#[test]
+fn preview_only_exposes_encoding_for_complete_lossless_text() {
+    let td = tempfile::tempdir().unwrap();
+    let zip_path = td.path().join("text.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+    for (name, bytes) in [
+        ("empty.txt", vec![]),
+        ("bom.txt", TextEncoding::Utf8Bom.encode("中")),
+        ("utf16be.txt", TextEncoding::Utf16Be.encode("中")),
+        ("legacy.txt", vec![0xd6, 0xd0, 0xce, 0xc4]),
+        ("large.txt", vec![b'a'; 2048]),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&bytes).unwrap();
+    }
+    zip.finish().unwrap();
+    let opened = open_archive(&zip_path, None, &mut no_progress).unwrap();
+    for (name, expected_encoding, expected_truncated) in [
+        ("empty.txt", Some(TextEncoding::Utf8), false),
+        ("bom.txt", Some(TextEncoding::Utf8Bom), false),
+        ("utf16be.txt", Some(TextEncoding::Utf16Be), false),
+        ("legacy.txt", None, false),
+        ("large.txt", None, true),
+    ] {
+        let target = opened.entry_by_path(name).unwrap();
+        match preview_entry(&opened, target, td.path(), None, 1024).unwrap() {
+            PreviewPayload::Text {
+                encoding,
+                truncated,
+                ..
+            } => {
+                assert_eq!(
+                    (encoding, truncated),
+                    (expected_encoding, expected_truncated),
+                    "{name}"
+                );
+            }
+            other => panic!("{name}: unexpected {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn preview_text_markdown_and_image() {
     let td = tempfile::tempdir().unwrap();
     let src = td.path().join("files");

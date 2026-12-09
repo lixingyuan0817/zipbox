@@ -54,11 +54,11 @@ impl Settings {
         let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&data) else {
             return Self::default();
         };
-        if value.get("appearance").is_none() {
-            if let Some(dark) = value.get("dark_mode").and_then(|value| value.as_bool()) {
-                value["appearance"] =
-                    serde_json::Value::String(if dark { "dark" } else { "light" }.to_string());
-            }
+        if value.get("appearance").is_none()
+            && let Some(dark) = value.get("dark_mode").and_then(|value| value.as_bool())
+        {
+            value["appearance"] =
+                serde_json::Value::String(if dark { "dark" } else { "light" }.to_string());
         }
         serde_json::from_value(value).unwrap_or_default()
     }

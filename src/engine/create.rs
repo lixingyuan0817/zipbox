@@ -331,6 +331,16 @@ fn collect_plan(
         }
         let root_name = normalize_entry_path(&base_name)
             .ok_or_else(|| EngineError::message("文件夹名称无效"))?;
+        if seen.insert(root_name.clone()) {
+            plan.push(PlannedEntry {
+                name: root_name.clone(),
+                source: Some(source.clone()),
+                is_dir: true,
+                size: 0,
+                mtime: meta.modified().ok(),
+                mode: entry_mode(&meta),
+            });
+        }
         for walk_entry in WalkDir::new(source)
             .follow_links(false)
             .sort_by_file_name()
@@ -388,21 +398,19 @@ fn collect_plan(
                         mode: entry_mode(&meta),
                     });
                 }
-            } else if file_type.is_file() {
-                if seen.insert(name.clone()) {
-                    total = total.saturating_add(meta.len());
-                    plan.push(PlannedEntry {
-                        name,
-                        source: Some(path.to_path_buf()),
-                        is_dir: false,
-                        size: meta.len(),
-                        mtime: meta.modified().ok(),
-                        mode: entry_mode(&meta),
-                    });
-                }
+            } else if file_type.is_file() && seen.insert(name.clone()) {
+                total = total.saturating_add(meta.len());
+                plan.push(PlannedEntry {
+                    name,
+                    source: Some(path.to_path_buf()),
+                    is_dir: false,
+                    size: meta.len(),
+                    mtime: meta.modified().ok(),
+                    mode: entry_mode(&meta),
+                });
             }
             visited += 1;
-            if visited % 512 == 0 {
+            if visited.is_multiple_of(512) {
                 progress(ProgressUpdate {
                     done: 0,
                     total: 0,
@@ -715,7 +723,7 @@ fn split_temp_file(
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default(),
                 files_done: index - 1,
-                files_total: ((total + chunk_size - 1) / chunk_size) as usize,
+                files_total: total.div_ceil(chunk_size) as usize,
             });
         }
         out.flush()?;
@@ -777,10 +785,7 @@ pub fn create_archive(
         CreateFormat::SevenZ => write_7z(&mut temp, &plan, options, &mut tracker, cancel),
         CreateFormat::TarGz => write_tar_gz(&mut temp, &plan, options, &mut tracker, cancel),
     };
-    let (files, dirs) = match result {
-        Ok(v) => v,
-        Err(e) => return Err(e),
-    };
+    let (files, dirs) = result?;
     temp.as_file().sync_all().ok();
     let part_count;
     let final_path;

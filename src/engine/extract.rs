@@ -150,10 +150,10 @@ fn has_symlink_ancestor(root: &Path, path: &Path) -> bool {
         if parent == root {
             break;
         }
-        if let Ok(meta) = std::fs::symlink_metadata(parent) {
-            if meta.file_type().is_symlink() {
-                return true;
-            }
+        if let Ok(meta) = std::fs::symlink_metadata(parent)
+            && meta.file_type().is_symlink()
+        {
+            return true;
         }
         current = parent.parent();
     }
@@ -202,11 +202,11 @@ fn finish_destination(
         warnings.push(format!("已阻止通过符号链接写出：{}", path.display()));
         return None;
     }
-    if let Some(parent) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            warnings.push(format!("无法创建目录 {}：{e}", parent.display()));
-            return None;
-        }
+    if let Some(parent) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        warnings.push(format!("无法创建目录 {}：{e}", parent.display()));
+        return None;
     }
     if path.exists() {
         match overwrite {
@@ -1113,7 +1113,7 @@ pub fn read_entry_bytes(
                 }
                 data.truncate(offset);
             }
-            return Ok((data, size > limit));
+            Ok((data, size > limit))
         }
         ArchiveFormat::Cab => {
             let file = File::open(&archive.physical_path)?;
@@ -1123,7 +1123,7 @@ pub fn read_entry_bytes(
             let mut reader = cabinet
                 .read_file(&raw_name)
                 .map_err(|e| EngineError::message(format!("CAB 数据读取失败：{e}")))?;
-            return read_limited(&mut reader, limit);
+            read_limited(&mut reader, limit)
         }
         ArchiveFormat::Xar => {
             let file = File::open(&archive.physical_path)?;
@@ -1145,7 +1145,7 @@ pub fn read_entry_bytes(
                 .write_file_data_decoded_from_file(target, &mut sink)
                 .map_err(|e| EngineError::message(format!("XAR 数据读取失败：{e}")))?;
             let truncated = sink.total > sink.data.len() as u64;
-            return Ok((sink.data, truncated));
+            Ok((sink.data, truncated))
         }
         ArchiveFormat::Rar => {
             if entry.size > 256 * 1024 * 1024 {
