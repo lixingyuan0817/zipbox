@@ -107,36 +107,38 @@ pub fn file_visual_for(path: &str, is_dir: bool, accent: Hsla, dark: bool) -> Fi
         .map(|(_, ext)| ext)
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let (icon, hex, label) = match ext.as_str() {
+    let system = crate::theme::SystemColors::new(dark);
+    let neutral = color(if dark { 0xA3A3A3 } else { 0x737373 }, 1.0);
+    let (icon, tint, label) = match ext.as_str() {
         "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "zst" | "tgz" | "tbz2" | "txz"
         | "tzst" | "jar" | "apk" | "epub" | "cbz" | "zipx" | "xar" | "pkg" | "iso" | "cab" => {
-            (IconName::FileArchive, 0xF2993D, "压缩包")
+            (IconName::FileArchive, system.yellow, "压缩包")
         }
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "svg"
-        | "avif" | "heic" => (IconName::FileImage, 0xAF7DF7, "图像"),
+        | "avif" | "heic" => (IconName::FileImage, system.blue, "图像"),
         "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" => {
-            (IconName::FileVideoCamera, 0xF16D8D, "视频")
+            (IconName::FileVideoCamera, system.blue, "视频")
         }
-        "mp3" | "wav" | "flac" | "aac" | "m4a" | "ogg" => (IconName::FileMusic, 0xF16D8D, "音频"),
+        "mp3" | "wav" | "flac" | "aac" | "m4a" | "ogg" => {
+            (IconName::FileMusic, system.blue, "音频")
+        }
         "rs" | "py" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "go" | "java" | "kt"
         | "swift" | "c" | "h" | "cc" | "cpp" | "hpp" | "cs" | "rb" | "php" | "sh" | "zsh"
         | "bash" | "sql" | "html" | "css" | "scss" | "less" | "vue" | "svelte" => {
-            (IconName::FileCode, 0x35C6A5, "代码")
+            (IconName::FileCode, system.blue, "代码")
         }
         "json" | "jsonc" | "xml" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "plist"
-        | "lock" => (IconName::FileBraces, 0x4FB7E8, "配置"),
-        "csv" | "tsv" | "xls" | "xlsx" | "numbers" => (IconName::FileSpreadsheet, 0x5AC97C, "表格"),
-        "pdf" => (IconName::FileText, 0xF4645E, "PDF"),
-        "md" | "markdown" | "txt" | "log" | "rtf" => (IconName::FileText, 0x8E8E93, "文本"),
-        "doc" | "docx" | "pages" => (IconName::FileText, 0x5B9CF6, "文稿"),
-        "ppt" | "pptx" | "key" => (IconName::FileText, 0xF49B4C, "演示文稿"),
-        "dmg" | "exe" | "msi" | "deb" | "rpm" => (IconName::FileBox, 0xA6A6AD, "安装包"),
-        _ => (IconName::File, 0x8E8E93, "文件"),
+        | "lock" => (IconName::FileBraces, system.blue, "配置"),
+        "csv" | "tsv" | "xls" | "xlsx" | "numbers" => {
+            (IconName::FileSpreadsheet, system.green, "表格")
+        }
+        "pdf" => (IconName::FileText, system.red, "PDF"),
+        "md" | "markdown" | "txt" | "log" | "rtf" => (IconName::FileText, neutral, "文本"),
+        "doc" | "docx" | "pages" => (IconName::FileText, system.blue, "文稿"),
+        "ppt" | "pptx" | "key" => (IconName::FileText, system.yellow, "演示文稿"),
+        "dmg" | "exe" | "msi" | "deb" | "rpm" => (IconName::FileBox, neutral, "安装包"),
+        _ => (IconName::File, neutral, "文件"),
     };
-    let mut tint = color(hex, 1.0);
-    if !dark {
-        tint.l = tint.l.min(0.30);
-    }
     FileVisual {
         icon,
         color: tint,

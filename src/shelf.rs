@@ -54,7 +54,7 @@ impl ShelfItem {
         check_cancel(cancel)?;
         let metadata = fs::symlink_metadata(&path)?;
         if !crate::util::copyable_entry(&metadata) {
-            return Err(EngineError::message("文件盒不支持链接或特殊文件"));
+            return Err(EngineError::message("无法暂存链接或特殊文件"));
         }
         let mut item = Self::new(path, metadata.is_dir(), source.to_string());
         #[cfg(unix)]
@@ -463,7 +463,7 @@ pub(crate) fn copy_external(
     let staging_path = fs::canonicalize(staging)?;
     for path in paths {
         if staging_path.starts_with(fs::canonicalize(path)?) {
-            return Err(EngineError::message("不能导入包含文件盒缓存的目录"));
+            return Err(EngineError::message("不能导入包含暂存缓存的目录"));
         }
     }
     let total = paths
@@ -512,7 +512,7 @@ pub(crate) fn copy_external(
         copied.push(target);
     }
     if copied.is_empty() {
-        return Err(EngineError::message("没有可加入文件盒的项目"));
+        return Err(EngineError::message("没有可暂存的项目"));
     }
     Ok(copied)
 }

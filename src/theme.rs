@@ -19,7 +19,6 @@ pub struct Palette {
     pub accent: Hsla,
     pub accent_soft: Hsla,
     pub accent_soft_strong: Hsla,
-    pub on_accent: Hsla,
     pub control: Hsla,
     pub control_hover: Hsla,
     pub control_active: Hsla,
@@ -48,82 +47,71 @@ pub struct Palette {
     pub skeleton: Hsla,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SystemColors {
+    pub red: Hsla,
+    pub green: Hsla,
+    pub blue: Hsla,
+    pub yellow: Hsla,
+}
+
+impl SystemColors {
+    pub fn new(dark: bool) -> Self {
+        Self {
+            red: color(if dark { 0xFF4245 } else { 0xFF383C }, 1.0),
+            green: color(if dark { 0x30D158 } else { 0x34C759 }, 1.0),
+            blue: color(if dark { 0x0091FF } else { 0x0088FF }, 1.0),
+            yellow: color(if dark { 0xFFD600 } else { 0xFFCC00 }, 1.0),
+        }
+    }
+}
+
 impl Palette {
     pub fn new(dark: bool) -> Self {
-        if dark {
-            Self {
-                dark,
-                text: color(0xF4F4F5, 1.0),
-                secondary: color(0xC2C2CA, 1.0),
-                tertiary: color(0xA7A7B0, 1.0),
-                accent: color(0xFAFAFA, 1.0),
-                accent_soft: color(0xFAFAFA, 0.10),
-                accent_soft_strong: color(0xFAFAFA, 0.16),
-                on_accent: color(0x18181B, 1.0),
-                control: color(0x116AD6, 1.0),
-                control_hover: color(0x1465CB, 1.0),
-                control_active: color(0x0954B4, 1.0),
-                control_foreground: color(0xFFFFFF, 1.0),
-                control_track: color(0x777780, 1.0),
-                selection_indicator: color(0x79B5FF, 1.0),
-                background: color(0x111115, 0.48),
-                sidebar: color(0x202024, 0.78),
-                panel: color(0x18181D, 0.90),
-                card: color(0x34343B, 1.0),
-                popover: color(0x202126, 0.94),
-                dialog: color(0x1C1D22, 0.96),
-                toolbar: color(0x18181D, 0.72),
-                input: color(0x6B6B76, 1.0),
-                border: color(0xFFFFFF, 0.15),
-                separator: color(0xFFFFFF, 0.10),
-                hover: color(0xFFFFFF, 0.07),
-                selected: color(0x60A5FA, 0.18),
-                selected_hover: color(0x60A5FA, 0.25),
-                danger: color(0xFF7777, 1.0),
-                success: color(0x4ADE80, 1.0),
-                warning: color(0xFBBF24, 1.0),
-                info: color(0x79B5FF, 1.0),
-                overlay: color(0x09090B, 0.48),
-                preview_scrim: color(0x09090B, 0.62),
-                skeleton: color(0xFFFFFF, 0.08),
-            }
+        let system = SystemColors::new(dark);
+        let background = color(if dark { 0x0A0A0A } else { 0xFAFAFA }, 1.0);
+        let foreground = color(if dark { 0xF5F5F5 } else { 0x171717 }, 1.0);
+        let muted = color(if dark { 0x262626 } else { 0xF5F5F5 }, 1.0);
+        let border = if dark {
+            color(0xFFFFFF, 0.12)
         } else {
-            Self {
-                dark,
-                text: color(0x18181B, 1.0),
-                secondary: color(0x454550, 1.0),
-                tertiary: color(0x5C5C66, 1.0),
-                accent: color(0x18181B, 1.0),
-                accent_soft: color(0x18181B, 0.07),
-                accent_soft_strong: color(0x18181B, 0.12),
-                on_accent: color(0xFAFAFA, 1.0),
-                control: color(0x0064D6, 1.0),
-                control_hover: color(0x005DC9, 1.0),
-                control_active: color(0x0053B5, 1.0),
-                control_foreground: color(0xFFFFFF, 1.0),
-                control_track: color(0x82828C, 1.0),
-                selection_indicator: color(0x005FC7, 1.0),
-                background: color(0xF5F5F8, 0.42),
-                sidebar: color(0xF1F1F5, 0.78),
-                panel: color(0xFFFFFF, 0.91),
-                card: color(0xFFFFFF, 1.0),
-                popover: color(0xFAFAFC, 0.94),
-                dialog: color(0xFFFFFF, 0.96),
-                toolbar: color(0xF2F2F5, 0.76),
-                input: color(0x8E8E99, 1.0),
-                border: color(0x18181B, 0.14),
-                separator: color(0x18181B, 0.09),
-                hover: color(0x18181B, 0.06),
-                selected: color(0x0064D6, 0.12),
-                selected_hover: color(0x0064D6, 0.18),
-                danger: color(0xB4232D, 1.0),
-                success: color(0x167044, 1.0),
-                warning: color(0x936000, 1.0),
-                info: color(0x005FC7, 1.0),
-                overlay: color(0x18181B, 0.26),
-                preview_scrim: color(0x18181B, 0.30),
-                skeleton: color(0x18181B, 0.06),
-            }
+            color(0xE5E5E5, 1.0)
+        };
+        let input = if dark { color(0xFFFFFF, 0.15) } else { border };
+        Self {
+            dark,
+            text: foreground,
+            secondary: color(if dark { 0xD4D4D4 } else { 0x404040 }, 1.0),
+            tertiary: color(if dark { 0xA3A3A3 } else { 0x525252 }, 1.0),
+            accent: foreground,
+            accent_soft: muted,
+            accent_soft_strong: color(if dark { 0x404040 } else { 0xE5E5E5 }, 1.0),
+            control: system.blue,
+            control_hover: system.blue.opacity(0.90),
+            control_active: system.blue.opacity(0.80),
+            control_foreground: color(0xFAFAFA, 1.0),
+            control_track: color(if dark { 0x404040 } else { 0xD4D4D4 }, 1.0),
+            selection_indicator: system.blue,
+            background,
+            sidebar: background,
+            panel: background,
+            card: background,
+            popover: background,
+            dialog: background,
+            toolbar: background,
+            input,
+            border,
+            separator: border,
+            hover: muted,
+            selected: system.blue.opacity(if dark { 0.20 } else { 0.12 }),
+            selected_hover: system.blue.opacity(if dark { 0.28 } else { 0.18 }),
+            danger: system.red,
+            success: system.green,
+            warning: system.yellow,
+            info: system.blue,
+            overlay: color(0x000000, if dark { 0.42 } else { 0.12 }),
+            preview_scrim: color(0x000000, if dark { 0.48 } else { 0.14 }),
+            skeleton: muted,
         }
     }
 }
@@ -152,7 +140,7 @@ pub fn apply(cx: &mut App, dark: bool) {
         theme.colors.background = palette.background;
         theme.colors.foreground = palette.text;
         theme.colors.muted = palette.hover;
-        theme.colors.muted_foreground = palette.secondary;
+        theme.colors.muted_foreground = palette.tertiary;
         theme.colors.border = palette.border;
         theme.colors.input = palette.input;
         theme.colors.primary = palette.control;
@@ -168,13 +156,10 @@ pub fn apply(cx: &mut App, dark: bool) {
         theme.colors.selection = palette.selected_hover;
         theme.colors.ring = palette.selection_indicator.opacity(0.65);
         theme.colors.danger = palette.danger;
-        theme.colors.danger_hover = palette.danger;
-        theme.colors.danger_foreground = color(0xFFFFFF, 1.0);
         theme.colors.success = palette.success;
         theme.colors.warning = palette.warning;
         theme.colors.info = palette.info;
         theme.colors.caret = palette.text;
-        theme.colors.link = palette.text;
         theme.colors.list = palette.panel;
         theme.colors.list_hover = palette.hover;
         theme.colors.list_active = palette.selected;
@@ -188,8 +173,8 @@ pub fn apply(cx: &mut App, dark: bool) {
         theme.colors.sidebar_border = palette.separator;
         theme.colors.sidebar_accent = palette.selected;
         theme.colors.sidebar_accent_foreground = palette.text;
-        theme.colors.sidebar_primary = palette.accent;
-        theme.colors.sidebar_primary_foreground = palette.on_accent;
+        theme.colors.sidebar_primary = palette.control;
+        theme.colors.sidebar_primary_foreground = palette.control_foreground;
         theme.colors.title_bar = palette.toolbar;
         theme.colors.title_bar_border = palette.separator;
         theme.colors.tab_bar = palette.toolbar;
@@ -208,10 +193,80 @@ pub fn apply(cx: &mut App, dark: bool) {
         theme.colors.drop_target = palette.selected;
         theme.colors.drag_border = palette.accent;
         theme.colors.input = palette.input;
+        theme.colors.button = palette.panel;
+        theme.colors.button_hover = palette.hover;
+        theme.colors.button_active = palette.accent_soft_strong;
+        theme.colors.button_foreground = palette.text;
         theme.colors.button_primary = palette.control;
         theme.colors.button_primary_hover = palette.control_hover;
         theme.colors.button_primary_active = palette.control_active;
         theme.colors.button_primary_foreground = palette.control_foreground;
+        theme.colors.button_secondary = palette.hover;
+        theme.colors.button_secondary_hover = palette.accent_soft_strong;
+        theme.colors.button_secondary_active = palette.accent_soft_strong;
+        theme.colors.button_secondary_foreground = palette.text;
+        let semantic_foreground = color(0x0A0A0A, 1.0);
+        theme.colors.danger_foreground = semantic_foreground;
+        theme.colors.danger_hover = palette.danger.opacity(0.90);
+        theme.colors.danger_active = palette.danger.opacity(0.80);
+        theme.colors.button_danger = palette.danger;
+        theme.colors.button_danger_hover = theme.colors.danger_hover;
+        theme.colors.button_danger_active = theme.colors.danger_active;
+        theme.colors.button_danger_foreground = semantic_foreground;
+        theme.colors.info_foreground = palette.control_foreground;
+        theme.colors.info_hover = palette.info.opacity(0.90);
+        theme.colors.info_active = palette.info.opacity(0.80);
+        theme.colors.button_info = palette.info;
+        theme.colors.button_info_hover = theme.colors.info_hover;
+        theme.colors.button_info_active = theme.colors.info_active;
+        theme.colors.button_info_foreground = palette.control_foreground;
+        theme.colors.success_foreground = semantic_foreground;
+        theme.colors.success_hover = palette.success.opacity(0.90);
+        theme.colors.success_active = palette.success.opacity(0.80);
+        theme.colors.button_success = palette.success;
+        theme.colors.button_success_hover = theme.colors.success_hover;
+        theme.colors.button_success_active = theme.colors.success_active;
+        theme.colors.button_success_foreground = semantic_foreground;
+        theme.colors.warning_foreground = semantic_foreground;
+        theme.colors.warning_hover = palette.warning.opacity(0.90);
+        theme.colors.warning_active = palette.warning.opacity(0.80);
+        theme.colors.button_warning = palette.warning;
+        theme.colors.button_warning_hover = theme.colors.warning_hover;
+        theme.colors.button_warning_active = theme.colors.warning_active;
+        theme.colors.button_warning_foreground = semantic_foreground;
+        theme.colors.red = palette.danger;
+        theme.colors.red_light = palette.danger.opacity(0.14);
+        theme.colors.green = palette.success;
+        theme.colors.green_light = palette.success.opacity(0.14);
+        theme.colors.blue = palette.info;
+        theme.colors.blue_light = palette.info.opacity(0.14);
+        theme.colors.yellow = palette.warning;
+        theme.colors.yellow_light = palette.warning.opacity(0.14);
+        theme.colors.accordion = palette.card;
+        theme.colors.group_box = palette.card;
+        theme.colors.group_box_foreground = palette.text;
+        theme.colors.description_list_label = palette.hover;
+        theme.colors.description_list_label_foreground = palette.text;
+        theme.colors.list_active_border = palette.selection_indicator;
+        theme.colors.table_active = palette.selected;
+        theme.colors.table_active_border = palette.selection_indicator;
+        theme.colors.table_even = palette.panel;
+        theme.colors.table_hover = palette.hover;
+        theme.colors.table_head_foreground = palette.secondary;
+        theme.colors.table_foot = palette.toolbar;
+        theme.colors.table_foot_foreground = palette.secondary;
+        theme.colors.table_row_border = palette.separator;
+        theme.colors.tab_bar_segmented = palette.hover;
+        theme.colors.status_bar = palette.toolbar;
+        theme.colors.status_bar_border = palette.separator;
+        theme.colors.overlay = palette.overlay;
+        theme.colors.window_border = palette.border;
+        theme.colors.scrollbar = palette.background;
+        theme.colors.slider_bar = palette.control_track;
+        theme.colors.slider_thumb = palette.control;
+        theme.colors.link = palette.info;
+        theme.colors.link_hover = palette.info.opacity(0.80);
+        theme.colors.link_active = palette.info;
         theme.mono_font_family = if cfg!(target_os = "macos") {
             "SF Mono".into()
         } else if cfg!(target_os = "windows") {

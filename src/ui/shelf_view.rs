@@ -8,6 +8,7 @@ impl ZipBoxApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = self.palette;
+        let shelf_label = self.shelf_label();
         let busy = self.job.is_some();
         let empty = self.shelf.is_empty();
         let rows = Arc::new(self.shelf.visible_rows());
@@ -16,7 +17,7 @@ impl ZipBoxApp {
         let header = h_flex()
             .items_center()
             .gap(px(4.0))
-            .child(div().text_size(px(13.0)).font_medium().child("文件盒"))
+            .child(div().text_size(px(13.0)).font_medium().child(shelf_label))
             .when(!empty, |this| {
                 this.child(
                     div()
@@ -45,7 +46,7 @@ impl ZipBoxApp {
             )
             .when(!empty, |this| {
                 this.child(
-                    icon_button("shelf-clear", AppIcon::Trash, "清空文件盒")
+                    icon_button("shelf-clear", AppIcon::Trash, format!("清空{shelf_label}"))
                         .disabled(busy)
                         .on_click(
                             cx.listener(|this, _, window, cx| this.request_clear_shelf(window, cx)),
@@ -63,8 +64,8 @@ impl ZipBoxApp {
             .min_h_0()
             .gap(px(8.0))
             .p(px(12.0))
-            .rounded(px(RADIUS_SURFACE))
             .bg(palette.sidebar)
+            .rounded(px(RADIUS_SURFACE))
             .border_1()
             .border_color(palette.border)
             .child(header)
@@ -116,7 +117,7 @@ impl ZipBoxApp {
                     div()
                         .id("shelf-tree-container")
                         .role(Role::Tree)
-                        .aria_label("文件盒目录树")
+                        .aria_label(format!("{shelf_label}目录树"))
                         .w_full()
                         .flex_1()
                         .min_h_0()

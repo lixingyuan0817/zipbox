@@ -29,6 +29,89 @@
         <string>zh-Hans</string>
         <string>en</string>
     </array>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Archive</string>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>zip</string>
+                <string>zipx</string>
+                <string>7z</string>
+                <string>rar</string>
+                <string>tar</string>
+                <string>tgz</string>
+                <string>gz</string>
+                <string>bz2</string>
+                <string>tbz</string>
+                <string>tbz2</string>
+                <string>xz</string>
+                <string>txz</string>
+                <string>zst</string>
+                <string>tzst</string>
+                <string>cab</string>
+                <string>iso</string>
+                <string>xar</string>
+            </array>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.zip-archive</string>
+                <string>com.zipbox.archive.zipx</string>
+                <string>org.7-zip.7-zip-archive</string>
+                <string>com.rarlab.rar-archive</string>
+                <string>public.tar-archive</string>
+                <string>org.gnu.gnu-zip-tar-archive</string>
+                <string>org.gnu.gnu-zip-archive</string>
+                <string>public.bzip2-archive</string>
+                <string>public.tar-bzip2-archive</string>
+                <string>org.tukaani.xz-archive</string>
+                <string>org.tukaani.tar-xz-archive</string>
+                <string>com.zipbox.archive.zstd</string>
+                <string>com.zipbox.archive.tar-zstd</string>
+                <string>com.microsoft.cab</string>
+                <string>public.iso-image</string>
+                <string>com.apple.xar-archive</string>
+            </array>
+        </dict>
+    </array>
+    <key>UTImportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.zipbox.archive.zipx</string>
+            <key>UTTypeDescription</key>
+            <string>ZIPX Archive</string>
+            <key>UTTypeConformsTo</key>
+            <array><string>public.zip-archive</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict><key>public.filename-extension</key><array><string>zipx</string></array></dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.zipbox.archive.zstd</string>
+            <key>UTTypeDescription</key>
+            <string>Zstandard Archive</string>
+            <key>UTTypeConformsTo</key>
+            <array><string>public.data</string><string>public.archive</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict><key>public.filename-extension</key><array><string>zst</string></array></dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.zipbox.archive.tar-zstd</string>
+            <key>UTTypeDescription</key>
+            <string>Zstandard Compressed Tar Archive</string>
+            <key>UTTypeConformsTo</key>
+            <array><string>public.data</string><string>public.archive</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict><key>public.filename-extension</key><array><string>tzst</string><string>tar.zst</string></array></dict>
+        </dict>
+    </array>
     <key>LSMinimumSystemVersion</key>
     <string>12.0</string>
     <key>LSApplicationCategoryType</key>

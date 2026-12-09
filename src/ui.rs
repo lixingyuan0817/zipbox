@@ -1,4 +1,7 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::StatefulInteractiveElement as _;
@@ -11,6 +14,7 @@ use gpui_kit::component::{
     input::{Input, Textarea},
     progress::Progress,
     spinner::Spinner,
+    switch::Switch,
     text::TextView,
     v_flex,
 };
@@ -25,12 +29,17 @@ use crate::settings::AppearanceMode;
 use crate::theme::Palette;
 use crate::util::*;
 
+mod archive_window;
+mod association_view;
 mod components;
+mod configuration_window;
 mod shelf_view;
 use components::*;
 
 const POWER_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v10"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>"#;
 const ROW_HEIGHT: f32 = 40.0;
+const LIST_ROW_PADDING: f32 = 6.0;
+const LIST_ROW_MARGIN: f32 = 1.0;
 const COL_LOCK: f32 = 16.0;
 const COL_SIZE: f32 = 88.0;
 const COL_PACKED: f32 = 84.0;
@@ -66,15 +75,39 @@ impl Render for ZipBoxApp {
             .relative()
             .text_color(palette.text)
             .bg(palette.background)
-            .child(self.render_titlebar(window, cx))
-            .child(div().flex_1().min_h_0().child(self.render_main(window, cx)))
-            .child(self.render_status_bar(cx));
+            .child(self.render_titlebar(window, cx));
+        if self.configuration.is_some() {
+            view = view.child(self.render_configuration_workspace(window, cx));
+            if self.toast.is_some() {
+                view = view.child(self.render_toast(window, cx));
+            }
+            return view
+                .on_action(|_: &QuitZipBox, _window, cx| cx.quit())
+                .on_action(cx.listener(|this, _: &SettingsAction, window, cx| {
+                    this.open_settings(window, cx)
+                }))
+                .into_any_element();
+        }
+        if self.archive_window.is_some() {
+            view = view
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.render_archive_workspace(window, cx)),
+                )
+                .child(self.render_archive_status(cx));
+        } else {
+            view = view
+                .child(div().flex_1().min_h_0().child(self.render_main(window, cx)))
+                .child(self.render_status_bar(cx));
+        }
 
         if self.job.is_some() && self.quicklook.is_none() {
             view = view.child(self.render_job_card(window, cx));
         }
         if self.hover.as_ref().is_some_and(|hover| {
-            !self.settings.show_preview
+            !self.preview_visible()
                 || self
                     .active_tab()
                     .and_then(|tab| tab.preview_path.as_deref())
@@ -103,76 +136,86 @@ impl Render for ZipBoxApp {
             view = view.child(self.render_modal(window, cx));
         }
 
-        view.on_action(cx.listener(|this, _: &OpenFile, window, cx| this.open_picker(window, cx)))
+        view.when(self.archive_window.is_none(), |this| {
+            this.on_action(
+                cx.listener(|this, _: &OpenFile, window, cx| this.open_picker(window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &NewArchive, window, cx| this.open_new_archive(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &ExtractAction, window, cx| {
-                if let Some(tab) = this.active_tab() {
-                    let tab_id = tab.id;
-                    this.open_extract_dialog(tab_id, None, window, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &TogglePreview, _window, cx| this.toggle_preview(cx)))
-            .on_action(
-                cx.listener(|this, _: &FocusSearch, window, cx| this.focus_search(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &TogglePreview, _, cx| this.toggle_preview(cx)))
             .on_action(
                 cx.listener(|this, _: &SettingsAction, window, cx| this.open_settings(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                if this.modal.is_none()
-                    && let Some(tab) = this.active_tab()
-                {
-                    let tab_id = tab.id;
-                    this.close_tab(tab_id, window, cx);
+        })
+        .on_action(cx.listener(|this, _: &ExtractAction, window, cx| {
+            if let Some(tab) = this.active_tab() {
+                let tab_id = tab.id;
+                this.open_extract_dialog(tab_id, None, window, cx);
+            }
+        }))
+        .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.focus_search(window, cx)))
+        .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+            if this.modal.is_some() {
+                return;
+            }
+            if this.archive_window.is_some() {
+                if cx.windows().len() > 1 {
+                    window.remove_window();
+                } else {
+                    cx.quit();
                 }
-            }))
-            .on_action(cx.listener(|this, _: &SelectAllFiles, _window, cx| this.select_all(cx)))
-            .on_action(cx.listener(|this, _: &MoveSelectionUp, window, cx| {
-                this.move_selection(-1, false, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &MoveSelectionDown, window, cx| {
-                this.move_selection(1, false, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &MoveSelectionHome, window, cx| {
-                this.move_selection_edge(false, false, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &MoveSelectionEnd, window, cx| {
-                this.move_selection_edge(true, false, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &ExtendSelectionUp, window, cx| {
-                this.move_selection(-1, true, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &ExtendSelectionDown, window, cx| {
-                this.move_selection(1, true, window, cx)
-            }))
-            .on_action(
-                cx.listener(|this, _: &OpenSelection, window, cx| {
-                    this.open_selected_row(window, cx)
-                }),
-            )
-            .on_action(
-                cx.listener(|this, _: &GoParent, window, cx| this.go_parent_directory(window, cx)),
-            )
-            .on_action(cx.listener(|this, _: &DeleteSelection, window, cx| {
-                this.delete_selected_entries(window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &QuickLookAction, window, cx| {
-                let _ = this.quick_look_selected(window, cx);
-            }))
-            .on_action(
-                cx.listener(|this, _: &EscapeAction, window, cx| {
-                    this.close_top_overlay(window, cx)
-                }),
-            )
-            .on_action(|_: &QuitZipBox, _window, cx| cx.quit())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.blur_search(window, cx);
-                }),
-            )
+            } else if let Some(tab) = this.active_tab() {
+                let tab_id = tab.id;
+                this.close_tab(tab_id, window, cx);
+            }
+        }))
+        .on_action(cx.listener(|this, _: &SelectAllFiles, _window, cx| this.select_all(cx)))
+        .on_action(cx.listener(|this, _: &MoveSelectionUp, window, cx| {
+            let columns = this.archive_grid_columns(window) as isize;
+            this.move_selection(-columns, false, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &MoveSelectionDown, window, cx| {
+            let columns = this.archive_grid_columns(window) as isize;
+            this.move_selection(columns, false, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &MoveSelectionHome, window, cx| {
+            this.move_selection_edge(false, false, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &MoveSelectionEnd, window, cx| {
+            this.move_selection_edge(true, false, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &ExtendSelectionUp, window, cx| {
+            let columns = this.archive_grid_columns(window) as isize;
+            this.move_selection(-columns, true, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &ExtendSelectionDown, window, cx| {
+            let columns = this.archive_grid_columns(window) as isize;
+            this.move_selection(columns, true, window, cx)
+        }))
+        .on_action(
+            cx.listener(|this, _: &OpenSelection, window, cx| this.open_selected_row(window, cx)),
+        )
+        .on_action(
+            cx.listener(|this, _: &GoParent, window, cx| this.go_parent_directory(window, cx)),
+        )
+        .on_action(cx.listener(|this, _: &DeleteSelection, window, cx| {
+            this.delete_selected_entries(window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &QuickLookAction, window, cx| {
+            let _ = this.quick_look_selected(window, cx);
+        }))
+        .on_action(
+            cx.listener(|this, _: &EscapeAction, window, cx| this.close_top_overlay(window, cx)),
+        )
+        .on_action(|_: &QuitZipBox, _window, cx| cx.quit())
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                this.blur_search(window, cx);
+            }),
+        )
+        .into_any_element()
     }
 }
 
@@ -182,8 +225,14 @@ impl ZipBoxApp {
         let title = self
             .active_tab()
             .map(|tab| tab.title())
+            .or_else(|| {
+                self.archive_window
+                    .as_ref()
+                    .map(|state| state.source_name.clone())
+            })
             .unwrap_or_else(|| "ZipBox".to_string());
         let has_docs = !self.tabs.is_empty();
+        let workspace = self.uses_viewer_preferences();
         let progress = spring(
             "window-controls-reveal",
             if self.window_menu_open { 1.0 } else { 0.0 },
@@ -192,7 +241,7 @@ impl ZipBoxApp {
             cx,
         )
         .clamp(0.0, 1.0);
-        let top_radius = if window.is_fullscreen() || window.is_maximized() {
+        let top_radius = if workspace || window.is_fullscreen() || window.is_maximized() {
             px(0.0)
         } else {
             px(10.0)
@@ -262,13 +311,13 @@ impl ZipBoxApp {
                     .min_w_0()
                     .max_w(px(360.0))
                     .truncate()
-                    .text_size(px(13.0))
+                    .text_size(px(if workspace { 14.0 } else { 13.0 }))
                     .font_medium()
                     .text_color(palette.text)
                     .window_control_area(WindowControlArea::Drag)
                     .child(title),
             )
-            .when(has_docs, |this| {
+            .when(has_docs && self.archive_window.is_none(), |this| {
                 this.child(
                     div()
                         .id("documents-control")
@@ -320,41 +369,53 @@ impl ZipBoxApp {
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .when(has_docs, |this| {
                         this.child(
-                            div().w(px(250.0)).flex_shrink_0().child(
-                                Input::new(&self.search_input)
-                                    .h(px(28.0))
-                                    .aria_label("搜索文件")
-                                    .cleanable(true)
-                                    .prefix(
-                                        Icon::new(AppIcon::Search)
-                                            .size(px(14.0))
-                                            .text_color(palette.tertiary),
-                                    ),
-                            ),
+                            div()
+                                .w(px(if workspace { 280.0 } else { 250.0 }))
+                                .flex_shrink_0()
+                                .child(
+                                    Input::new(&self.search_input)
+                                        .h(px(28.0))
+                                        .when(workspace, |input| {
+                                            input.bg(palette.panel).border_color(palette.border)
+                                        })
+                                        .aria_label("搜索文件")
+                                        .cleanable(true)
+                                        .prefix(
+                                            Icon::new(AppIcon::Search)
+                                                .size(px(14.0))
+                                                .text_color(palette.tertiary),
+                                        ),
+                                ),
                         )
                     })
-                    .child(
-                        icon_button(
-                            "title-open",
-                            AppIcon::FolderOpen,
-                            format!("打开压缩包  {}", primary_shortcut("O")),
+                    .when(!workspace, |this| {
+                        this.child(
+                            icon_button(
+                                "title-open",
+                                AppIcon::FolderOpen,
+                                format!("打开压缩包  {}", primary_shortcut("O")),
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.blur_search(window, cx);
+                                    this.open_picker(window, cx);
+                                },
+                            )),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.blur_search(window, cx);
-                            this.open_picker(window, cx);
-                        })),
-                    )
-                    .child(
-                        icon_button(
-                            "title-new",
-                            AppIcon::Plus,
-                            format!("新建压缩包  {}", primary_shortcut("N")),
+                        .child(
+                            icon_button(
+                                "title-new",
+                                AppIcon::Plus,
+                                format!("新建压缩包  {}", primary_shortcut("N")),
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.blur_search(window, cx);
+                                    this.open_new_archive(window, cx)
+                                },
+                            )),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.blur_search(window, cx);
-                            this.open_new_archive(window, cx)
-                        })),
-                    ),
+                    }),
             )
             .child(
                 div()
@@ -375,7 +436,7 @@ impl ZipBoxApp {
                     .items_center()
                     .justify_center()
                     .rounded(px(13.0))
-                    .bg(color(0xFF5F57, 1.0))
+                    .bg(palette.danger)
                     .hover(|this| this.opacity(0.82))
                     .active(|this| this.opacity(0.66))
                     .cursor_pointer()
@@ -387,16 +448,20 @@ impl ZipBoxApp {
                             this.schedule_window_menu_close(cx);
                         }
                     }))
-                    .on_click(cx.listener(|this, _, _window, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
                         this.hide_window_menu(cx);
-                        cx.quit();
+                        if cx.windows().len() > 1 {
+                            window.remove_window();
+                        } else {
+                            cx.quit();
+                        }
                     }))
                     .child(
                         Icon::default()
                             .data(POWER_ICON_SVG)
                             .size(px(14.0))
-                            .text_color(color(0x4C0000, 0.78)),
+                            .text_color(color(0x000000, 0.75)),
                     ),
             )
             .when(progress > 0.002, |this| {
@@ -443,6 +508,7 @@ impl ZipBoxApp {
         progress: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let palette = self.palette;
         h_flex()
             .id("window-controls-menu")
             .absolute()
@@ -471,7 +537,7 @@ impl ZipBoxApp {
                     .items_center()
                     .justify_center()
                     .rounded(px(13.0))
-                    .bg(color(0xFEBC2E, 1.0))
+                    .bg(palette.warning)
                     .hover(|this| this.opacity(0.82))
                     .active(|this| this.opacity(0.66))
                     .cursor_pointer()
@@ -490,7 +556,7 @@ impl ZipBoxApp {
                     .child(
                         Icon::new(AppIcon::Minus)
                             .size(px(14.0))
-                            .text_color(color(0x5C3A00, 0.78)),
+                            .text_color(color(0x000000, 0.75)),
                     ),
             )
             .child(
@@ -504,7 +570,7 @@ impl ZipBoxApp {
                     .items_center()
                     .justify_center()
                     .rounded(px(13.0))
-                    .bg(color(0x28C840, 1.0))
+                    .bg(palette.success)
                     .hover(|this| this.opacity(0.82))
                     .active(|this| this.opacity(0.66))
                     .cursor_pointer()
@@ -523,14 +589,14 @@ impl ZipBoxApp {
                     .child(
                         Icon::new(AppIcon::Maximize2)
                             .size(px(13.0))
-                            .text_color(color(0x004A00, 0.78)),
+                            .text_color(color(0x000000, 0.75)),
                     ),
             )
     }
 
     fn render_main(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_tab = self.active_tab().is_some();
-        let preview_target = if has_tab && self.settings.show_preview {
+        let preview_target = if has_tab && self.preview_visible() {
             px(PREVIEW_WIDTH)
         } else {
             px(0.0)
@@ -602,361 +668,448 @@ impl ZipBoxApp {
                 .into_any_element();
         };
         let tab_id = tab.id;
+        card_base(palette)
+            .flex()
+            .flex_col()
+            .h_full()
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.queue_open_paths(paths.paths().to_vec(), window, cx);
+            }))
+            .child(self.render_toolbar(tab_id, window, cx))
+            .child(self.render_column_header(tab_id, compact, cx))
+            .child(self.render_archive_list(tab, compact, cx))
+            .into_any_element()
+    }
+
+    fn render_archive_list(
+        &self,
+        tab: &TabState,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tab_id = tab.id;
         let rows = tab.visible.clone();
         let selection = tab.selection.clone();
+        let marquee_active = tab.marquee.is_some();
+        let selection_bar = self.archive_window.is_none();
         let empty = rows.is_empty();
         let search_active = !tab.search.trim().is_empty();
+        let name_edges = self
+            .archive_window
+            .is_some()
+            .then(|| Rc::new(RefCell::new(BTreeMap::new())));
         let nav_id = ElementId::Name(SharedString::from(format!(
             "archive-rows-{}-{}-{}",
             tab_id,
             tab.current_dir,
             tab.stack.len()
         )));
-        card_base(palette)
-            .flex()
-            .flex_col()
-            .h_full()
-            .on_drop::<ExternalPaths>(cx.listener(
-                |this, paths: &ExternalPaths, window, cx| {
-                    this.queue_open_paths(paths.paths().to_vec(), window, cx);
-                },
-            ))
-            .child(self.render_toolbar(tab_id, window, cx))
-            .child(self.render_column_header(tab_id, compact, cx))
-            .child(
-                div()
-                    .id("archive-list")
-                    .flex_1()
-                    .min_h_0()
-                    .track_focus(&self.list_focus)
-                    .key_context("FileList")
-                    .role(Role::List)
-                    .aria_label("压缩包文件列表")
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key != "f10" || !event.keystroke.modifiers.shift { return; }
-                        let Some(tab) = this.active_tab() else { return; };
-                        let Some((index, row)) = tab.visible.iter().enumerate().find(|(_, row)| tab.preview_path.as_ref() == Some(&row.path))
-                            .or_else(|| tab.visible.iter().enumerate().next()) else { return; };
-                        let tab_id = tab.id;
-                        let row = row.clone();
-                        let pos = {
-                            let state = tab.scroll.0.borrow();
-                            let bounds = state.base_handle.bounds();
-                            let y = bounds.top() + state.base_handle.offset().y + px((index as f32 + 0.5) * ROW_HEIGHT);
-                            point(bounds.left() + px(28.0), y.clamp(bounds.top(), bounds.bottom()))
-                        };
-                        this.open_row_menu(tab_id, row, pos, window, cx);
-                        cx.stop_propagation();
-                        window.prevent_default();
-                    }))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                        this.list_focus.focus(window, cx);
-                    }))
-                    .when(empty, |this| this.child(self.render_empty_folder(tab_id, search_active, cx)))
-                    .when(!empty, |this| {
-                        let this_handle = cx.entity().downgrade();
-                        let palette = self.palette;
-                        let rows_for_list = rows.clone();
-                        let selection_for_list = selection.clone();
-                        let compact_columns = compact;
-                        this.child(
-                            animate_element(
-                                !cx.reduce_motion(),
-                                nav_id.clone(),
-                                Animation::new(MOTION_FAST).with_easing(ease_standard()),
-                                uniform_list(
-                                    "archive-rows",
-                                    rows_for_list.len(),
-                                    move |range, _window, _cx| {
-                                        range
-                                            .map(|index| {
-                                            let row = rows_for_list[index].clone();
-                                            let selected = selection_for_list.contains(&row.path);
-                                            let weak = this_handle.clone();
-                                            let weak_hover = weak.clone();
-                                            let weak_move = weak.clone();
-                                            let weak_right = weak.clone();
-                                            let weak_click = weak.clone();
-                                            let weak_drag_ext = weak.clone();
-                                            let row_for_click = row.clone();
-                                            let row_for_hover = row.clone();
-                                            let row_for_right = row.clone();
-                                            let path_for_move = row.path.clone();
-                                            let visual = file_visual_for(
-                                                &row.path,
-                                                row.is_dir,
-                                                palette.accent,
-                                                palette.dark,
-                                            );
-                                            let drag_paths = if selection_for_list.contains(&row.path)
-                                            {
-                                                selection_for_list.iter().cloned().collect::<Vec<_>>()
+        div()
+            .id("archive-list")
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .track_focus(&self.list_focus)
+            .key_context("FileList")
+            .role(Role::List)
+            .aria_label("压缩包文件列表")
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key != "f10" || !event.keystroke.modifiers.shift {
+                    return;
+                }
+                let Some(tab) = this.active_tab() else {
+                    return;
+                };
+                let Some((index, row)) = tab
+                    .visible
+                    .iter()
+                    .enumerate()
+                    .find(|(_, row)| tab.preview_path.as_ref() == Some(&row.path))
+                    .or_else(|| tab.visible.iter().enumerate().next())
+                else {
+                    return;
+                };
+                let tab_id = tab.id;
+                let row = row.clone();
+                let pos = {
+                    let state = tab.scroll.0.borrow();
+                    let bounds = state.base_handle.bounds();
+                    let y = bounds.top()
+                        + state.base_handle.offset().y
+                        + px((index as f32 + 0.5) * ROW_HEIGHT);
+                    point(
+                        bounds.left() + px(28.0),
+                        y.clamp(bounds.top(), bounds.bottom()),
+                    )
+                };
+                this.open_row_menu(tab_id, row, pos, window, cx);
+                cx.stop_propagation();
+                window.prevent_default();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.list_focus.focus(window, cx);
+                }),
+            )
+            .when(empty, |this| {
+                this.child(self.render_empty_folder(tab_id, search_active, cx))
+            })
+            .when(!empty, |this| {
+                let this_handle = cx.entity().downgrade();
+                let palette = self.palette;
+                let rows_for_list = rows.clone();
+                let selection_for_list = selection.clone();
+                let name_edges_for_rows = name_edges.clone();
+                let compact_columns = compact;
+                this.child(animate_element(
+                    !cx.reduce_motion(),
+                    nav_id.clone(),
+                    Animation::new(MOTION_FAST).with_easing(ease_standard()),
+                    uniform_list(
+                        "archive-rows",
+                        rows_for_list.len(),
+                        move |range, _window, _cx| {
+                            range
+                                .map(|index| {
+                                    let row = rows_for_list[index].clone();
+                                    let selected = selection_for_list.contains(&row.path);
+                                    let weak = this_handle.clone();
+                                    let weak_hover = weak.clone();
+                                    let weak_move = weak.clone();
+                                    let weak_right = weak.clone();
+                                    let weak_click = weak.clone();
+                                    let weak_drag_ext = weak.clone();
+                                    let row_for_click = row.clone();
+                                    let row_for_hover = row.clone();
+                                    let row_for_right = row.clone();
+                                    let path_for_move = row.path.clone();
+                                    let visual = file_visual_for(
+                                        &row.path,
+                                        row.is_dir,
+                                        palette.accent,
+                                        palette.dark,
+                                    );
+                                    let drag_paths = if selected && !marquee_active {
+                                        selection_for_list.iter().cloned().collect::<Vec<_>>()
+                                    } else {
+                                        vec![row.path.clone()]
+                                    };
+                                    let drag_label = if drag_paths.len() == 1 {
+                                        row.name.clone()
+                                    } else {
+                                        format!("{} 个项目", drag_paths.len())
+                                    };
+                                    let drag_payload = ArchiveDragPayload {
+                                        tab_id,
+                                        paths: drag_paths.clone(),
+                                        label: drag_label.clone(),
+                                    };
+                                    let row_is_dir = row.is_dir;
+                                    let ratio = if row.size > 0 {
+                                        row.compressed
+                                            .map(|compressed| format_ratio(row.size, compressed))
+                                    } else {
+                                        None
+                                    };
+                                    let row_element = h_flex()
+                                        .id(ElementId::Name(SharedString::from(format!(
+                                            "row-{}-{}",
+                                            tab_id, row.path
+                                        ))))
+                                        .role(Role::ListItem)
+                                        .aria_selected(selected)
+                                        .aria_label(format!(
+                                            "{}{}，{}，{}",
+                                            row.name,
+                                            if row.is_dir { "，文件夹" } else { "" },
+                                            format_size(row.size),
+                                            format_date(row.modified)
+                                        ))
+                                        .aria_position_in_set(index + 1)
+                                        .aria_size_of_set(rows_for_list.len())
+                                        .h(px(ROW_HEIGHT - 2.0 * LIST_ROW_MARGIN))
+                                        .my(px(LIST_ROW_MARGIN))
+                                        .w_full()
+                                        .px(px(8.0))
+                                        .gap(px(8.0))
+                                        .items_center()
+                                        .relative()
+                                        .rounded(px(RADIUS_CONTROL))
+                                        .bg(if selected {
+                                            palette.selected
+                                        } else {
+                                            color(0x000000, 0.0)
+                                        })
+                                        .hover(move |this| {
+                                            this.bg(if selected {
+                                                palette.selected_hover
                                             } else {
-                                                vec![row.path.clone()]
-                                            };
-                                            let drag_label = if drag_paths.len() == 1 {
-                                                row.name.clone()
+                                                palette.hover
+                                            })
+                                        })
+                                        .active(move |this| {
+                                            this.bg(if selected {
+                                                palette.selected_hover
                                             } else {
-                                                format!("{} 个项目", drag_paths.len())
-                                            };
-                                            let drag_payload = ArchiveDragPayload {
-                                                tab_id,
-                                                paths: drag_paths.clone(),
-                                                label: drag_label.clone(),
-                                            };
-                                            let row_is_dir = row.is_dir;
-                                            let ratio = if row.size > 0 {
-                                                row.compressed.map(|compressed| {
-                                                    format_ratio(row.size, compressed)
-                                                })
-                                            } else {
-                                                None
-                                            };
-                                            let row_element = h_flex()
-                                                .id(ElementId::Name(SharedString::from(format!(
-                                                    "row-{}-{}",
-                                                    tab_id, row.path
-                                                ))))
-                                                .role(Role::ListItem)
-                                                .aria_selected(selected)
-                                                .aria_label(format!(
-                                                    "{}{}，{}，{}",
-                                                    row.name,
-                                                    if row.is_dir { "，文件夹" } else { "" },
-                                                    format_size(row.size),
-                                                    format_date(row.modified)
-                                                ))
-                                                .aria_position_in_set(index + 1)
-                                                .aria_size_of_set(rows_for_list.len())
-                                                .h(px(ROW_HEIGHT - 2.0))
-                                                .my(px(1.0))
-                                                .w_full()
-                                                .px(px(8.0))
-                                                .gap(px(8.0))
-                                                .items_center()
-                                                .relative()
-                                                .rounded(px(RADIUS_CONTROL))
-                                                .bg(if selected {
-                                                    palette.selected
-                                                } else {
-                                                    color(0x000000, 0.0)
-                                                })
-                                                .hover(move |this| {
-                                                    this.bg(if selected {
-                                                        palette.selected_hover
-                                                    } else {
-                                                        palette.hover
+                                                palette.selected
+                                            })
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(move |event, window, cx| {
+                                            let modifiers = event.modifiers();
+                                            let click_count = event.click_count();
+                                            let row = row_for_click.clone();
+                                            let _ = weak_click.update(cx, |this, cx| {
+                                                this.on_row_click(
+                                                    tab_id,
+                                                    row,
+                                                    modifiers,
+                                                    click_count,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            move |event, window, cx| {
+                                                cx.stop_propagation();
+                                                let row = row_for_right.clone();
+                                                let _ = weak_right.update(cx, |this, cx| {
+                                                    this.open_row_menu(
+                                                        tab_id,
+                                                        row,
+                                                        event.position,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        )
+                                        .on_hover(move |hovered, window, cx| {
+                                            let row = row_for_hover.clone();
+                                            let _ = weak_hover.update(cx, |this, cx| {
+                                                this.on_row_hover(
+                                                    tab_id, row, *hovered, window, cx,
+                                                );
+                                            });
+                                        })
+                                        .on_mouse_move(move |event, _window, cx| {
+                                            let path = path_for_move.clone();
+                                            let _ = weak_move.update(cx, |this, cx| {
+                                                this.on_row_mouse_move(event.position, &path, cx);
+                                            });
+                                        })
+                                        .on_drag(drag_payload, move |payload, _, _, cx| {
+                                            cx.new(|_| DragGhost {
+                                                label: payload.label.clone(),
+                                                count: payload.count(),
+                                                is_dir: row_is_dir,
+                                            })
+                                        })
+                                        .external_drag_payload(
+                                            move |payload: &ArchiveDragPayload, _window, cx| {
+                                                weak_drag_ext
+                                                    .update(cx, |this, _cx| {
+                                                        this.external_payload_for_drag(payload)
                                                     })
-                                                })
-                                                .active(move |this| {
-                                                    this.bg(if selected {
-                                                        palette.selected_hover
-                                                    } else {
-                                                        palette.selected
-                                                    })
-                                                })
-                                                .cursor_pointer()
-                                                .on_click(move |event, window, cx| {
-                                                    let modifiers = event.modifiers();
-                                                    let click_count = event.click_count();
-                                                    let row = row_for_click.clone();
-                                                    let _ = weak_click.update(cx, |this, cx| {
-                                                        this.on_row_click(
-                                                            tab_id,
-                                                            row,
-                                                            modifiers,
-                                                            click_count,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                })
-                                                .on_mouse_down(
-                                                    MouseButton::Right,
-                                                    move |event, window, cx| {
-                                                        cx.stop_propagation();
-                                                        let row = row_for_right.clone();
-                                                        let _ = weak_right.update(cx, |this, cx| {
-                                                            this.open_row_menu(
-                                                                tab_id,
-                                                                row,
-                                                                event.position,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    },
-                                                )
-                                                .on_hover(move |hovered, window, cx| {
-                                                    let row = row_for_hover.clone();
-                                                    let _ = weak_hover.update(cx, |this, cx| {
-                                                        this.on_row_hover(
-                                                            tab_id, row, *hovered, window, cx,
-                                                        );
-                                                    });
-                                                })
-                                                .on_mouse_move(move |event, _window, cx| {
-                                                    let path = path_for_move.clone();
-                                                    let _ = weak_move.update(cx, |this, cx| {
-                                                        this.on_row_mouse_move(
-                                                            event.position, &path, cx,
-                                                        );
-                                                    });
-                                                })
-                                                .on_drag(drag_payload, move |payload, _, _, cx| {
-                                                    cx.new(|_| DragGhost {
-                                                        label: payload.label.clone(),
-                                                        count: payload.count(),
-                                                        is_dir: row_is_dir,
-                                                    })
-                                                })
-                                                .external_drag_payload(
-                                                    move |payload: &ArchiveDragPayload,
-                                                          _window,
-                                                          cx| {
-                                                        weak_drag_ext
-                                                            .update(cx, |this, _cx| {
-                                                                this.external_payload_for_drag(payload)
-                                                            })
-                                                            .ok()
-                                                            .flatten()
-                                                    },
-                                                )
-                                                .when(selected, |this| {
-                                                    this.child(div().absolute().left_0().top(px(8.0))
-                                                        .w(px(3.0)).h(px(22.0)).rounded(px(1.5))
-                                                        .bg(palette.selection_indicator))
-                                                })
+                                                    .ok()
+                                                    .flatten()
+                                            },
+                                        )
+                                        .when(selected && selection_bar, |this| {
+                                            this.child(
+                                                div()
+                                                    .absolute()
+                                                    .left_0()
+                                                    .top(px(8.0))
+                                                    .w(px(3.0))
+                                                    .h(px(22.0))
+                                                    .rounded(px(1.5))
+                                                    .bg(palette.selection_indicator),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .w(px(22.0))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .justify_center()
                                                 .child(
-                                                    div().w(px(22.0)).flex_shrink_0().flex().justify_center()
-                                                        .child(Icon::new(visual.icon).size(px(18.0)).text_color(visual.color)),
-                                                )
+                                                    Icon::new(visual.icon)
+                                                        .size(px(18.0))
+                                                        .text_color(visual.color),
+                                                ),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap(px(0.5))
                                                 .child(
-                                                    v_flex()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .gap(px(0.5))
-                                                        .child(
-                                                            h_flex()
-                                                                .gap(px(6.0))
-                                                                .items_center()
-                                                                .child(
-                                                                    div()
-                                                                        .min_w_0()
-                                                                        .truncate()
-                                                                        .text_size(px(13.0))
-                                                                        .when(row.is_dir, |this| {
-                                                                            this.font_medium()
-                                                                        })
-                                                                        .child(row.name.clone()),
-                                                                )
-                                                                .when(row.is_archive && !compact_columns, |this| {
-                                                                    this.child(div().flex_shrink_0().text_size(px(11.0))
-                                                                        .text_color(palette.tertiary).child("内部压缩包"))
-                                                                }),
-                                                        )
+                                                    h_flex()
+                                                        .gap(px(6.0))
+                                                        .items_center()
                                                         .when_some(
-                                                            row.parent_hint.clone().filter(|p| {
-                                                                !p.is_empty()
-                                                            }),
-                                                            |this, parent| {
+                                                            name_edges_for_rows.clone(),
+                                                            |this, edges| {
+                                                                this.on_children_prepainted(
+                                                                    move |children, _, _| {
+                                                                        if let Some(right) =
+                                                                            children
+                                                                                .iter()
+                                                                                .map(|bounds| {
+                                                                                    bounds.right()
+                                                                                })
+                                                                                .max()
+                                                                        {
+                                                                            let mut edges =
+                                                                                edges.borrow_mut();
+                                                                            let entry = edges
+                                                                                .entry(index)
+                                                                                .or_insert(right);
+                                                                            *entry =
+                                                                                (*entry).max(right);
+                                                                        }
+                                                                    },
+                                                                )
+                                                            },
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .text_size(px(13.0))
+                                                                .when(row.is_dir, |this| {
+                                                                    this.font_medium()
+                                                                })
+                                                                .child(row.name.clone()),
+                                                        )
+                                                        .when(
+                                                            row.is_archive && !compact_columns,
+                                                            |this| {
                                                                 this.child(
                                                                     div()
-                                                                        .truncate()
+                                                                        .flex_shrink_0()
                                                                         .text_size(px(11.0))
-                                                                        .text_color(palette.tertiary)
-                                                                        .child(parent),
+                                                                        .text_color(
+                                                                            palette.tertiary,
+                                                                        )
+                                                                        .child("内部压缩包"),
                                                                 )
                                                             },
                                                         ),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .w(px(COL_LOCK))
-                                                        .flex_shrink_0()
-                                                        .flex()
-                                                        .justify_center()
-                                                        .when(row.encrypted, |this| {
-                                                            this.child(
-                                                                Icon::new(AppIcon::Lock)
-                                                                    .size(px(11.0))
-                                                                    .text_color(palette.warning),
-                                                            )
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(px(COL_SIZE))
-                                                        .flex_shrink_0()
-                                                        .text_right()
-                                                        .font_features(tabular_numbers())
-                                                        .text_size(px(12.0))
-                                                        .text_color(palette.secondary)
-                                                        .child(if row.is_dir {
-                                                            "—".to_string()
-                                                        } else {
-                                                            format_size(row.size)
-                                                        }),
-                                                )
-                                                .when(!compact_columns, |this| {
-                                                    this.child(
-                                                        div()
-                                                            .w(px(COL_PACKED))
-                                                            .flex_shrink_0()
-                                                            .text_right()
-                                                            .font_features(tabular_numbers())
-                                                            .text_size(px(12.0))
-                                                            .text_color(palette.tertiary)
-                                                            .child(if row.is_dir {
-                                                                "—".to_string()
-                                                            } else {
-                                                                format_size_opt(row.compressed)
-                                                            }),
-                                                    )
-                                                })
-                                                .child(
-                                                    div()
-                                                        .w(px(COL_MODIFIED))
-                                                        .flex_shrink_0()
-                                                        .text_right()
-                                                        .font_features(tabular_numbers())
-                                                        .text_size(px(12.0))
-                                                        .text_color(palette.tertiary)
-                                                        .child(format_date(row.modified)),
-                                                )
-                                                .when(!compact_columns, |this| {
-                                                    this.child(
-                                                        div()
-                                                            .w(px(COL_RATIO))
-                                                            .flex_shrink_0()
-                                                            .text_right()
-                                                            .font_features(tabular_numbers())
-                                                            .text_size(px(12.0))
-                                                            .text_color(palette.tertiary)
-                                                            .child(if row.is_dir {
-                                                                String::new()
-                                                            } else {
-                                                                ratio.unwrap_or_else(|| "—".to_string())
-                                                            }),
-                                                    )
-                                                })
-                                                .into_any_element();
+                                                .when_some(
+                                                    row.parent_hint
+                                                        .clone()
+                                                        .filter(|p| !p.is_empty()),
+                                                    |this, parent| {
+                                                        this.child(
+                                                            div()
+                                                                .truncate()
+                                                                .text_size(px(11.0))
+                                                                .text_color(palette.tertiary)
+                                                                .child(parent),
+                                                        )
+                                                    },
+                                                ),
+                                        )
+                                        .child(
                                             div()
-                                                .w_full()
-                                                .px(px(6.0))
-                                                .child(row_element)
-                                                .into_any_element()
+                                                .w(px(COL_LOCK))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .justify_center()
+                                                .when(row.encrypted, |this| {
+                                                    this.child(
+                                                        Icon::new(AppIcon::Lock)
+                                                            .size(px(11.0))
+                                                            .text_color(palette.warning),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(COL_SIZE))
+                                                .flex_shrink_0()
+                                                .text_right()
+                                                .font_features(tabular_numbers())
+                                                .text_size(px(12.0))
+                                                .text_color(palette.secondary)
+                                                .child(if row.is_dir {
+                                                    "—".to_string()
+                                                } else {
+                                                    format_size(row.size)
+                                                }),
+                                        )
+                                        .when(!compact_columns, |this| {
+                                            this.child(
+                                                div()
+                                                    .w(px(COL_PACKED))
+                                                    .flex_shrink_0()
+                                                    .text_right()
+                                                    .font_features(tabular_numbers())
+                                                    .text_size(px(12.0))
+                                                    .text_color(palette.tertiary)
+                                                    .child(if row.is_dir {
+                                                        "—".to_string()
+                                                    } else {
+                                                        format_size_opt(row.compressed)
+                                                    }),
+                                            )
                                         })
-                                        .collect::<Vec<_>>()
-                                },
-                                )
-                                .h_full()
-                                .track_scroll(&tab.scroll),
-                                |this, t| this.opacity(0.6 + 0.4 * t),
-                            ),
-                        )
-                    }),
-            )
+                                        .child(
+                                            div()
+                                                .w(px(COL_MODIFIED))
+                                                .flex_shrink_0()
+                                                .text_right()
+                                                .font_features(tabular_numbers())
+                                                .text_size(px(12.0))
+                                                .text_color(palette.tertiary)
+                                                .child(format_date(row.modified)),
+                                        )
+                                        .when(!compact_columns, |this| {
+                                            this.child(
+                                                div()
+                                                    .w(px(COL_RATIO))
+                                                    .flex_shrink_0()
+                                                    .text_right()
+                                                    .font_features(tabular_numbers())
+                                                    .text_size(px(12.0))
+                                                    .text_color(palette.tertiary)
+                                                    .child(if row.is_dir {
+                                                        String::new()
+                                                    } else {
+                                                        ratio.unwrap_or_else(|| "—".to_string())
+                                                    }),
+                                            )
+                                        })
+                                        .into_any_element();
+                                    div()
+                                        .w_full()
+                                        .px(px(LIST_ROW_PADDING))
+                                        .child(row_element)
+                                        .into_any_element()
+                                })
+                                .collect::<Vec<_>>()
+                        },
+                    )
+                    .h_full()
+                    .track_scroll(&tab.scroll),
+                    |this, t| this.opacity(0.6 + 0.4 * t),
+                ))
+            })
+            .when_some(name_edges.filter(|_| !empty), |this, edges| {
+                this.child(self.render_archive_marquee(
+                    tab,
+                    ArchiveViewMode::List,
+                    1,
+                    Some(edges),
+                    cx,
+                ))
+            })
             .into_any_element()
     }
 
@@ -1031,6 +1184,7 @@ impl ZipBoxApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = self.palette;
+        let workspace = self.archive_window.is_some();
         let Some(tab) = self.tab_by_id(tab_id) else {
             return div().into_any_element();
         };
@@ -1058,7 +1212,7 @@ impl ZipBoxApp {
         }
         let crumb_count = crumbs.len();
         h_flex()
-            .h(px(52.0))
+            .h(px(if workspace { 44.0 } else { 52.0 }))
             .flex_shrink_0()
             .items_center()
             .gap(px(4.0))
@@ -1189,17 +1343,21 @@ impl ZipBoxApp {
                                                     .text_color(palette.accent),
                                             )
                                         })
-                                        .when(!is_root || current_dir.is_empty(), |this| {
-                                            this.child(div().truncate().child(label))
-                                        })
-                                        .when(is_root && !current_dir.is_empty(), |this| {
-                                            this.child(
-                                                div()
-                                                    .truncate()
-                                                    .text_color(palette.secondary)
-                                                    .child("根目录"),
-                                            )
-                                        })
+                                        .when(
+                                            !is_root || (!workspace && current_dir.is_empty()),
+                                            |this| this.child(div().truncate().child(label)),
+                                        )
+                                        .when(
+                                            is_root && (workspace || !current_dir.is_empty()),
+                                            |this| {
+                                                this.child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_color(palette.secondary)
+                                                        .child("根目录"),
+                                                )
+                                            },
+                                        )
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.navigate_to(tab_id, path.clone(), window, cx)
                                         }))
@@ -1218,16 +1376,40 @@ impl ZipBoxApp {
                     .flex_shrink_0()
                     .bg(palette.separator),
             )
-            .child(
-                icon_button(
-                    "toggle-preview",
-                    AppIcon::PanelRight,
-                    format!("显示/隐藏预览  {}", primary_shortcut("P")),
+            .when(workspace, |this| {
+                this.child(self.render_archive_view_controls(cx))
+                    .child(
+                        div()
+                            .w(px(1.0))
+                            .h(px(16.0))
+                            .mx(px(3.0))
+                            .flex_shrink_0()
+                            .bg(palette.separator),
+                    )
+                    .child(
+                        Switch::new("archive-hover-preview")
+                            .small()
+                            .label("悬浮预览")
+                            .checked(self.hover_preview_enabled())
+                            .accessibility_label("当前窗口悬浮预览")
+                            .tooltip("仅当前压缩包窗口生效")
+                            .on_change(cx.listener(|this, enabled: &bool, _, cx| {
+                                this.set_hover_preview(*enabled, cx)
+                            })),
+                    )
+            })
+            .when(!workspace, |this| {
+                this.child(
+                    icon_button(
+                        "toggle-preview",
+                        AppIcon::PanelRight,
+                        format!("显示/隐藏预览  {}", primary_shortcut("P")),
+                    )
+                    .toggled(self.preview_visible())
+                    .selected(self.preview_visible())
+                    .on_click(cx.listener(|this, _, _window, cx| this.toggle_preview(cx))),
                 )
-                .toggled(self.settings.show_preview)
-                .selected(self.settings.show_preview)
-                .on_click(cx.listener(|this, _, _window, cx| this.toggle_preview(cx))),
-            )
+            })
             .child(
                 Button::new("extract")
                     .primary()
@@ -1238,13 +1420,17 @@ impl ZipBoxApp {
                         this.open_extract_dialog(tab_id, None, window, cx)
                     })),
             )
-            .child(
-                icon_button("add-files", AppIcon::FolderPlus, "添加文件到压缩包")
-                    .disabled(!editable)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.add_files_to_archive(window, cx)),
-                    ),
-            )
+            .when(!workspace, |this| {
+                this.child(
+                    icon_button("add-files", AppIcon::FolderPlus, "添加文件到压缩包")
+                        .disabled(!editable)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.add_files_to_archive(window, cx)
+                            }),
+                        ),
+                )
+            })
             .child(
                 icon_button("more-actions", AppIcon::Ellipsis, "更多").on_click(cx.listener(
                     |this, event: &ClickEvent, window, cx| {
@@ -1407,13 +1593,14 @@ impl ZipBoxApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = self.palette;
+        let surface = card_base(palette);
         div()
             .w(width)
             .h_full()
             .flex_shrink_0()
             .overflow_hidden()
             .child(
-                card_base(palette)
+                surface
                     .w(px(PREVIEW_WIDTH))
                     .h_full()
                     .flex_shrink_0()
@@ -2103,7 +2290,7 @@ impl ZipBoxApp {
                             Button::new("preview-shelf")
                                 .outline()
                                 .small()
-                                .label("加入文件盒")
+                                .label(format!("加入{}", self.shelf_label()))
                                 .icon(Icon::new(AppIcon::Inbox).size(px(12.0)))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.add_preview_to_shelf(window, cx)
@@ -2508,14 +2695,16 @@ impl ZipBoxApp {
                     MenuItemState::Enabled,
                     cx.listener(|this, _, window, cx| this.menu_extract(window, cx)),
                 ));
-                items.push(context_item(
-                    "ctx-shelf",
-                    "加入文件盒",
-                    AppIcon::Inbox,
-                    None,
-                    MenuItemState::Enabled,
-                    cx.listener(|this, _, window, cx| this.menu_add_to_shelf(window, cx)),
-                ));
+                if self.archive_window.is_none() {
+                    items.push(context_item(
+                        "ctx-shelf",
+                        &format!("加入{}", self.shelf_label()),
+                        AppIcon::Inbox,
+                        None,
+                        MenuItemState::Enabled,
+                        cx.listener(|this, _, window, cx| this.menu_add_to_shelf(window, cx)),
+                    ));
+                }
                 if is_archive {
                     items.push(context_item(
                         "ctx-inner",
@@ -2552,17 +2741,33 @@ impl ZipBoxApp {
                     MenuItemState::Enabled,
                     cx.listener(|this, _, _window, cx| this.menu_copy_path(cx)),
                 ));
-                items.push(context_item(
-                    "ctx-reveal",
-                    "在文件管理器中显示压缩包",
-                    AppIcon::SquareArrowOutUpRight,
-                    None,
-                    MenuItemState::Enabled,
-                    cx.listener(|this, _, _window, cx| this.menu_reveal_archive(cx)),
-                ));
+                if self.archive_window.is_none() {
+                    items.push(context_item(
+                        "ctx-reveal",
+                        "在文件管理器中显示压缩包",
+                        AppIcon::SquareArrowOutUpRight,
+                        None,
+                        MenuItemState::Enabled,
+                        cx.listener(|this, _, _window, cx| this.menu_reveal_archive(cx)),
+                    ));
+                }
             }
             MenuKind::More => {
                 let has_tab = self.active_tab().is_some();
+                if self.archive_window.is_some() {
+                    items.push(context_item(
+                        "more-add-files",
+                        "添加文件到压缩包…",
+                        AppIcon::FolderPlus,
+                        None,
+                        MenuItemState::enabled(self.active_tab().is_some_and(|tab| tab.editable())),
+                        cx.listener(|this, _, window, cx| {
+                            this.menu = None;
+                            this.add_files_to_archive(window, cx);
+                        }),
+                    ));
+                    items.push(menu_separator(palette));
+                }
                 items.push(context_item(
                     "more-extract-all",
                     "解压全部",
@@ -2602,32 +2807,36 @@ impl ZipBoxApp {
                         this.select_all(cx);
                     }),
                 ));
-                items.push(context_item(
-                    "more-preview",
-                    if self.settings.show_preview {
-                        "隐藏预览面板"
-                    } else {
-                        "显示预览面板"
-                    },
-                    AppIcon::PanelRight,
-                    Some(&primary_shortcut("P")),
-                    MenuItemState::Enabled,
-                    cx.listener(|this, _, _window, cx| {
-                        this.menu = None;
-                        this.toggle_preview(cx);
-                    }),
-                ));
-                items.push(context_item(
-                    "more-settings",
-                    "设置…",
-                    AppIcon::Settings,
-                    Some(&primary_shortcut(",")),
-                    MenuItemState::Enabled,
-                    cx.listener(|this, _, window, cx| {
-                        this.menu = None;
-                        this.open_settings(window, cx);
-                    }),
-                ));
+                if self.archive_window.is_none() {
+                    items.push(context_item(
+                        "more-preview",
+                        if self.preview_visible() {
+                            "隐藏预览面板"
+                        } else {
+                            "显示预览面板"
+                        },
+                        AppIcon::PanelRight,
+                        Some(&primary_shortcut("P")),
+                        MenuItemState::Enabled,
+                        cx.listener(|this, _, _window, cx| {
+                            this.menu = None;
+                            this.toggle_preview(cx);
+                        }),
+                    ));
+                }
+                if self.archive_window.is_none() {
+                    items.push(context_item(
+                        "more-settings",
+                        "设置…",
+                        AppIcon::Settings,
+                        Some(&primary_shortcut(",")),
+                        MenuItemState::Enabled,
+                        cx.listener(|this, _, window, cx| {
+                            this.menu = None;
+                            this.open_settings(window, cx);
+                        }),
+                    ));
+                }
             }
             MenuKind::Documents => {
                 items.push(MenuRow::Decoration {
@@ -2676,6 +2885,37 @@ impl ZipBoxApp {
                         cx.listener(move |this, _, window, cx| {
                             this.menu = None;
                             this.close_tab(tab_id, window, cx);
+                        }),
+                    ));
+                }
+            }
+            MenuKind::Sort => {
+                let Some(tab) = self.active_tab() else {
+                    return div().into_any_element();
+                };
+                let tab_id = tab.id;
+                for (id, label, key) in [
+                    ("sort-name", "按名称", SortKey::Name),
+                    ("sort-size", "按大小", SortKey::Size),
+                    ("sort-packed", "按压缩后大小", SortKey::Compressed),
+                    ("sort-modified", "按修改日期", SortKey::Modified),
+                ] {
+                    let selected = tab.sort_key == key;
+                    items.push(context_item(
+                        id,
+                        label,
+                        if selected {
+                            AppIcon::Check
+                        } else {
+                            AppIcon::ArrowUpDown
+                        },
+                        selected.then_some(if tab.sort_asc { "升序" } else { "降序" }),
+                        MenuItemState::Enabled,
+                        cx.listener(move |this, _, window, cx| {
+                            this.close_menu(window, cx);
+                            this.set_sort(tab_id, key);
+                            this.list_focus.focus(window, cx);
+                            cx.notify();
                         }),
                     ));
                 }
@@ -2743,7 +2983,7 @@ impl ZipBoxApp {
                 ));
                 items.push(context_item(
                     "shelf-remove",
-                    "从文件盒移除",
+                    &format!("从{}移除", self.shelf_label()),
                     AppIcon::X,
                     None,
                     MenuItemState::enabled(self.job.is_none()),
@@ -2789,11 +3029,6 @@ impl ZipBoxApp {
             }
         }
         let panel = popover_surface(palette)
-            .backdrop_blur(px(24.0))
-            .when(
-                cfg!(any(target_os = "windows", target_os = "macos")),
-                |this| this.bg(palette.popover.alpha(0.88)),
-            )
             .v_flex()
             .absolute()
             .left(x)
@@ -3157,9 +3392,7 @@ impl ZipBoxApp {
                 !cx.reduce_motion(),
                 "quicklook-scrim",
                 Animation::new(MOTION_FAST).with_easing(ease_standard()),
-                modal_backdrop()
-                    .backdrop_blur(px(18.0))
-                    .bg(palette.preview_scrim),
+                modal_backdrop().bg(palette.preview_scrim),
                 |this, t| this.opacity(t),
             ))
             .child(animate_element(
@@ -3214,19 +3447,26 @@ impl ZipBoxApp {
                                             .child(quicklook.entry.path.clone()),
                                     ),
                             )
-                            .child(
-                                Button::new("quicklook-reveal")
-                                    .ghost()
-                                    .compact()
-                                    .icon(Icon::new(AppIcon::SquareArrowOutUpRight).size(px(14.0)))
-                                    .tooltip("显示压缩包位置")
-                                    .accessibility_label("显示压缩包位置")
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        if let Some(quicklook) = &this.quicklook {
-                                            reveal_in_file_manager(&quicklook.archive.display_path);
-                                        }
-                                    })),
-                            )
+                            .when(self.archive_window.is_none(), |this| {
+                                this.child(
+                                    Button::new("quicklook-reveal")
+                                        .ghost()
+                                        .compact()
+                                        .icon(
+                                            Icon::new(AppIcon::SquareArrowOutUpRight)
+                                                .size(px(14.0)),
+                                        )
+                                        .tooltip("显示压缩包位置")
+                                        .accessibility_label("显示压缩包位置")
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            if let Some(quicklook) = &this.quicklook {
+                                                reveal_in_file_manager(
+                                                    &quicklook.archive.display_path,
+                                                );
+                                            }
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("quicklook-close")
                                     .ghost()
@@ -3266,6 +3506,9 @@ impl ZipBoxApp {
             Modal::ShelfName(modal) => self.render_shelf_name_modal(modal, viewport.height, cx),
             Modal::Confirm(modal) => self.render_confirm_modal(modal, viewport.height, window, cx),
             Modal::Settings => self.render_settings_modal(viewport.height, window, cx),
+            Modal::Associations(state) => {
+                self.render_associations_modal(state, viewport.height, cx)
+            }
         };
         let title = match modal {
             Modal::NewArchive(_) => "新建压缩包",
@@ -3275,6 +3518,7 @@ impl ZipBoxApp {
             Modal::ShelfName(_) => "文件盒名称",
             Modal::Confirm(modal) => modal.title.as_str(),
             Modal::Settings => "设置",
+            Modal::Associations(_) => "文件关联",
         };
         modal_backdrop()
             .id("modal-backdrop")
@@ -3290,15 +3534,13 @@ impl ZipBoxApp {
                 !cx.reduce_motion(),
                 "modal-scrim",
                 Animation::new(MOTION_FAST).with_easing(ease_standard()),
-                modal_backdrop()
-                    .backdrop_blur(px(if self.quicklook.is_some() { 12.0 } else { 18.0 }))
-                    .bg(if self.quicklook.is_some() {
-                        palette
-                            .preview_scrim
-                            .alpha(if palette.dark { 0.34 } else { 0.16 })
-                    } else {
-                        palette.overlay
-                    }),
+                modal_backdrop().bg(if self.quicklook.is_some() {
+                    palette
+                        .preview_scrim
+                        .alpha(if palette.dark { 0.34 } else { 0.16 })
+                } else {
+                    palette.overlay
+                }),
                 |this, progress| this.opacity(progress),
             ))
             .when(self.quicklook.is_none(), |this| {
@@ -4204,12 +4446,7 @@ impl ZipBoxApp {
         .into_any_element()
     }
 
-    fn render_settings_modal(
-        &self,
-        viewport_h: Pixels,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_settings_content(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = self.palette;
         let body = v_flex()
             .gap(px(17.0))
@@ -4244,26 +4481,62 @@ impl ZipBoxApp {
                     .child(section_title("交互", palette))
                     .child(toggle_row(
                         "setting-hover",
-                        "悬浮预览",
-                        "鼠标停留时显示文件预览",
-                        self.settings.hover_preview,
+                        if self.configuration.is_some() {
+                            "默认悬浮预览"
+                        } else {
+                            "悬浮预览"
+                        },
+                        if self.configuration.is_some() {
+                            "新打开的压缩包窗口使用此默认值"
+                        } else {
+                            "鼠标停留时显示文件预览"
+                        },
+                        self.hover_preview_enabled(),
                         palette,
                         cx.listener(|this, enabled: &bool, _window, cx| {
-                            this.settings.hover_preview = *enabled;
-                            this.settings.save();
-                            cx.notify();
+                            this.set_hover_preview(*enabled, cx);
                         }),
                     ))
-                    .child(div().h(px(1.0)).bg(palette.separator))
-                    .child(toggle_row(
-                        "setting-preview-pane",
-                        "显示预览侧栏",
-                        "在右侧显示所选文件的内容",
-                        self.settings.show_preview,
-                        palette,
-                        cx.listener(|this, _, _window, cx| this.toggle_preview(cx)),
-                    )),
+                    .when(!self.uses_viewer_preferences(), |this| {
+                        this.child(div().h(px(1.0)).bg(palette.separator))
+                            .child(toggle_row(
+                                "setting-preview-pane",
+                                "显示预览侧栏",
+                                "在右侧显示所选文件的内容",
+                                self.preview_visible(),
+                                palette,
+                                cx.listener(|this, _, _window, cx| this.toggle_preview(cx)),
+                            ))
+                    }),
             )
+            .when(self.configuration.is_none(), |this| {
+                this.child(
+                    v_flex()
+                        .gap(px(8.0))
+                        .child(section_title("文件关联", palette))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(12.0))
+                                        .text_color(palette.secondary)
+                                        .child("配置压缩包的默认打开方式"),
+                                )
+                                .child(
+                                    Button::new("setting-associations")
+                                        .outline()
+                                        .small()
+                                        .label("管理关联格式")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_associations(window, cx)
+                                        })),
+                                ),
+                        ),
+                )
+            })
             .child(
                 v_flex()
                     .gap(px(6.0))
@@ -4310,6 +4583,17 @@ impl ZipBoxApp {
                         ),
                 ),
             );
+        body.into_any_element()
+    }
+
+    fn render_settings_modal(
+        &self,
+        viewport_h: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = self.palette;
+        let body = self.render_settings_content(window, cx);
         let footer = h_flex().w_full().justify_end().child(
             Button::new("settings-done")
                 .primary()
