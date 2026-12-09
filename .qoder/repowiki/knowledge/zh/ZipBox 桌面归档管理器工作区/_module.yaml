@@ -1,0 +1,42 @@
+schema_version: 1
+module_path: root
+title: ZipBox 桌面归档管理器工作区
+scope:
+    - README.md
+    - Cargo.toml
+    - Cargo.lock
+    - .gitignore
+source_files: []
+depends_on: []
+related_to: []
+kk_module_id: bf674f09-d849-4727-89ad-ff8c4addfd13
+kk_cards:
+    architecture_design:
+        id: 71664779-5d34-442e-9f6d-cb9bfc12568f
+        title: ZipBox 桌面归档管理器工作区
+    overview:
+        id: debc8381-833c-4370-b4fa-23cc97583f00
+        title: ZipBox 桌面归档管理器工作区
+    tech_stack:
+        id: 9864cf0e-c714-4e53-831c-a24b7a920ddf
+        title: ZipBox 桌面归档管理器工作区
+    unique_setup_and_commands:
+        id: 873e9e00-a0fe-49f7-84f3-35aac998027b
+        title: ZipBox 桌面归档管理器工作区
+    configuration_system:
+        id: 6fcf3015-86a0-4656-ba2c-93896c738b36
+        title: ZipBox 设置持久化系统（settings.json）
+    dependency_management:
+        id: c924222f-3bc9-40bb-817c-e4fbf54ddbe4
+        title: Rust Cargo 依赖管理（zipbox crate）
+    error_handling:
+        id: 847c81fd-2ca5-474f-bbe7-ca8b73c52ef6
+        title: Rust ZIPBox 的 EngineError 错误处理体系（thiserror + 取消/密码/格式语义）
+    frontend_style:
+        id: 0de8b2d6-f911-4b6f-bf66-0d8e576729cb
+        title: 桌面端 UI 样式体系（基于 GPUI 组件库与自定义调色板）
+kk_repo_cards:
+    - configuration_system
+    - dependency_management
+    - error_handling
+    - frontend_style

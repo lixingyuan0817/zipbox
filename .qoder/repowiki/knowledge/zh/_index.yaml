@@ -1,0 +1,44 @@
+# 知识卡导出索引文件
+schema_version: 1
+locale: zh-CN
+commit: 733549d05f337ab53e8e572690e7537eedff7d3b
+branch: main
+exported_at: "2026-12-09T11:08:31Z"
+modules:
+    app_runtime:
+        dir_name: 应用运行时与 UI 框架宿主
+        title: 应用运行时与 UI 框架宿主
+        scope:
+            - src/app.rs
+            - src/main.rs
+            - src/ui.rs
+            - src/settings.rs
+            - src/theme.rs
+            - src/util.rs
+        source_files: []
+        children: []
+        depends_on: []
+        related_to: []
+    engine:
+        dir_name: ZIP 压缩引擎
+        title: ZIP 压缩引擎
+        scope:
+            - src/engine/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to: []
+    root:
+        dir_name: ZipBox 桌面归档管理器工作区
+        title: ZipBox 桌面归档管理器工作区
+        scope:
+            - README.md
+            - Cargo.toml
+            - Cargo.lock
+            - .gitignore
+        source_files: []
+        children:
+            - app_runtime
+            - engine
+        depends_on: []
+        related_to: []

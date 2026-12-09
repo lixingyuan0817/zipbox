@@ -1,0 +1,22 @@
+schema_version: 1
+module_path: engine
+title: ZIP 压缩引擎
+scope:
+    - src/engine/
+source_files: []
+depends_on: []
+related_to: []
+kk_module_id: 4a4d897d-170b-4af9-a623-36190b9587cd
+kk_cards:
+    architecture_design:
+        id: 9be6aad7-499d-4d63-bdd2-300ae2b2101e
+        title: ZIP 压缩引擎
+    coding_conventions:
+        id: 0935e983-750d-4c0e-b3ee-c2571cc9bc51
+        title: ZIP 压缩引擎
+    overview:
+        id: ef0b654c-23b2-49e5-af66-3be6204ca8b9
+        title: ZIP 压缩引擎
+    tech_stack:
+        id: 66385b83-b254-4b94-88d5-9a0306ade77c
+        title: ZIP 压缩引擎

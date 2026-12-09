@@ -1,0 +1,31 @@
+schema_version: 1
+module_path: app_runtime
+title: 应用运行时与 UI 框架宿主
+scope:
+    - src/app.rs
+    - src/main.rs
+    - src/ui.rs
+    - src/settings.rs
+    - src/theme.rs
+    - src/util.rs
+source_files: []
+depends_on: []
+related_to: []
+kk_module_id: 79aec22f-6dbe-4b2b-b4b7-9fb8e35d5510
+kk_ordinal: 1
+kk_cards:
+    architecture_design:
+        id: 15702d86-2d63-431e-9459-67f7e0104b58
+        title: 应用运行时与 UI 框架宿主
+    coding_conventions:
+        id: c7782884-4576-498b-a619-5e553d1a2ead
+        title: 应用运行时与 UI 框架宿主
+    overview:
+        id: cd4aeff8-1085-4f94-8053-f18c4b230bf7
+        title: 应用运行时与 UI 框架宿主
+    tech_stack:
+        id: 087bde99-949d-4177-ba64-64082eb935f8
+        title: 应用运行时与 UI 框架宿主
+    unique_setup_and_commands:
+        id: 19c534bc-2f3f-43f4-8c99-1e1610d388cf
+        title: 应用运行时与 UI 框架宿主
