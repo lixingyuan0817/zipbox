@@ -1,0 +1,382 @@
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+
+use super::*;
+
+fn write(path: &Path, data: &[u8]) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::File::create(path)
+        .unwrap()
+        .write_all(data)
+        .unwrap();
+}
+
+fn no_progress(_: ProgressUpdate) {}
+
+#[test]
+fn zip_create_open_extract() {
+    let td = tempfile::tempdir().unwrap();
+    let src = td.path().join("Photos");
+    write(&src.join("a.txt"), b"hello zipbox");
+    write(&src.join("sub/b.bin"), &[0u8, 1, 2, 3, 4]);
+    let dest = td.path().join("out.zip");
+    let result = create_archive(
+        &CreateOptions {
+            sources: vec![src.clone()],
+            dest: dest.clone(),
+            format: CreateFormat::Zip,
+            level: CompressionLevel::Normal,
+            zip_method: ZipMethod::Deflate,
+            password: None,
+            split_bytes: None,
+            include_hidden: false,
+            exclude_junk: true,
+        },
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(result.files, 2);
+    let opened = open_archive(&dest, None, &mut no_progress).unwrap();
+    assert!(opened.entries.iter().any(|e| e.path == "Photos/a.txt"));
+    assert!(opened.entries.iter().any(|e| e.path == "Photos/sub/b.bin"));
+    let out = td.path().join("extract");
+    extract_archive(
+        &opened,
+        &out,
+        None,
+        OverwriteMode::Overwrite,
+        None,
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(out.join("Photos/a.txt")).unwrap(),
+        b"hello zipbox"
+    );
+}
+
+#[test]
+fn zip_encrypted() {
+    let td = tempfile::tempdir().unwrap();
+    let src = td.path().join("secret.txt");
+    write(&src, b"classified");
+    let dest = td.path().join("secret.zip");
+    create_archive(
+        &CreateOptions {
+            sources: vec![src],
+            dest: dest.clone(),
+            format: CreateFormat::Zip,
+            level: CompressionLevel::Normal,
+            zip_method: ZipMethod::Deflate,
+            password: Some("correct horse".into()),
+            split_bytes: None,
+            include_hidden: true,
+            exclude_junk: false,
+        },
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let opened = open_archive(&dest, None, &mut no_progress).unwrap();
+    assert!(opened.encrypted);
+    let out = td.path().join("out");
+    let err = extract_archive(
+        &opened,
+        &out,
+        None,
+        OverwriteMode::Overwrite,
+        None,
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(err, EngineError::PasswordRequired));
+    let opened = open_archive(&dest, Some("correct horse"), &mut no_progress).unwrap();
+    extract_archive(
+        &opened,
+        &out,
+        None,
+        OverwriteMode::Overwrite,
+        Some("correct horse"),
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(out.join("secret.txt")).unwrap(),
+        b"classified"
+    );
+}
+
+#[test]
+fn sevenz_encrypted_and_split() {
+    let td = tempfile::tempdir().unwrap();
+    let src = td.path().join("big");
+    std::fs::create_dir_all(&src).unwrap();
+    let mut state = 0x1234_5678u32;
+    let data: Vec<u8> = (0..300_000)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect();
+    write(&src.join("data.bin"), &data);
+    let dest = td.path().join("archive.7z");
+    let result = create_archive(
+        &CreateOptions {
+            sources: vec![src],
+            dest: dest.clone(),
+            format: CreateFormat::SevenZ,
+            level: CompressionLevel::Normal,
+            zip_method: ZipMethod::Deflate,
+            password: Some("pw123".into()),
+            split_bytes: Some(64 * 1024),
+            include_hidden: true,
+            exclude_junk: false,
+        },
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(result.part_count > 1);
+    assert!(result.path.to_string_lossy().ends_with(".7z.001"));
+    let err = match open_archive(&result.path, None, &mut no_progress) {
+        Err(e) => e,
+        Ok(_) => panic!("expected password error"),
+    };
+    assert!(matches!(err, EngineError::PasswordRequired), "got {err:?}");
+    let opened = open_archive(&result.path, Some("pw123"), &mut no_progress).unwrap();
+    assert!(opened.is_split);
+    assert!(!opened.encrypted || opened.entries.iter().any(|e| e.encrypted));
+    let out = td.path().join("extracted");
+    extract_archive(
+        &opened,
+        &out,
+        None,
+        OverwriteMode::Overwrite,
+        Some("pw123"),
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(out.join("big/data.bin")).unwrap(), data);
+}
+
+#[test]
+fn tar_gz_roundtrip() {
+    let td = tempfile::tempdir().unwrap();
+    let src = td.path().join("notes");
+    write(&src.join("readme.txt"), b"tar gz works");
+    let dest = td.path().join("notes.tar.gz");
+    create_archive(
+        &CreateOptions {
+            sources: vec![src],
+            dest: dest.clone(),
+            format: CreateFormat::TarGz,
+            level: CompressionLevel::Fast,
+            zip_method: ZipMethod::Deflate,
+            password: None,
+            split_bytes: None,
+            include_hidden: true,
+            exclude_junk: false,
+        },
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let opened = open_archive(&dest, None, &mut no_progress).unwrap();
+    assert_eq!(opened.format, ArchiveFormat::TarGz);
+    assert!(opened.entries.iter().any(|e| e.path == "notes/readme.txt"));
+    let out = td.path().join("out");
+    extract_archive(
+        &opened,
+        &out,
+        None,
+        OverwriteMode::Overwrite,
+        None,
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(out.join("notes/readme.txt")).unwrap(),
+        b"tar gz works"
+    );
+}
+
+#[test]
+fn edit_zip_rename_remove_add() {
+    let td = tempfile::tempdir().unwrap();
+    let src = td.path().join("pkg");
+    write(&src.join("keep.txt"), b"keep");
+    write(&src.join("old.txt"), b"old");
+    let dest = td.path().join("edit.zip");
+    create_archive(
+        &CreateOptions {
+            sources: vec![src],
+            dest: dest.clone(),
+            format: CreateFormat::Zip,
+            level: CompressionLevel::Normal,
+            zip_method: ZipMethod::Deflate,
+            password: None,
+            split_bytes: None,
+            include_hidden: true,
+            exclude_junk: false,
+        },
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let opened = open_archive(&dest, None, &mut no_progress).unwrap();
+    let new_file = td.path().join("new.txt");
+    write(&new_file, b"new content");
+    let save = td.path().join("edited.zip");
+    save_zip_edits(
+        &opened,
+        &ZipEdits {
+            removals: vec!["pkg/old.txt".into()],
+            renames: vec![("pkg/keep.txt".into(), "pkg/renamed.txt".into())],
+            add_sources: vec![new_file],
+            add_prefix: "pkg".into(),
+        },
+        &save,
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let opened = open_archive(&save, None, &mut no_progress).unwrap();
+    assert!(opened.entry_by_path("pkg/old.txt").is_none());
+    assert!(opened.entry_by_path("pkg/renamed.txt").is_some());
+    assert!(opened.entry_by_path("pkg/new.txt").is_some());
+    let (bytes, _) = read_entry_bytes(
+        &opened,
+        opened.entry_by_path("pkg/new.txt").unwrap(),
+        1024,
+        None,
+    )
+    .unwrap();
+    assert_eq!(bytes, b"new content");
+}
+
+#[test]
+fn preview_text_markdown_and_image() {
+    let td = tempfile::tempdir().unwrap();
+    let src = td.path().join("files");
+    write(&src.join("note.md"), b"# Hello\n\nZipBox preview");
+    let png: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, b'I', b'D', b'A', b'T', 0x78, 0x9c, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, b'I',
+        b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+    ];
+    write(&src.join("pixel.png"), png);
+    let dest = td.path().join("preview.zip");
+    create_archive(
+        &CreateOptions {
+            sources: vec![src],
+            dest: dest.clone(),
+            format: CreateFormat::Zip,
+            level: CompressionLevel::Normal,
+            zip_method: ZipMethod::Deflate,
+            password: None,
+            split_bytes: None,
+            include_hidden: true,
+            exclude_junk: false,
+        },
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let opened = open_archive(&dest, None, &mut no_progress).unwrap();
+    let cache = td.path().join("cache");
+    let md = opened.entry_by_path("files/note.md").unwrap();
+    match preview_entry(&opened, md, &cache, None, 64 * 1024).unwrap() {
+        PreviewPayload::Markdown { content, .. } => assert!(content.contains("ZipBox preview")),
+        other => panic!("unexpected {other:?}"),
+    }
+    let img = opened.entry_by_path("files/pixel.png").unwrap();
+    match preview_entry(&opened, img, &cache, None, 64 * 1024).unwrap() {
+        PreviewPayload::Image { path, .. } => assert!(path.exists()),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn rar_list_and_extract() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/version.rar");
+    if !fixture.exists() {
+        return;
+    }
+    let opened = open_archive(&fixture, None, &mut no_progress).unwrap();
+    assert_eq!(opened.format, ArchiveFormat::Rar);
+    assert!(!opened.entries.is_empty());
+    let td = tempfile::tempdir().unwrap();
+    extract_archive(
+        &opened,
+        td.path(),
+        None,
+        OverwriteMode::Overwrite,
+        None,
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let files: Vec<_> = opened.entries.iter().filter(|e| !e.is_dir).collect();
+    if let Some(first) = files.first() {
+        assert!(Path::new(td.path()).join(&first.path).exists());
+    }
+}
+
+#[test]
+fn extra_formats_iso_cab_xar() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let paths = [
+        (fixtures.join("sample.iso"), ArchiveFormat::Iso),
+        (fixtures.join("sample.cab"), ArchiveFormat::Cab),
+        (fixtures.join("sample.xar"), ArchiveFormat::Xar),
+    ];
+    for (path, format) in &paths {
+        if !path.exists() {
+            continue;
+        }
+        let opened = open_archive(path, None, &mut no_progress).unwrap();
+        assert_eq!(opened.format, *format);
+        assert!(!opened.entries.is_empty(), "{format:?} has no entries");
+        assert!(
+            opened.entry_by_path("Hello.txt").is_some(),
+            "{format:?} missing Hello.txt"
+        );
+        let hello = opened.entry_by_path("Hello.txt").unwrap();
+        let (bytes, _) = read_entry_bytes(&opened, hello, 1024, None).unwrap();
+        assert_eq!(bytes, b"Hello ISO\n", "{format:?} preview data mismatch");
+        let td = tempfile::tempdir().unwrap();
+        extract_archive(
+            &opened,
+            td.path(),
+            None,
+            OverwriteMode::Overwrite,
+            None,
+            &mut no_progress,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        for entry in opened.entries.iter().filter(|e| !e.is_dir) {
+            assert!(
+                td.path().join(&entry.path).exists(),
+                "{format:?} missing {}",
+                entry.path
+            );
+        }
+        assert_eq!(
+            std::fs::read(td.path().join("Hello.txt")).unwrap(),
+            b"Hello ISO\n",
+            "{format:?} extracted data mismatch"
+        );
+    }
+}

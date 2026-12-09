@@ -1,0 +1,307 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use tempfile::TempDir;
+use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArchiveFormat {
+    Zip,
+    SevenZ,
+    Rar,
+    Iso,
+    Cab,
+    Xar,
+    Tar,
+    TarGz,
+    TarBz2,
+    TarXz,
+    TarZst,
+    Gzip,
+    Bzip2,
+    Xz,
+    Zstd,
+}
+
+impl ArchiveFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Zip => "ZIP",
+            Self::SevenZ => "7Z",
+            Self::Rar => "RAR",
+            Self::Iso => "ISO",
+            Self::Cab => "CAB",
+            Self::Xar => "XAR",
+            Self::Tar => "TAR",
+            Self::TarGz => "TAR.GZ",
+            Self::TarBz2 => "TAR.BZ2",
+            Self::TarXz => "TAR.XZ",
+            Self::TarZst => "TAR.ZST",
+            Self::Gzip => "GZIP",
+            Self::Bzip2 => "BZIP2",
+            Self::Xz => "XZ",
+            Self::Zstd => "ZSTD",
+        }
+    }
+
+    pub fn is_tar(self) -> bool {
+        matches!(
+            self,
+            Self::Tar | Self::TarGz | Self::TarBz2 | Self::TarXz | Self::TarZst
+        )
+    }
+
+    pub fn is_single_stream(self) -> bool {
+        matches!(self, Self::Gzip | Self::Bzip2 | Self::Xz | Self::Zstd)
+    }
+
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+        let name = strip_volume_suffix(&name);
+        Self::from_name(&name)
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        let name = name.to_ascii_lowercase();
+        if name.ends_with(".tar.gz") || name.ends_with(".tgz") || name.ends_with(".tar.z") {
+            return Some(Self::TarGz);
+        }
+        if name.ends_with(".tar.bz2") || name.ends_with(".tbz2") || name.ends_with(".tbz") {
+            return Some(Self::TarBz2);
+        }
+        if name.ends_with(".tar.xz") || name.ends_with(".txz") {
+            return Some(Self::TarXz);
+        }
+        if name.ends_with(".tar.zst") || name.ends_with(".tzst") {
+            return Some(Self::TarZst);
+        }
+        if name.ends_with(".tar") {
+            return Some(Self::Tar);
+        }
+        let ext = name.rsplit('.').next().unwrap_or_default();
+        match ext {
+            "zip" | "zipx" | "jar" | "apk" | "epub" | "cbz" | "docx" | "xlsx" | "pptx" | "odt"
+            | "ods" | "odp" | "pages" | "numbers" | "key" => Some(Self::Zip),
+            "7z" => Some(Self::SevenZ),
+            "rar" | "r00" | "r01" => Some(Self::Rar),
+            "iso" => Some(Self::Iso),
+            "cab" => Some(Self::Cab),
+            "xar" | "pkg" => Some(Self::Xar),
+            "gz" => Some(Self::Gzip),
+            "bz2" => Some(Self::Bzip2),
+            "xz" => Some(Self::Xz),
+            "zst" => Some(Self::Zstd),
+            _ => {
+                if name.contains(".part") && name.ends_with(".rar") {
+                    Some(Self::Rar)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn detect_file(path: &Path) -> Option<Self> {
+        Self::from_path(path).or_else(|| sniff_format(path))
+    }
+}
+
+fn strip_volume_suffix(name: &str) -> String {
+    if let Some(stripped) = name.strip_suffix(".001") {
+        return stripped.to_string();
+    }
+    name.to_string()
+}
+
+pub fn sniff_format(path: &Path) -> Option<ArchiveFormat> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut head = vec![0u8; 0x8006];
+    let n = file.read(&mut head).ok()?;
+    let head = &head[..n];
+    if head.starts_with(b"PK\x03\x04")
+        || head.starts_with(b"PK\x05\x06")
+        || head.starts_with(b"PK\x07\x08")
+    {
+        return Some(ArchiveFormat::Zip);
+    }
+    if head.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        return Some(ArchiveFormat::SevenZ);
+    }
+    if head.starts_with(b"Rar!\x1a\x07") {
+        return Some(ArchiveFormat::Rar);
+    }
+    if head.starts_with(b"MSCF") {
+        return Some(ArchiveFormat::Cab);
+    }
+    if head.starts_with(b"xar!") {
+        return Some(ArchiveFormat::Xar);
+    }
+    if head.len() > 0x8006 && &head[0x8001..0x8006] == b"CD001" {
+        return Some(ArchiveFormat::Iso);
+    }
+    if head.starts_with(&[0x1f, 0x8b]) {
+        return Some(ArchiveFormat::Gzip);
+    }
+    if head.starts_with(b"BZh") {
+        return Some(ArchiveFormat::Bzip2);
+    }
+    if head.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) {
+        return Some(ArchiveFormat::Xz);
+    }
+    if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        return Some(ArchiveFormat::Zstd);
+    }
+    if head.len() > 262 && &head[257..262] == b"ustar" {
+        return Some(ArchiveFormat::Tar);
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+pub struct ArchiveEntry {
+    pub index: usize,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub compressed_size: Option<u64>,
+    pub modified: Option<i64>,
+    pub crc: Option<u32>,
+    pub encrypted: bool,
+    pub is_symlink: bool,
+    pub mode: Option<u32>,
+}
+
+impl ArchiveEntry {
+    pub fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+
+    pub fn parent(&self) -> &str {
+        match self.path.rfind('/') {
+            Some(i) => &self.path[..i],
+            None => "",
+        }
+    }
+
+    pub fn extension(&self) -> Option<&str> {
+        if self.is_dir {
+            return None;
+        }
+        let name = self.name();
+        name.rsplit_once('.')
+            .map(|(_, ext)| ext)
+            .filter(|e| !e.is_empty())
+    }
+
+    pub fn is_archive(&self) -> bool {
+        !self.is_dir
+            && (self
+                .path
+                .rsplit('/')
+                .next()
+                .and_then(|name| ArchiveFormat::from_path(Path::new(name)))
+                .is_some())
+    }
+}
+
+#[derive(Clone)]
+pub struct OpenedArchive {
+    pub format: ArchiveFormat,
+    pub physical_path: PathBuf,
+    pub display_path: PathBuf,
+    pub display_name: String,
+    pub entries: Vec<ArchiveEntry>,
+    pub encrypted: bool,
+    pub encrypted_headers: bool,
+    pub is_split: bool,
+    pub physical_size: u64,
+    pub total_size: u64,
+    pub warnings: Vec<String>,
+    #[allow(dead_code)]
+    pub temp: Option<Arc<TempDir>>,
+}
+
+impl OpenedArchive {
+    pub fn file_count(&self) -> usize {
+        self.entries.iter().filter(|e| !e.is_dir).count()
+    }
+
+    pub fn dir_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.is_dir).count()
+    }
+
+    pub fn entry_by_path(&self, path: &str) -> Option<&ArchiveEntry> {
+        self.entries.iter().find(|e| e.path == path)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProgressUpdate {
+    pub done: u64,
+    pub total: u64,
+    pub current: String,
+    pub files_done: usize,
+    pub files_total: usize,
+}
+
+impl ProgressUpdate {
+    pub fn fraction(&self) -> f32 {
+        if self.total == 0 {
+            0.0
+        } else {
+            (self.done as f64 / self.total as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+}
+
+pub type ProgressCallback<'a> = &'a mut dyn FnMut(ProgressUpdate);
+
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error("需要密码")]
+    PasswordRequired,
+    #[error("密码错误")]
+    WrongPassword,
+    #[error("操作已取消")]
+    Cancelled,
+    #[error("不支持的压缩格式")]
+    UnsupportedFormat,
+    #[error("{0}")]
+    Message(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+impl EngineError {
+    pub fn message(msg: impl Into<String>) -> Self {
+        Self::Message(msg.into())
+    }
+}
+
+pub type EngineResult<T> = Result<T, EngineError>;
+
+pub fn normalize_entry_path(input: &str) -> Option<String> {
+    let input = input.replace('\\', "/");
+    let mut parts = Vec::new();
+    for part in input.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            _ => parts.push(part.trim_end_matches('\0')),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+pub fn system_time_to_unix(t: std::time::SystemTime) -> Option<i64> {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs() as i64)
+}
+
+use chrono::TimeZone;

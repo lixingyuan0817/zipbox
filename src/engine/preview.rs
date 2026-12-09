@@ -1,0 +1,310 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+
+use super::extract::{extract_entry_to, read_entry_bytes};
+use super::types::{ArchiveEntry, ArchiveFormat, EngineError, EngineResult, OpenedArchive};
+
+#[derive(Debug, Clone)]
+pub enum PreviewPayload {
+    Text {
+        content: String,
+        truncated: bool,
+        bytes: u64,
+    },
+    Markdown {
+        content: String,
+        truncated: bool,
+        bytes: u64,
+    },
+    Image {
+        path: PathBuf,
+    },
+    Binary {
+        hex: String,
+        bytes: u64,
+        truncated: bool,
+    },
+    Archive {
+        format: ArchiveFormat,
+        size: u64,
+    },
+    Unsupported {
+        reason: String,
+    },
+}
+
+fn image_format(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("PNG"),
+        "jpg" | "jpeg" => Some("JPEG"),
+        "gif" => Some("GIF"),
+        "webp" => Some("WebP"),
+        "bmp" => Some("BMP"),
+        "ico" => Some("ICO"),
+        "tif" | "tiff" => Some("TIFF"),
+        "svg" => Some("SVG"),
+        "avif" => Some("AVIF"),
+        "heic" => Some("HEIC"),
+        _ => None,
+    }
+}
+
+fn is_text_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "txt"
+            | "md"
+            | "markdown"
+            | "json"
+            | "jsonc"
+            | "xml"
+            | "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "less"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "vue"
+            | "svelte"
+            | "rs"
+            | "py"
+            | "rb"
+            | "go"
+            | "java"
+            | "kt"
+            | "kts"
+            | "swift"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "hpp"
+            | "m"
+            | "mm"
+            | "cs"
+            | "php"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "ps1"
+            | "bat"
+            | "cmd"
+            | "sql"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "properties"
+            | "log"
+            | "csv"
+            | "tsv"
+            | "lock"
+            | "gitignore"
+            | "dockerfile"
+            | "makefile"
+            | "license"
+            | "readme"
+            | "plist"
+            | "gradle"
+            | "tex"
+            | "diff"
+            | "patch"
+    )
+}
+
+fn has_binary_content(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        return false;
+    }
+    let sample = &bytes[..bytes.len().min(8192)];
+    if sample.contains(&0) {
+        return true;
+    }
+    let controls = sample
+        .iter()
+        .filter(|b| **b < 0x09 || (**b > 0x0d && **b < 0x20))
+        .count();
+    controls > sample.len() / 20 && !sample.is_empty()
+}
+
+fn decode_text(bytes: &[u8]) -> Option<String> {
+    if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        return std::str::from_utf8(&bytes[3..])
+            .ok()
+            .map(ToString::to_string);
+    }
+    if bytes.starts_with(&[0xff, 0xfe]) {
+        let (text, _, _) = encoding_rs::UTF_16LE.decode(&bytes[2..]);
+        return Some(text.into_owned());
+    }
+    if bytes.starts_with(&[0xfe, 0xff]) {
+        let (text, _, _) = encoding_rs::UTF_16BE.decode(&bytes[2..]);
+        return Some(text.into_owned());
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Some(text.to_string());
+    }
+    let mut detector = chardetng::EncodingDetector::new();
+    detector.feed(bytes, true);
+    let encoding = detector.guess(None, true);
+    let (text, _, had_errors) = encoding.decode(bytes);
+    if had_errors {
+        let (fallback, _, fallback_errors) = encoding_rs::GB18030.decode(bytes);
+        if !fallback_errors {
+            return Some(fallback.into_owned());
+        }
+        None
+    } else {
+        Some(text.into_owned())
+    }
+}
+
+fn hex_dump(bytes: &[u8], max: usize) -> String {
+    let bytes = &bytes[..bytes.len().min(max)];
+    let mut out = String::with_capacity(bytes.len() * 4);
+    for (row, chunk) in bytes.chunks(16).enumerate() {
+        out.push_str(&format!("{:08x}  ", row * 16));
+        for i in 0..16 {
+            if let Some(b) = chunk.get(i) {
+                out.push_str(&format!("{b:02x} "));
+            } else {
+                out.push_str("   ");
+            }
+            if i == 7 {
+                out.push(' ');
+            }
+        }
+        out.push_str(" |");
+        for b in chunk {
+            let c = *b as char;
+            out.push(if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '.'
+            });
+        }
+        out.push_str("|\n");
+    }
+    out
+}
+
+fn cache_path(cache_dir: &Path, archive: &OpenedArchive, entry: &ArchiveEntry) -> PathBuf {
+    let mut hasher = DefaultHasher::new();
+    archive.physical_path.hash(&mut hasher);
+    entry.path.hash(&mut hasher);
+    entry.size.hash(&mut hasher);
+    let hash = hasher.finish();
+    let raw_name = entry.name();
+    let safe_name: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+    cache_dir.join(format!("{hash:016x}-{safe_name}"))
+}
+
+pub fn preview_entry(
+    archive: &OpenedArchive,
+    entry: &ArchiveEntry,
+    cache_dir: &Path,
+    password: Option<&str>,
+    max_text: usize,
+) -> EngineResult<PreviewPayload> {
+    if entry.is_dir {
+        return Ok(PreviewPayload::Unsupported {
+            reason: "文件夹无法预览".to_string(),
+        });
+    }
+    if let Some(format) = ArchiveFormat::from_path(Path::new(&entry.path)) {
+        return Ok(PreviewPayload::Archive {
+            format,
+            size: entry.size,
+        });
+    }
+    let extension = entry.extension().unwrap_or_default().to_ascii_lowercase();
+    std::fs::create_dir_all(cache_dir)?;
+    if let Some(format) = image_format(&extension) {
+        if entry.size > 256 * 1024 * 1024 {
+            return Ok(PreviewPayload::Unsupported {
+                reason: "图像超过 256 MB，无法预览".to_string(),
+            });
+        }
+        let path = cache_path(cache_dir, archive, entry);
+        if !path.exists() || std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == 0 {
+            extract_entry_to(archive, entry, &path, password)?;
+        }
+        let _ = format;
+        return Ok(PreviewPayload::Image { path });
+    }
+
+    let is_markdown = extension == "md" || extension == "markdown";
+    let known_text = is_text_extension(&extension);
+    let limit = max_text.max(1024);
+    let (bytes, truncated) = read_entry_bytes(archive, entry, limit, password)?;
+    let bytes_len = bytes.len() as u64;
+    let binary = has_binary_content(&bytes);
+    if !binary {
+        if let Some(content) = decode_text(&bytes) {
+            if is_markdown {
+                return Ok(PreviewPayload::Markdown {
+                    content,
+                    truncated: truncated || entry.size > bytes_len,
+                    bytes: entry.size,
+                });
+            }
+            if known_text || looks_like_text(archive, entry) {
+                return Ok(PreviewPayload::Text {
+                    content,
+                    truncated: truncated || entry.size > bytes_len,
+                    bytes: entry.size,
+                });
+            }
+        }
+    }
+    if known_text && bytes.is_empty() {
+        return Ok(PreviewPayload::Text {
+            content: String::new(),
+            truncated: false,
+            bytes: entry.size,
+        });
+    }
+    Ok(PreviewPayload::Binary {
+        hex: hex_dump(&bytes, 4096),
+        bytes: entry.size,
+        truncated: truncated || entry.size > bytes_len,
+    })
+}
+
+fn looks_like_text(archive: &OpenedArchive, entry: &ArchiveEntry) -> bool {
+    let _ = archive;
+    let name = entry.name().to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "readme"
+            | "license"
+            | "licence"
+            | "changelog"
+            | "makefile"
+            | "dockerfile"
+            | "cmakelists.txt"
+            | ".gitignore"
+            | ".env"
+            | ".editorconfig"
+    ) || name.starts_with("readme.")
+        || name.starts_with("license.")
+}
