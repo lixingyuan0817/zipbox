@@ -2,7 +2,7 @@
 
 ZipBox 是一个基于 **GPUI**（Zed 出品的 GPU 加速 Rust UI 框架）构建的现代压缩包管理器。归档格式的读写建立在成熟的开源压缩生态之上：7z 使用 **sevenz-rust2**，其余格式分别由 zip、unrar、tar、flate2、bzip2、xz2、zstd 等库驱动；界面组件来自 gpui-kit / gpui-component。
 
-主打 Windows 桌面体验：自绘标题栏与窗口控制、多标签、文件搜索、悬浮预览 / QuickLook、拖拽打开、亮暗主题切换。
+跨平台桌面应用，主要在 macOS 与 Windows 上开发与验证：自绘标题栏与窗口控制（Windows 走原生拖动 / 双击，macOS 联动红绿灯隐藏）、多标签、文件搜索、悬浮预览 / QuickLook、拖拽打开、亮暗主题切换。
 
 ## 支持的格式
 
@@ -37,7 +37,7 @@ cargo run            # 开发运行
 cargo build --release
 ```
 
-主要开发与测试平台为 Windows（`x86_64-pc-windows-msvc`）。
+跨平台支持 macOS 与 Windows，主要在 Windows（`x86_64-pc-windows-msvc`）与 macOS 上开发与测试。
 
 ## 项目结构
 
