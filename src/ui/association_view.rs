@@ -8,68 +8,58 @@ impl ZipBoxApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = self.palette;
-        let registered = state.registration.is_ok();
+        let registered = state.registered;
         #[cfg(target_os = "macos")]
         let pending = state.pending.is_some();
         #[cfg(not(target_os = "macos"))]
         let pending = false;
-        let registration = v_flex()
-            .gap(px(12.0))
-            .child(
-                h_flex()
-                    .gap(px(12.0))
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .id("association-registration-status")
-                            .role(Role::Status)
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                Icon::new(if registered {
-                                    AppIcon::Check
-                                } else {
-                                    AppIcon::CircleAlert
-                                })
-                                .size(px(16.0))
-                                .text_color(if registered {
-                                    palette.success
-                                } else {
-                                    palette.warning_text
-                                }),
-                            )
-                            .child(div().font_medium().child(if registered {
-                                "文件格式已登记"
+        let registration = v_flex().gap(px(12.0)).child(
+            h_flex()
+                .gap(px(12.0))
+                .items_center()
+                .child(
+                    h_flex()
+                        .id("association-registration-status")
+                        .role(Role::Status)
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            Icon::new(if registered {
+                                AppIcon::Check
                             } else {
-                                "文件格式尚未登记"
-                            })),
-                    )
-                    .when(
-                        cfg!(any(target_os = "macos", target_os = "windows")),
-                        |this| {
-                            this.child(
-                                kit_button("association-register")
-                                    .ghost()
-                                    .small()
-                                    .label(if registered { "刷新" } else { "登记格式" })
-                                    .disabled(pending)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.repair_associations(cx)),
-                                    ),
-                            )
-                        },
-                    ),
-            )
-            .when_some(state.registration.as_ref().err(), |this, error| {
-                this.child(
-                    div()
-                        .text_size(px(TEXT_CAPTION))
-                        .text_color(palette.secondary)
-                        .child(error.clone()),
+                                AppIcon::CircleAlert
+                            })
+                            .size(px(16.0))
+                            .text_color(if registered {
+                                palette.success
+                            } else {
+                                palette.warning_text
+                            }),
+                        )
+                        .child(div().font_medium().child(if registered {
+                            "文件格式已登记"
+                        } else {
+                            "文件格式尚未登记"
+                        })),
                 )
-            });
+                .when(
+                    cfg!(any(target_os = "macos", target_os = "windows")),
+                    |this| {
+                        this.child(
+                            kit_button("association-register")
+                                .ghost()
+                                .small()
+                                .label(if registered { "刷新" } else { "登记格式" })
+                                .disabled(pending)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.repair_associations(cx)),
+                                ),
+                        )
+                    },
+                ),
+        );
         #[cfg(target_os = "windows")]
         let registration = registration.when(registered, |this| {
             this.child(
@@ -157,13 +147,13 @@ impl ZipBoxApp {
                             })
                             .child(application),
                     );
+                #[cfg(target_os = "macos")]
+                let setting = state.pending == Some(extension);
+                #[cfg(target_os = "windows")]
+                let setting = false;
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
-                let row = row.when(registered, |this| {
-                    #[cfg(target_os = "macos")]
-                    let setting = state.pending == Some(extension);
-                    #[cfg(target_os = "windows")]
-                    let setting = false;
-                    this.child(
+                let row =
+                    row.child(
                         h_flex()
                             .w(px(104.0))
                             .flex_shrink_0()
@@ -204,8 +194,7 @@ impl ZipBoxApp {
                                     })),
                                 )
                             }),
-                    )
-                });
+                    );
                 row
             }));
         v_flex()

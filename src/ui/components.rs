@@ -16,7 +16,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::POWER_ICON_SVG;
+use super::{POWER_ICON_SVG, TITLEBAR_HEIGHT};
 use crate::app::{RowData, ZipBoxApp};
 use crate::theme::{
     LEADING_CAPTION, MOTION_SNAPPY, Palette, TEXT_BODY, TEXT_CAPTION, morph_spring,
@@ -28,20 +28,27 @@ use crate::util::search_highlight_ranges;
 
 const WINDOW_CAPSULE_RIGHT: f32 = 6.0;
 const WINDOW_CAPSULE_WIDTH: f32 = 98.0;
-const WINDOW_CAPSULE_TOP: f32 = 4.0;
 const WINDOW_CAPSULE_HEIGHT: f32 = 32.0;
+const WINDOW_CAPSULE_BORDER: f32 = 1.0;
+const WINDOW_CAPSULE_GAP: f32 = 6.0;
 const WINDOW_BUTTON_SIZE: f32 = 26.0;
 pub(super) const TITLEBAR_RIGHT_PADDING: f32 = 10.0;
 
-pub(crate) fn pointer_over_window_controls(window: &Window) -> bool {
+fn window_capsule_top(app: &ZipBoxApp) -> Pixels {
+    let separator_height = if app.active_tab().is_none() { 1.0 } else { 0.0 };
+    px((TITLEBAR_HEIGHT - separator_height - WINDOW_CAPSULE_HEIGHT) / 2.0)
+}
+
+pub(crate) fn pointer_over_window_controls(app: &ZipBoxApp, window: &Window) -> bool {
     let position = window.mouse_position();
     let window_width = window.viewport_size().width;
     let left_edge = window_width - px(WINDOW_CAPSULE_WIDTH + WINDOW_CAPSULE_RIGHT);
     let right_edge = window_width - px(WINDOW_CAPSULE_RIGHT);
+    let top = window_capsule_top(app);
     position.x >= left_edge
         && position.x <= right_edge
-        && position.y >= px(WINDOW_CAPSULE_TOP)
-        && position.y <= px(WINDOW_CAPSULE_TOP + WINDOW_CAPSULE_HEIGHT)
+        && position.y >= top
+        && position.y <= top + px(WINDOW_CAPSULE_HEIGHT)
 }
 
 pub(super) fn window_controls(
@@ -120,7 +127,7 @@ pub(super) fn window_controls(
         .on_hover(cx.listener(|this, hovered, window, cx| {
             if *hovered {
                 this.show_window_menu(window, cx);
-            } else if !pointer_over_window_controls(window) {
+            } else if !pointer_over_window_controls(this, window) {
                 this.schedule_window_menu_close(cx);
             }
         }))
@@ -149,7 +156,7 @@ pub(super) fn window_controls(
             this.child(
                 div()
                     .absolute()
-                    .top(px(WINDOW_CAPSULE_TOP))
+                    .top(window_capsule_top(app))
                     .right(px(WINDOW_CAPSULE_RIGHT - TITLEBAR_RIGHT_PADDING))
                     .w(px(WINDOW_CAPSULE_HEIGHT
                         + (WINDOW_CAPSULE_WIDTH - WINDOW_CAPSULE_HEIGHT)
@@ -164,9 +171,14 @@ pub(super) fn window_controls(
                     .child(
                         h_flex()
                             .absolute()
-                            .top(px(3.0))
-                            .right(px(36.0))
-                            .gap(px(6.0))
+                            .top_0()
+                            .bottom_0()
+                            // 右侧偏移从胶囊边框内侧计算。
+                            .right(px(TITLEBAR_RIGHT_PADDING - WINDOW_CAPSULE_RIGHT
+                                + WINDOW_BUTTON_SIZE
+                                + WINDOW_CAPSULE_GAP
+                                - WINDOW_CAPSULE_BORDER))
+                            .gap(px(WINDOW_CAPSULE_GAP))
                             .items_center()
                             .child(minimize.disabled(!expanded))
                             .child(maximize.disabled(!expanded)),

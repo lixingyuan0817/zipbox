@@ -3071,7 +3071,7 @@ impl ZipBoxApp {
         if matches!(self.configuration, Some(ConfigurationPage::Associations(_))) {
             return;
         }
-        let state = AssociationState::load(false);
+        let state = AssociationState::load();
         if self.configuration.is_some() {
             self.configuration = Some(ConfigurationPage::Associations(state));
         }
@@ -3094,7 +3094,9 @@ impl ZipBoxApp {
         if state.pending.is_some() {
             return;
         }
-        *state = AssociationState::load(true);
+        let result = associations::register();
+        *state = AssociationState::load();
+        state.error = result.err();
         cx.notify();
     }
 
@@ -3108,7 +3110,7 @@ impl ZipBoxApp {
         let Some(state) = self.association_state_mut() else {
             return;
         };
-        if state.pending.is_some() || state.registration.is_err() {
+        if state.pending.is_some() {
             return;
         }
         let receiver = match associations::request_default(extension) {
@@ -3129,7 +3131,7 @@ impl ZipBoxApp {
                 let _ = this.update(app, |this, cx| {
                     if let Some(state) = this.association_state_mut() {
                         if state.pending.is_none() || state.pending == Some(extension) {
-                            *state = AssociationState::load(false);
+                            *state = AssociationState::load();
                             state.error = result.as_ref().err().cloned();
                         }
                     }
@@ -3165,9 +3167,6 @@ impl ZipBoxApp {
         let Some(state) = self.association_state_mut() else {
             return;
         };
-        if state.registration.is_err() {
-            return;
-        }
         let Some(format) = state
             .formats
             .iter_mut()
@@ -3391,7 +3390,7 @@ impl ZipBoxApp {
                                 return false;
                             }
                             if !window.is_window_hovered()
-                                || !crate::ui::pointer_over_window_controls(window)
+                                || !crate::ui::pointer_over_window_controls(this, window)
                             {
                                 this.hide_window_menu(cx);
                                 return false;

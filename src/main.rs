@@ -51,7 +51,6 @@ fn main() {
         .filter(|path| path.is_file())
         .collect();
     let settings = settings::Settings::initialize();
-    associations::initialize();
     let appearance = settings.appearance;
 
     let app = gpui_kit::application().with_assets(ZipBoxAssets);

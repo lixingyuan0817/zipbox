@@ -1,21 +1,10 @@
-pub(crate) const EXTENSIONS: &[&str] = &[
-    "zip", "zipx", "7z", "rar", "tar", "tgz", "gz", "bz2", "tbz", "tbz2", "xz", "txz", "zst",
-    "tzst", "cab", "iso", "xar", "jar", "apk", "cbz", "epub", "docx", "xlsx", "pptx", "odt", "ods",
-    "odp", "pages", "numbers", "key", "r00", "r01", "pkg",
-];
+pub(crate) const EXTENSIONS: &[&str] =
+    &["zip", "7z", "rar", "tar", "tgz", "gz", "bz2", "xz", "zst"];
 
 /// ZipBox 在 Info.plist 中自行声明的类型。系统按后缀解析时可能给出动态类型或其他应用的声明，
 /// 此时回退到这里声明的标识符。
 #[cfg(target_os = "macos")]
-const DECLARED_TYPES: &[(&str, &str)] = &[
-    ("zipx", "com.zipbox.archive.zipx"),
-    ("zst", "com.zipbox.archive.zstd"),
-    ("tzst", "com.zipbox.archive.tar-zstd"),
-    ("apk", "com.zipbox.archive.apk"),
-    ("cbz", "com.zipbox.archive.cbz"),
-    ("r00", "com.zipbox.archive.rar-volume"),
-    ("r01", "com.zipbox.archive.rar-volume"),
-];
+const DECLARED_TYPES: &[(&str, &str)] = &[("zst", "com.zipbox.archive.zstd")];
 
 pub(crate) struct FormatAssociation {
     pub extension: &'static str,
@@ -24,7 +13,7 @@ pub(crate) struct FormatAssociation {
 }
 
 pub(crate) struct AssociationState {
-    pub registration: Result<(), String>,
+    pub registered: bool,
     pub formats: Vec<FormatAssociation>,
     pub error: Option<String>,
     #[cfg(target_os = "macos")]
@@ -32,9 +21,9 @@ pub(crate) struct AssociationState {
 }
 
 impl AssociationState {
-    pub fn load(manual: bool) -> Self {
+    pub fn load() -> Self {
         Self {
-            registration: platform::register(manual),
+            registered: platform::is_registered(),
             formats: EXTENSIONS
                 .iter()
                 .map(|extension| platform::format_status(extension))
@@ -52,14 +41,14 @@ impl AssociationState {
     }
 }
 
-pub(crate) fn initialize() {
-    let _ = platform::register(false);
+pub(crate) fn register() -> Result<(), String> {
+    platform::register()
 }
 
-#[cfg(target_os = "windows")]
-pub(crate) use platform::{open_default_apps, open_with_dialog, set_default};
 #[cfg(target_os = "macos")]
 pub(crate) use platform::request_default;
+#[cfg(target_os = "windows")]
+pub(crate) use platform::{open_default_apps, open_with_dialog, set_default};
 
 #[cfg(target_os = "macos")]
 mod platform {
@@ -74,7 +63,7 @@ mod platform {
     use objc2_foundation::{NSError, NSString, NSURL};
     use objc2_uniform_type_identifiers::UTType;
 
-    use super::{DECLARED_TYPES, FormatAssociation};
+    use super::{DECLARED_TYPES, EXTENSIONS, FormatAssociation};
 
     #[link(name = "CoreServices", kind = "framework")]
     unsafe extern "C" {
@@ -127,7 +116,14 @@ mod platform {
         declared.as_deref().or(resolved.as_deref()).map(f)
     }
 
-    pub(super) fn register(_manual: bool) -> Result<(), String> {
+    pub(super) fn is_registered() -> bool {
+        bundle_path().is_ok()
+            && EXTENSIONS
+                .iter()
+                .any(|extension| with_content_type(extension, bundle_handles).unwrap_or(false))
+    }
+
+    pub(super) fn register() -> Result<(), String> {
         let bundle = bundle_path()?;
         let url =
             CFURL::from_path(bundle, true).ok_or_else(|| "无法读取应用程序路径".to_string())?;
@@ -290,23 +286,20 @@ mod platform {
         Ok(())
     }
 
-    pub(super) fn register(manual: bool) -> Result<(), String> {
+    pub(super) fn is_registered() -> bool {
+        RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(OPEN_COMMAND)
+            .is_ok()
+    }
+
+    pub(super) fn register() -> Result<(), String> {
         let exe = std::env::current_exe().map_err(|error| error.to_string())?;
         let exe = exe
             .to_str()
             .ok_or_else(|| "应用路径无法表示为文本".to_string())?;
         let command = format!("\"{exe}\" \"%1\"");
-        let root = RegKey::predef(HKEY_CURRENT_USER);
-        if cfg!(debug_assertions) && !manual {
-            let existing = root
-                .open_subkey(OPEN_COMMAND)
-                .ok()
-                .and_then(|key| key.get_value::<String, _>("").ok());
-            if existing.as_deref().is_some_and(|value| value != command) {
-                return Err("当前已登记其他 ZipBox 程序路径，可点击“登记格式”更新。".to_string());
-            }
-        }
-        register_values(&root, exe, &command).map_err(|error| format!("文件关联登记失败：{error}"))
+        register_values(&RegKey::predef(HKEY_CURRENT_USER), exe, &command)
+            .map_err(|error| format!("文件关联登记失败：{error}"))
     }
 
     fn query(extension: &str, kind: ASSOCSTR) -> Option<String> {
@@ -554,7 +547,11 @@ mod platform {
 mod platform {
     use super::FormatAssociation;
 
-    pub(super) fn register(_manual: bool) -> Result<(), String> {
+    pub(super) fn is_registered() -> bool {
+        false
+    }
+
+    pub(super) fn register() -> Result<(), String> {
         Err("当前平台请通过系统文件管理器设置默认打开方式。".to_string())
     }
 
