@@ -693,7 +693,6 @@ impl ZipBoxApp {
     pub fn new_configuration_window(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut app = Self::new(window, cx);
         app.configuration = Some(ConfigurationPage::General);
-        #[cfg(target_os = "windows")]
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active()
                 && let Some(state) = this.association_state_mut()

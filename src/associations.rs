@@ -1,6 +1,20 @@
 pub(crate) const EXTENSIONS: &[&str] = &[
     "zip", "zipx", "7z", "rar", "tar", "tgz", "gz", "bz2", "tbz", "tbz2", "xz", "txz", "zst",
-    "tzst", "cab", "iso", "xar",
+    "tzst", "cab", "iso", "xar", "jar", "apk", "cbz", "epub", "docx", "xlsx", "pptx", "odt", "ods",
+    "odp", "pages", "numbers", "key", "r00", "r01", "pkg",
+];
+
+/// ZipBox 在 Info.plist 中自行声明的类型。系统按后缀解析时可能给出动态类型或其他应用的声明，
+/// 此时回退到这里声明的标识符。
+#[cfg(target_os = "macos")]
+const DECLARED_TYPES: &[(&str, &str)] = &[
+    ("zipx", "com.zipbox.archive.zipx"),
+    ("zst", "com.zipbox.archive.zstd"),
+    ("tzst", "com.zipbox.archive.tar-zstd"),
+    ("apk", "com.zipbox.archive.apk"),
+    ("cbz", "com.zipbox.archive.cbz"),
+    ("r00", "com.zipbox.archive.rar-volume"),
+    ("r01", "com.zipbox.archive.rar-volume"),
 ];
 
 pub(crate) struct FormatAssociation {
@@ -31,7 +45,6 @@ impl AssociationState {
         }
     }
 
-    #[cfg(target_os = "windows")]
     pub(crate) fn refresh_formats(&mut self) {
         for format in &mut self.formats {
             *format = platform::format_status(format.extension);
@@ -39,14 +52,6 @@ impl AssociationState {
     }
 }
 
-#[cfg(target_os = "windows")]
-pub(crate) fn initialize() {
-    if platform::register(false).is_ok() && !cfg!(debug_assertions) {
-        let _ = platform::auto_associate_once();
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
 pub(crate) fn initialize() {
     let _ = platform::register(false);
 }
@@ -69,7 +74,7 @@ mod platform {
     use objc2_foundation::{NSError, NSString, NSURL};
     use objc2_uniform_type_identifiers::UTType;
 
-    use super::FormatAssociation;
+    use super::{DECLARED_TYPES, FormatAssociation};
 
     #[link(name = "CoreServices", kind = "framework")]
     unsafe extern "C" {
@@ -87,6 +92,41 @@ mod platform {
             .ok_or_else(|| "请运行已打包的 ZipBox.app 后登记文件关联。".to_string())
     }
 
+    fn canonical(path: PathBuf) -> PathBuf {
+        path.canonicalize().unwrap_or(path)
+    }
+
+    fn bundle_handles(content_type: &UTType) -> bool {
+        let Ok(bundle) = bundle_path() else {
+            return false;
+        };
+        let bundle = canonical(bundle);
+        NSWorkspace::sharedWorkspace()
+            .URLsForApplicationsToOpenContentType(content_type)
+            .to_vec()
+            .iter()
+            .filter_map(|url| url.path())
+            .any(|path| canonical(PathBuf::from(path.to_string())) == bundle)
+    }
+
+    // 系统按后缀解析出的类型未必是 ZipBox 声明的类型（可能是动态类型或其他应用的声明），
+    // 因此优先采用 ZipBox 已登记能打开的类型，否则回退到自身声明的标识符。
+    fn with_content_type<T>(extension: &str, f: impl FnOnce(&UTType) -> T) -> Option<T> {
+        let resolved = UTType::typeWithFilenameExtension(&NSString::from_str(extension));
+        if let Some(resolved) = resolved.as_ref()
+            && bundle_handles(resolved)
+        {
+            return Some(f(resolved));
+        }
+        let declared = DECLARED_TYPES
+            .iter()
+            .find(|(candidate, _)| *candidate == extension)
+            .and_then(|(_, identifier)| {
+                UTType::typeWithIdentifier(&NSString::from_str(identifier))
+            });
+        declared.as_deref().or(resolved.as_deref()).map(f)
+    }
+
     pub(super) fn register(_manual: bool) -> Result<(), String> {
         let bundle = bundle_path()?;
         let url =
@@ -100,19 +140,18 @@ mod platform {
     }
 
     pub(super) fn format_status(extension: &'static str) -> FormatAssociation {
-        let handler = UTType::typeWithFilenameExtension(&NSString::from_str(extension))
-            .and_then(|content_type| {
-                NSWorkspace::sharedWorkspace().URLForApplicationToOpenContentType(&content_type)
-            })
-            .and_then(|url| url.path())
-            .map(|path| PathBuf::from(path.to_string()));
+        let handler = with_content_type(extension, |content_type| {
+            NSWorkspace::sharedWorkspace()
+                .URLForApplicationToOpenContentType(content_type)
+                .and_then(|url| url.path())
+                .map(|path| PathBuf::from(path.to_string()))
+        })
+        .flatten();
         let is_default = handler
             .as_ref()
             .zip(bundle_path().ok().as_ref())
             .is_some_and(|(handler, bundle)| {
-                let handler = handler.canonicalize().unwrap_or_else(|_| handler.clone());
-                let bundle = bundle.canonicalize().unwrap_or_else(|_| bundle.clone());
-                handler == bundle
+                canonical(handler.clone()) == canonical(bundle.clone())
             });
         FormatAssociation {
             extension,
@@ -132,26 +171,27 @@ mod platform {
             .to_str()
             .ok_or_else(|| "应用路径无法表示为文本".to_string())?;
         let application_url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path), true);
-        let content_type = UTType::typeWithFilenameExtension(&NSString::from_str(extension))
-            .ok_or_else(|| format!("系统无法识别 .{extension} 文件类型"))?;
-        let (sender, receiver) = oneshot::channel();
-        let sender = Mutex::new(Some(sender));
-        let completion = RcBlock::new(move |error: *mut NSError| {
-            let result = match unsafe { error.as_ref() } {
-                Some(error) => Err(error.localizedDescription().to_string()),
-                None => Ok(()),
-            };
-            if let Some(sender) = sender.lock().expect("association completion").take() {
-                let _ = sender.send(result);
-            }
-        });
-        NSWorkspace::sharedWorkspace()
-            .setDefaultApplicationAtURL_toOpenContentType_completionHandler(
-                &application_url,
-                &content_type,
-                Some(&completion),
-            );
-        Ok(receiver)
+        with_content_type(extension, |content_type| {
+            let (sender, receiver) = oneshot::channel();
+            let sender = Mutex::new(Some(sender));
+            let completion = RcBlock::new(move |error: *mut NSError| {
+                let result = match unsafe { error.as_ref() } {
+                    Some(error) => Err(error.localizedDescription().to_string()),
+                    None => Ok(()),
+                };
+                if let Some(sender) = sender.lock().expect("association completion").take() {
+                    let _ = sender.send(result);
+                }
+            });
+            NSWorkspace::sharedWorkspace()
+                .setDefaultApplicationAtURL_toOpenContentType_completionHandler(
+                    &application_url,
+                    content_type,
+                    Some(&completion),
+                );
+            receiver
+        })
+        .ok_or_else(|| format!("系统无法识别 .{extension} 文件类型"))
     }
 }
 
@@ -179,10 +219,8 @@ mod platform {
     use super::{EXTENSIONS, FormatAssociation};
 
     const PROG_ID: &str = "ZipBox.Archive";
-    const APP_KEY: &str = "Software\\ZipBox";
     const CAPABILITIES: &str = "Software\\ZipBox\\Capabilities";
     const OPEN_COMMAND: &str = "Software\\Classes\\ZipBox.Archive\\shell\\open\\command";
-    const AUTO_ASSOCIATION_MARKER: &str = "AutoAssociationDone";
 
     fn notify_association_changed() {
         unsafe {
@@ -376,33 +414,6 @@ mod platform {
         })
     }
 
-    fn set_all_default_in(root: &RegKey) -> io::Result<()> {
-        let mut changed = false;
-        for extension in EXTENSIONS {
-            if set_class_default(root, extension)? == ClassDefaultChange::Changed {
-                changed = true;
-            }
-        }
-        if changed {
-            notify_association_changed();
-        }
-        Ok(())
-    }
-
-    fn auto_associate_in(root: &RegKey) -> io::Result<()> {
-        let (key, _) = root.create_subkey(APP_KEY)?;
-        if key.get_value::<u32, _>(AUTO_ASSOCIATION_MARKER).unwrap_or(0) == 1 {
-            return Ok(());
-        }
-        set_all_default_in(root)?;
-        key.set_value(AUTO_ASSOCIATION_MARKER, &1u32)?;
-        Ok(())
-    }
-
-    pub(crate) fn auto_associate_once() -> io::Result<()> {
-        auto_associate_in(&RegKey::predef(HKEY_CURRENT_USER))
-    }
-
     pub(crate) fn set_default(extension: &'static str) -> Result<FormatAssociation, String> {
         let root = RegKey::predef(HKEY_CURRENT_USER);
         let change = set_class_default(&root, extension)
@@ -537,51 +548,6 @@ mod platform {
         assert_eq!(zip_changed, ClassDefaultChange::BlockedByUserChoice);
         assert_eq!(rar_changed, ClassDefaultChange::BlockedByUserChoice);
     }
-
-    #[test]
-    fn bulk_association_skips_user_choices() {
-        let user = RegKey::predef(HKEY_CURRENT_USER);
-        let scratch = format!("Software\\ZipBoxBulkTest-{}", std::process::id());
-        let (root, _) = user.create_subkey(&scratch).unwrap();
-        let result = (|| -> io::Result<_> {
-            root.create_subkey(
-                "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.zip\\UserChoice",
-            )?;
-            set_all_default_in(&root)?;
-            set_all_default_in(&root)?;
-            let prog_id: String = root.open_subkey("Software\\Classes\\.7z")?.get_value("")?;
-            let zip_blocked = root.open_subkey("Software\\Classes\\.zip").is_err();
-            Ok((prog_id, zip_blocked))
-        })();
-        drop(root);
-        user.delete_subkey_all(&scratch).unwrap();
-
-        let (prog_id, zip_blocked) = result.unwrap();
-        assert_eq!(prog_id, PROG_ID);
-        assert!(zip_blocked);
-    }
-
-    #[test]
-    fn automatic_association_runs_once() {
-        let user = RegKey::predef(HKEY_CURRENT_USER);
-        let scratch = format!("Software\\ZipBoxAutoTest-{}", std::process::id());
-        let (root, _) = user.create_subkey(&scratch).unwrap();
-        let result = (|| -> io::Result<_> {
-            auto_associate_in(&root)?;
-            auto_associate_in(&root)?;
-            let marker: u32 = root
-                .open_subkey(APP_KEY)?
-                .get_value(AUTO_ASSOCIATION_MARKER)?;
-            let prog_id: String = root.open_subkey("Software\\Classes\\.7z")?.get_value("")?;
-            Ok((marker, prog_id))
-        })();
-        drop(root);
-        user.delete_subkey_all(&scratch).unwrap();
-
-        let (marker, prog_id) = result.unwrap();
-        assert_eq!(marker, 1);
-        assert_eq!(prog_id, PROG_ID);
-    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -617,6 +583,23 @@ mod tests {
             assert!(
                 plist.contains(&format!("<string>{extension}</string>")),
                 "{extension}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn declared_types_are_present_in_the_macos_bundle() {
+        let plist = include_str!("../packaging/Info.plist");
+        for (extension, identifier) in super::DECLARED_TYPES {
+            assert!(EXTENSIONS.contains(extension), "{extension}");
+            assert!(
+                plist.contains(&format!("<string>{extension}</string>")),
+                "{extension}"
+            );
+            assert!(
+                plist.contains(&format!("<string>{identifier}</string>")),
+                "{identifier}"
             );
         }
     }

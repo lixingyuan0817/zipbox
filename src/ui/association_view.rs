@@ -76,7 +76,7 @@ impl ZipBoxApp {
                 div()
                     .text_size(px(TEXT_CAPTION))
                     .text_color(palette.secondary)
-                    .child("首次启动会自动尝试关联。需要 Windows 确认时，请选择 ZipBox 并点击「始终」。"),
+                    .child("点击格式右侧的「设为默认」。需要 Windows 确认时，请选择 ZipBox 并点击「始终」。"),
             )
             .child(
                 h_flex()
