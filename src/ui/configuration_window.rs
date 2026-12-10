@@ -69,7 +69,7 @@ impl ZipBoxApp {
                             .px(px(24.0))
                             .pt(px(20.0))
                             .pb(px(16.0))
-                            .text_size(px(20.0))
+                            .text_size(px(TEXT_TITLE))
                             .font_medium()
                             .child(if general { "通用" } else { "文件关联" }),
                     )

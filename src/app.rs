@@ -70,7 +70,9 @@ pub(crate) enum ArchiveViewMode {
 }
 
 pub(crate) struct ArchiveWindowState {
+    pub(crate) source_path: PathBuf,
     pub(crate) source_name: String,
+    pub(crate) open_error: Option<EngineError>,
     pub(crate) view_mode: ArchiveViewMode,
     pub(crate) hover_preview: bool,
 }
@@ -78,13 +80,25 @@ pub(crate) struct ArchiveWindowState {
 impl ArchiveWindowState {
     fn new(path: &Path, settings: &Settings) -> Self {
         Self {
-            source_name: path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "压缩包".to_string()),
+            source_path: path.to_path_buf(),
+            source_name: Self::display_name(path),
+            open_error: None,
             view_mode: ArchiveViewMode::List,
             hover_preview: settings.archive_hover_preview,
         }
+    }
+
+    fn display_name(path: &Path) -> String {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "压缩包".to_string())
+    }
+
+    fn set_source(&mut self, path: &Path, window: &mut Window) {
+        self.source_path = path.to_path_buf();
+        self.source_name = Self::display_name(path);
+        self.open_error = None;
+        window.set_window_title(&self.source_name);
     }
 }
 
@@ -460,6 +474,13 @@ pub(crate) struct PasswordModal {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExtractError {
+    Destination,
+    PasswordRequired,
+    WrongPassword,
+}
+
 pub(crate) struct ExtractModal {
     pub tab_id: u64,
     pub level_index: usize,
@@ -469,7 +490,7 @@ pub(crate) struct ExtractModal {
     pub selected: Vec<String>,
     pub overwrite: OverwriteMode,
     pub open_after: bool,
-    pub error: Option<String>,
+    pub error: Option<ExtractError>,
 }
 
 pub(crate) struct RenameModal {
@@ -512,6 +533,7 @@ pub(crate) enum MenuKind {
     Row,
     More,
     Sort,
+    Breadcrumbs,
 }
 
 pub(crate) struct MenuState {
@@ -535,6 +557,7 @@ pub(crate) struct ZipBoxApp {
     pub(crate) quicklook_focus: FocusHandle,
     pub(crate) modal_focus: FocusHandle,
     pub(crate) menu_focus: FocusHandle,
+    pub(crate) window_control_focus: [FocusHandle; 3],
     pub(crate) titlebar_drag_armed: bool,
     pub(crate) window_menu_open: bool,
     window_menu_task: Option<Task<()>>,
@@ -620,6 +643,7 @@ impl ZipBoxApp {
             quicklook_focus,
             modal_focus,
             menu_focus,
+            window_control_focus: std::array::from_fn(|_| cx.focus_handle()),
             titlebar_drag_armed: false,
             window_menu_open: false,
             window_menu_task: None,
@@ -780,8 +804,13 @@ impl ZipBoxApp {
                 unsupported.push(path);
             }
         }
-        if supported == 0 && !unsupported.is_empty() {
-            self.show_toast("不支持的文件格式", ToastKind::Warning, cx);
+        if supported == 0
+            && let Some(path) = unsupported.first()
+        {
+            if let Some(state) = &mut self.archive_window {
+                state.set_source(path, window);
+            }
+            self.set_archive_open_error(EngineError::UnsupportedFormat, cx);
             return;
         }
         if !unsupported.is_empty() {
@@ -794,6 +823,37 @@ impl ZipBoxApp {
         self.start_next_open(window, cx);
     }
 
+    fn set_archive_open_error(&mut self, error: EngineError, cx: &mut Context<Self>) {
+        if let Some(state) = &mut self.archive_window {
+            state.open_error = Some(error);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn retry_open_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(state) = &self.archive_window {
+            let path = state.source_path.clone();
+            self.queue_open_paths(vec![path], window, cx);
+        }
+    }
+
+    pub(crate) fn choose_archive(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择要打开的压缩包".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                let _ = cx.update(|window, cx| {
+                    let _ = this.update(cx, |this, cx| this.queue_open_paths(paths, window, cx));
+                });
+            }
+        })
+        .detach();
+    }
+
     fn start_next_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.job.is_some() || self.quicklook.is_some() {
             return;
@@ -801,12 +861,10 @@ impl ZipBoxApp {
         let Some(path) = self.open_queue.pop_front() else {
             return;
         };
-        let title = format!(
-            "正在打开 {}",
-            path.file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "压缩包".to_string())
-        );
+        if let Some(state) = &mut self.archive_window {
+            state.set_source(&path, window);
+        }
+        let title = format!("正在打开 {}", ArchiveWindowState::display_name(&path));
         let path_for_work = path.clone();
         let path_for_done = path.clone();
         self.run_job(
@@ -856,11 +914,8 @@ impl ZipBoxApp {
                         cx,
                     );
                 }
-                Err(EngineError::Cancelled) => {
-                    this.start_next_open(window, cx);
-                }
                 Err(error) => {
-                    this.show_toast(format!("打开失败：{error}"), ToastKind::Error, cx);
+                    this.set_archive_open_error(error, cx);
                     this.start_next_open(window, cx);
                 }
             },
@@ -1055,7 +1110,10 @@ impl ZipBoxApp {
                                 if this.job.as_ref().map(|job| job.id) == Some(job_id) {
                                     this.job = None;
                                 }
-                                if let Err(error) = &result {
+                                if let Err(error) = &result
+                                    && (this.archive_window.is_none()
+                                        || this.active_tab().is_some())
+                                {
                                     match error {
                                         EngineError::Cancelled => {
                                             this.show_toast("操作已取消", ToastKind::Info, cx)
@@ -1753,6 +1811,34 @@ impl ZipBoxApp {
         cx.notify();
     }
 
+    fn watch_modal_input(input: &Entity<InputState>, cx: &mut Context<Self>) {
+        cx.subscribe(input, |this, input, event: &InputEvent, cx| {
+            if !matches!(event, InputEvent::Change) {
+                return;
+            }
+            match &mut this.modal {
+                Some(Modal::Password(modal)) if modal.input == input => modal.error = None,
+                Some(Modal::Rename(modal)) if modal.input == input => modal.error = None,
+                Some(Modal::Extract(modal)) if modal.dest == input => {
+                    if modal.error == Some(ExtractError::Destination) {
+                        modal.error = None;
+                    }
+                }
+                Some(Modal::Extract(modal)) if modal.password.as_ref() == Some(&input) => {
+                    if matches!(
+                        modal.error,
+                        Some(ExtractError::PasswordRequired | ExtractError::WrongPassword)
+                    ) {
+                        modal.error = None;
+                    }
+                }
+                _ => return,
+            }
+            cx.notify();
+        })
+        .detach();
+    }
+
     pub fn show_password_modal(
         &mut self,
         purpose: PasswordPurpose,
@@ -1761,6 +1847,7 @@ impl ZipBoxApp {
         cx: &mut Context<Self>,
     ) {
         let input = new_input(cx, window, "输入密码", "", true);
+        Self::watch_modal_input(&input, cx);
         let handle = input.read(cx).focus_handle(cx);
         self.modal = Some(Modal::Password(PasswordModal {
             purpose,
@@ -1782,6 +1869,7 @@ impl ZipBoxApp {
         );
         self.modal = None;
         if was_open_password {
+            self.set_archive_open_error(EngineError::PasswordRequired, cx);
             self.start_next_open(window, cx);
         }
         if self.quicklook.is_some() {
@@ -1944,19 +2032,17 @@ impl ZipBoxApp {
                 }
                 Err(EngineError::PasswordRequired | EngineError::WrongPassword) => {
                     this.show_password_modal(
-                        PasswordPurpose::OpenPath {
-                            path: path_done.clone(),
-                        },
-                        "密码不正确，请重新输入",
+                        PasswordPurpose::OpenPath { path: path_done },
+                        "此压缩包已加密。",
                         window,
                         cx,
                     );
-                }
-                Err(EngineError::Cancelled) => {
-                    this.start_next_open(window, cx);
+                    if let Some(Modal::Password(modal)) = &mut this.modal {
+                        modal.error = Some("密码不正确，请重新输入。".to_owned());
+                    }
                 }
                 Err(error) => {
-                    this.show_toast(format!("打开失败：{error}"), ToastKind::Error, cx);
+                    this.set_archive_open_error(error, cx);
                     this.start_next_open(window, cx);
                 }
             },
@@ -2423,6 +2509,10 @@ impl ZipBoxApp {
         } else {
             None
         };
+        Self::watch_modal_input(&dest, cx);
+        if let Some(input) = &password {
+            Self::watch_modal_input(input, cx);
+        }
         self.modal = Some(Modal::Extract(ExtractModal {
             tab_id,
             level_index,
@@ -2430,7 +2520,7 @@ impl ZipBoxApp {
             password,
             scope_selected,
             selected,
-            overwrite: OverwriteMode::Overwrite,
+            overwrite: OverwriteMode::Rename,
             open_after: false,
             error: None,
         }));
@@ -2484,9 +2574,11 @@ impl ZipBoxApp {
             return;
         };
         let dest_text = modal.dest.read(cx).value().trim().to_string();
-        if dest_text.is_empty() {
+        let dest = PathBuf::from(&dest_text);
+        if dest_text.is_empty() || dest.is_file() {
+            modal.dest.read(cx).focus_handle(cx).focus(window, cx);
             if let Some(Modal::Extract(modal)) = &mut self.modal {
-                modal.error = Some("请选择解压位置".to_string());
+                modal.error = Some(ExtractError::Destination);
             }
             cx.notify();
             return;
@@ -2516,15 +2608,17 @@ impl ZipBoxApp {
         let archive = level.archive.clone();
         let password = password.or_else(|| level.password.clone());
         if archive.encrypted && password.is_none() {
+            if let Some(input) = &modal.password {
+                input.read(cx).focus_handle(cx).focus(window, cx);
+            }
             if let Some(Modal::Extract(modal)) = &mut self.modal {
-                modal.error = Some("此压缩包需要密码".to_string());
+                modal.error = Some(ExtractError::PasswordRequired);
             }
             cx.notify();
             return;
         }
-        let dest = PathBuf::from(dest_text);
         let selection = if scope_selected { Some(selected) } else { None };
-        self.modal = None;
+        let extract_form = self.modal.take();
         if self.quicklook.is_some() {
             self.focus_quick_look(window, cx);
         }
@@ -2550,7 +2644,7 @@ impl ZipBoxApp {
                     &cancel,
                 )
             },
-            move |this, result, _window, cx| match result {
+            move |this, result, window, cx| match result {
                 Ok(report) => {
                     if let Some(password) = &password_for_done
                         && let Some(tab) = this.tab_by_id_mut(tab_id)
@@ -2574,7 +2668,22 @@ impl ZipBoxApp {
                     {
                         level.password = None;
                     }
-                    this.show_toast("密码不正确，请重试", ToastKind::Error, cx);
+                    if this.modal.is_none()
+                        && let Some(Modal::Extract(mut form)) = extract_form
+                    {
+                        let input = form.password.get_or_insert_with(|| {
+                            let input = new_input(cx, window, "压缩包密码", "", true);
+                            Self::watch_modal_input(&input, cx);
+                            input
+                        });
+                        input.update(cx, |state, cx| state.set_value("", window, cx));
+                        let focus = input.read(cx).focus_handle(cx);
+                        form.error = Some(ExtractError::WrongPassword);
+                        this.modal = Some(Modal::Extract(form));
+                        focus.focus(window, cx);
+                    } else {
+                        this.show_toast("密码不正确，请重试", ToastKind::Error, cx);
+                    }
                 }
                 Err(error) => this.show_toast(format!("解压失败：{error}"), ToastKind::Error, cx),
             },
@@ -2815,6 +2924,7 @@ impl ZipBoxApp {
         let name = entry.name().to_string();
         let is_dir = entry.is_dir;
         let input = new_input(cx, window, "新名称", &name, false);
+        Self::watch_modal_input(&input, cx);
         let handle = input.read(cx).focus_handle(cx);
         self.modal = Some(Modal::Rename(RenameModal {
             tab_id,
@@ -3231,7 +3341,7 @@ impl ZipBoxApp {
         self.present_menu(MenuKind::Sort, pos, None, window, cx);
     }
 
-    fn present_menu(
+    pub(crate) fn present_menu(
         &mut self,
         kind: MenuKind,
         pos: Point<Pixels>,

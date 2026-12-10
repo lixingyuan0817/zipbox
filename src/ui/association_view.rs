@@ -37,7 +37,7 @@ impl ZipBoxApp {
                                 .text_color(if registered {
                                     palette.success
                                 } else {
-                                    palette.warning
+                                    palette.warning_text
                                 }),
                             )
                             .child(div().font_medium().child(if registered {
@@ -53,11 +53,7 @@ impl ZipBoxApp {
                                 Button::new("association-register")
                                     .ghost()
                                     .small()
-                                    .label(if registered {
-                                        "刷新"
-                                    } else {
-                                        "登记格式"
-                                    })
+                                    .label(if registered { "刷新" } else { "登记格式" })
                                     .disabled(pending)
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.repair_associations(cx)),
@@ -69,7 +65,7 @@ impl ZipBoxApp {
             .when_some(state.registration.as_ref().err(), |this, error| {
                 this.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(TEXT_CAPTION))
                         .text_color(palette.secondary)
                         .child(error.clone()),
                 )
@@ -78,7 +74,7 @@ impl ZipBoxApp {
         let registration = registration.when(registered, |this| {
             this.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(TEXT_CAPTION))
                     .text_color(palette.secondary)
                     .child("首次启动会自动尝试关联。需要 Windows 确认时，请选择 ZipBox 并点击「始终」。"),
             )
@@ -103,7 +99,7 @@ impl ZipBoxApp {
                     .role(Role::Status)
                     .gap(px(8.0))
                     .items_start()
-                    .text_size(px(12.0))
+                    .text_size(px(TEXT_CAPTION))
                     .text_color(palette.secondary)
                     .child(
                         Icon::new(AppIcon::CircleAlert)
@@ -119,7 +115,7 @@ impl ZipBoxApp {
                     .items_center()
                     .h(px(24.0))
                     .gap(px(8.0))
-                    .text_size(px(12.0))
+                    .text_size(px(TEXT_CAPTION))
                     .text_color(palette.secondary)
                     .child(div().w(px(72.0)).child("后缀"))
                     .child(div().flex_1().child("当前默认应用")),
@@ -151,7 +147,7 @@ impl ZipBoxApp {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(12.0))
+                            .text_size(px(TEXT_CAPTION))
                             .text_color(palette.secondary)
                             .tooltip({
                                 let application = application.clone();
@@ -175,7 +171,7 @@ impl ZipBoxApp {
                             .items_center()
                             .when(format.is_default, |this| {
                                 this.gap(px(4.0))
-                                    .text_size(px(12.0))
+                                    .text_size(px(TEXT_CAPTION))
                                     .text_color(palette.secondary)
                                     .child(
                                         Icon::new(AppIcon::Check)

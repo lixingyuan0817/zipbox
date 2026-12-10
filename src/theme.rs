@@ -9,6 +9,14 @@ pub(crate) const RADIUS_CONTROL: f32 = 8.0;
 pub(crate) const RADIUS_INNER: f32 = 8.0;
 pub(crate) const RADIUS_POPOVER: f32 = 10.0;
 pub(crate) const RADIUS_SURFACE: f32 = 12.0;
+pub(crate) const TEXT_CAPTION: f32 = 12.0;
+pub(crate) const LEADING_CAPTION: f32 = 17.0;
+pub(crate) const TEXT_BODY: f32 = 13.0;
+pub(crate) const TEXT_TITLE: f32 = 20.0;
+
+pub(crate) fn morph_spring() -> Spring {
+    Spring::new(Duration::from_millis(420)).with_damping(1.0)
+}
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -38,8 +46,10 @@ pub struct Palette {
     pub selected: Hsla,
     pub selected_hover: Hsla,
     pub danger: Hsla,
+    pub error_text: Hsla,
     pub success: Hsla,
     pub warning: Hsla,
+    pub warning_text: Hsla,
     pub info: Hsla,
     pub overlay: Hsla,
     pub preview_scrim: Hsla,
@@ -68,30 +78,32 @@ impl SystemColors {
 impl Palette {
     pub fn new(dark: bool) -> Self {
         let system = SystemColors::new(dark);
-        let background = color(if dark { 0x1B1C1F } else { 0xFFFFFF }, 1.0);
-        let chrome = color(if dark { 0x222328 } else { 0xF4F5F7 }, 1.0);
-        let floating = color(if dark { 0x282A30 } else { 0xFFFFFF }, 1.0);
-        let foreground = color(if dark { 0xF5F5F7 } else { 0x1C1E23 }, 1.0);
-        let muted = color(if dark { 0xFFFFFF } else { 0x182338 }, 0.06);
-        let border = color(if dark { 0xFFFFFF } else { 0x182338 }, 0.16);
-        let separator = color(if dark { 0xFFFFFF } else { 0x182338 }, 0.10);
-        let selection_indicator = color(if dark { 0x86BEFF } else { 0x005BBF }, 1.0);
+        let background = color(if dark { 0x1C1C1E } else { 0xF8F8FA }, 1.0);
+        let panel = color(if dark { 0x1C1C1E } else { 0xFFFFFF }, 1.0);
+        let chrome = color(if dark { 0x242426 } else { 0xF2F2F7 }, 1.0);
+        let floating = color(if dark { 0x2C2C2E } else { 0xFFFFFF }, 1.0);
+        let foreground = color(if dark { 0xF5F5F7 } else { 0x1D1D1F }, 1.0);
+        let neutral = if dark { 0xFFFFFF } else { 0x1D1D1F };
+        let muted = color(neutral, if dark { 0.08 } else { 0.05 });
+        let border = color(neutral, if dark { 0.22 } else { 0.18 });
+        let separator = color(neutral, 0.11);
+        let selection_indicator = color(if dark { 0x9BCBFF } else { 0x0057B8 }, 1.0);
         Self {
             dark,
             text: foreground,
-            secondary: color(if dark { 0xC6C8D0 } else { 0x4A5060 }, 1.0),
-            tertiary: color(if dark { 0xA2A6B0 } else { 0x626877 }, 1.0),
+            secondary: color(if dark { 0xD1D1D6 } else { 0x48484A }, 1.0),
+            tertiary: color(if dark { 0xAEAEB2 } else { 0x636366 }, 1.0),
             accent: foreground,
-            accent_soft_strong: color(if dark { 0xFFFFFF } else { 0x182338 }, 0.12),
-            control: color(if dark { 0x1668D6 } else { 0x0666CB }, 1.0),
-            control_hover: color(if dark { 0x2070DC } else { 0x005BBC }, 1.0),
-            control_active: color(if dark { 0x095ABD } else { 0x004EAA }, 1.0),
+            accent_soft_strong: color(neutral, 0.12),
+            control: color(if dark { 0x1768D3 } else { 0x0064D2 }, 1.0),
+            control_hover: color(if dark { 0x1D70DC } else { 0x0059BE }, 1.0),
+            control_active: color(if dark { 0x0E59BA } else { 0x004DAB }, 1.0),
             control_foreground: color(0xFFFFFF, 1.0),
-            control_track: color(if dark { 0x535560 } else { 0xCED1D9 }, 1.0),
+            control_track: color(if dark { 0x7A7A80 } else { 0x85858B }, 1.0),
             selection_indicator,
             background,
             sidebar: chrome,
-            panel: background,
+            panel,
             card: floating,
             popover: floating,
             dialog: floating,
@@ -103,8 +115,10 @@ impl Palette {
             selected: selection_indicator.opacity(if dark { 0.18 } else { 0.10 }),
             selected_hover: selection_indicator.opacity(if dark { 0.25 } else { 0.16 }),
             danger: system.red,
+            error_text: color(if dark { 0xFF8A89 } else { 0xAB242C }, 1.0),
             success: system.green,
             warning: system.yellow,
+            warning_text: color(if dark { 0xFFD60A } else { 0x825D00 }, 1.0),
             info: system.blue,
             overlay: color(0x000000, if dark { 0.42 } else { 0.12 }),
             preview_scrim: color(0x000000, if dark { 0.48 } else { 0.14 }),
@@ -125,13 +139,13 @@ pub fn apply(cx: &mut App, dark: bool) {
     );
     let palette = Palette::new(dark);
     Theme::update(cx, |theme| {
-        theme.font_size = px(13.0);
+        theme.font_size = px(TEXT_BODY);
         theme.radius = px(RADIUS_CONTROL);
         theme.radius_lg = px(RADIUS_SURFACE);
         theme.window_radius = px(RADIUS_INNER);
         theme.shadow = false;
-        theme.motion.spring_control = Spring::new(Duration::from_millis(200)).with_damping(1.0);
-        theme.motion.spring_move = Spring::new(Duration::from_millis(300))
+        theme.motion.spring_control = Spring::new(Duration::from_millis(260)).with_damping(1.0);
+        theme.motion.spring_move = Spring::new(Duration::from_millis(400))
             .with_damping(1.0)
             .with_epsilon(0.1);
         theme.colors.background = palette.background;
@@ -151,7 +165,7 @@ pub fn apply(cx: &mut App, dark: bool) {
         theme.colors.accent = palette.hover;
         theme.colors.accent_foreground = palette.text;
         theme.colors.selection = palette.selected_hover;
-        theme.colors.ring = palette.selection_indicator.opacity(0.65);
+        theme.colors.ring = palette.selection_indicator.opacity(0.82);
         theme.colors.danger = palette.danger;
         theme.colors.success = palette.success;
         theme.colors.warning = palette.warning;
