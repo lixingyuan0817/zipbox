@@ -405,13 +405,17 @@ pub(super) fn choice_group<T: Copy + PartialEq + 'static, L: Into<SharedString>>
         .position(|(_, value, _)| *value == current)
         .unwrap_or(0);
     let width = px(segment_width);
+    let height = px(28.0);
+    let inset = px(3.0);
+    let radius = height / 2.0;
     let offset = spring(
         (id, "selection"),
         width * selected as f32,
         morph_spring(),
         window,
         cx,
-    );
+    )
+    .clamp(Pixels::ZERO, width * count.saturating_sub(1) as f32);
     let on_change = Rc::new(on_change);
     RadioGroup::new(id)
         .axis(Axis::Horizontal)
@@ -420,18 +424,18 @@ pub(super) fn choice_group<T: Copy + PartialEq + 'static, L: Into<SharedString>>
         .items_center()
         .relative()
         .flex_shrink_0()
-        .w(width * count as f32 + px(6.0))
-        .p(px(3.0))
-        .rounded_full()
+        .w(width * count as f32 + inset * 2.0)
+        .p(inset)
+        .rounded(radius + inset)
         .bg(palette.hover)
         .child(
             div()
                 .absolute()
-                .top(px(3.0))
-                .left(px(3.0) + offset)
+                .top(inset)
+                .left(inset + offset)
                 .w(width)
-                .h(px(28.0))
-                .rounded(px(RADIUS_CONTROL))
+                .h(height)
+                .rounded(radius)
                 .bg(palette.popover)
                 .border_1()
                 .border_color(palette.separator),
@@ -449,12 +453,12 @@ pub(super) fn choice_group<T: Copy + PartialEq + 'static, L: Into<SharedString>>
                         .set_position(index + 1, count)
                         .accessibility_label(label.clone())
                         .w(width)
-                        .h(px(28.0))
+                        .h(height)
                         .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(RADIUS_CONTROL))
+                        .rounded(radius)
                         .border_1()
                         .border_color(transparent_black())
                         .text_size(px(12.0))
@@ -481,6 +485,7 @@ pub(super) fn toggle_row(
     title: &str,
     description: &str,
     enabled: bool,
+    disabled: bool,
     palette: Palette,
     on_change: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -514,6 +519,7 @@ pub(super) fn toggle_row(
             Switch::new(id)
                 .flex_shrink_0()
                 .checked(enabled)
+                .disabled(disabled)
                 .accessibility_label(format!("{title}，{description}"))
                 .on_change(on_change),
         )

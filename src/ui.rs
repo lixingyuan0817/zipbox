@@ -2477,6 +2477,7 @@ impl ZipBoxApp {
                 "完成后打开文件夹",
                 "解压完成后显示所在文件夹",
                 modal.open_after,
+                false,
                 palette,
                 cx.listener(|this, enabled: &bool, _window, cx| {
                     if let Some(Modal::Extract(modal)) = &mut this.modal {
@@ -2750,6 +2751,7 @@ impl ZipBoxApp {
             "默认悬浮预览",
             "新打开的压缩包窗口使用此默认值",
             self.hover_preview_enabled(),
+            false,
             palette,
             cx.listener(|this, enabled: &bool, _window, cx| {
                 this.set_hover_preview(*enabled, cx);

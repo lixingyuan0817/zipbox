@@ -15,7 +15,9 @@ use gpui_kit::*;
 #[cfg(target_os = "windows")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use crate::associations::{self, AssociationState};
+use crate::associations::{self, AssociationState, ShellExtraction};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::associations::{ShellMenuLocation, ShellMenuState};
 use crate::engine::{
     self, ArchiveFormat, EngineError, EngineResult, OpenedArchive, OverwriteMode, PreviewPayload,
     ProgressUpdate, ZipEdits,
@@ -73,6 +75,7 @@ pub(crate) struct ArchiveWindowState {
     pub(crate) source_path: PathBuf,
     pub(crate) source_name: String,
     pub(crate) open_error: Option<EngineError>,
+    pending_extraction: Option<ShellExtraction>,
     pub(crate) view_mode: ArchiveViewMode,
     pub(crate) hover_preview: bool,
 }
@@ -83,6 +86,7 @@ impl ArchiveWindowState {
             source_path: path.to_path_buf(),
             source_name: Self::display_name(path),
             open_error: None,
+            pending_extraction: None,
             view_mode: ArchiveViewMode::List,
             hover_preview: settings.archive_hover_preview,
         }
@@ -95,6 +99,9 @@ impl ArchiveWindowState {
     }
 
     fn set_source(&mut self, path: &Path, window: &mut Window) {
+        if self.source_path != path {
+            self.pending_extraction = None;
+        }
         self.source_path = path.to_path_buf();
         self.source_name = Self::display_name(path);
         self.open_error = None;
@@ -517,6 +524,8 @@ pub(crate) struct ConfirmModal {
 pub(crate) enum ConfigurationPage {
     General,
     Associations(AssociationState),
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    ShellMenu(ShellMenuState),
 }
 
 impl Global for Settings {}
@@ -550,6 +559,8 @@ pub(crate) struct ZipBoxApp {
     pub(crate) settings: Settings,
     pub(crate) archive_window: Option<ArchiveWindowState>,
     pub(crate) configuration: Option<ConfigurationPage>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(crate) shell_menu_busy: bool,
     pub(crate) palette: Palette,
     pub(crate) system_dark: bool,
     _appearance_subscription: Subscription,
@@ -637,6 +648,8 @@ impl ZipBoxApp {
             settings,
             archive_window: None,
             configuration: None,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            shell_menu_busy: false,
             palette,
             system_dark,
             _appearance_subscription: appearance_subscription,
@@ -673,9 +686,15 @@ impl ZipBoxApp {
         }
     }
 
-    pub fn new_archive_window(path: &Path, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new_archive_window(
+        path: &Path,
+        extraction: Option<ShellExtraction>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut app = Self::new(window, cx);
-        let state = ArchiveWindowState::new(path, &app.settings);
+        let mut state = ArchiveWindowState::new(path, &app.settings);
+        state.pending_extraction = extraction;
         window.set_window_title(&state.source_name);
         app.archive_window = Some(state);
         cx.observe_window_activation(window, |this, window, cx| {
@@ -694,13 +713,19 @@ impl ZipBoxApp {
         let mut app = Self::new(window, cx);
         app.configuration = Some(ConfigurationPage::General);
         cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active()
-                && let Some(state) = this.association_state_mut()
-            {
-                state.refresh_formats();
-                state.error = None;
-                cx.notify();
+            if !window.is_window_active() {
+                return;
             }
+            match &mut this.configuration {
+                Some(ConfigurationPage::Associations(state)) => {
+                    state.refresh_formats();
+                    state.error = None;
+                }
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                Some(ConfigurationPage::ShellMenu(state)) => *state = ShellMenuState::load(),
+                _ => return,
+            }
+            cx.notify();
         })
         .detach();
         app
@@ -896,7 +921,7 @@ impl ZipBoxApp {
                     } else {
                         this.add_tab(archive, None, window, cx);
                     }
-                    this.start_next_open(window, cx);
+                    this.continue_after_open(window, cx);
                 }
                 Err(EngineError::PasswordRequired | EngineError::WrongPassword) => {
                     this.show_password_modal(
@@ -920,6 +945,19 @@ impl ZipBoxApp {
                 }
             },
         );
+    }
+
+    fn continue_after_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(action) = self
+            .archive_window
+            .as_mut()
+            .and_then(|state| state.pending_extraction.take())
+            && let Some(tab_id) = self.active_tab().map(|tab| tab.id)
+        {
+            self.open_extract_dialog_at(tab_id, None, action, window, cx);
+        } else {
+            self.start_next_open(window, cx);
+        }
     }
 
     pub(crate) fn add_tab(
@@ -2028,7 +2066,7 @@ impl ZipBoxApp {
             move |this, result, window, cx| match result {
                 Ok(archive) => {
                     this.add_tab(archive, Some(password_done), window, cx);
-                    this.start_next_open(window, cx);
+                    this.continue_after_open(window, cx);
                 }
                 Err(EngineError::PasswordRequired | EngineError::WrongPassword) => {
                     this.show_password_modal(
@@ -2483,6 +2521,23 @@ impl ZipBoxApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_extract_dialog_at(
+            tab_id,
+            selected_override,
+            ShellExtraction::InFolder,
+            window,
+            cx,
+        );
+    }
+
+    fn open_extract_dialog_at(
+        &mut self,
+        tab_id: u64,
+        selected_override: Option<Vec<String>>,
+        action: ShellExtraction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.tab_by_id(tab_id) else {
             return;
         };
@@ -2495,8 +2550,14 @@ impl ZipBoxApp {
             .first()
             .map(|level| level.archive.display_path.clone())
             .unwrap_or_else(|| archive.display_path.clone());
-        let parent = base_path.parent().unwrap_or_else(|| Path::new("."));
-        let dest_value = unique_dir(&parent.join(archive_stem(&base_path)));
+        let parent = base_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dest_value = match action {
+            ShellExtraction::Here => parent.to_path_buf(),
+            ShellExtraction::InFolder => unique_dir(&parent.join(archive_stem(&base_path))),
+        };
         let dest = new_input(cx, window, "解压到", &dest_value.to_string_lossy(), false);
         let password = if archive.encrypted {
             Some(new_input(
@@ -3098,6 +3159,50 @@ impl ZipBoxApp {
         *state = AssociationState::load();
         state.error = result.err();
         cx.notify();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(crate) fn open_shell_menu(&mut self, cx: &mut Context<Self>) {
+        if self.configuration.is_some() {
+            self.configuration = Some(ConfigurationPage::ShellMenu(ShellMenuState::load()));
+            cx.notify();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(crate) fn set_shell_extraction(
+        &mut self,
+        location: ShellMenuLocation,
+        action: ShellExtraction,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shell_menu_busy {
+            return;
+        }
+        let Some(ConfigurationPage::ShellMenu(state)) = &mut self.configuration else {
+            return;
+        };
+        self.shell_menu_busy = true;
+        state.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            #[cfg(target_os = "macos")]
+            let result =
+                associations::set_context_menu(location, action, enabled, cx.background_executor())
+                    .await;
+            #[cfg(target_os = "windows")]
+            let result = associations::set_context_menu(location, action, enabled);
+            let _ = this.update(cx, |this, cx| {
+                this.shell_menu_busy = false;
+                if let Some(ConfigurationPage::ShellMenu(state)) = &mut this.configuration {
+                    *state = ShellMenuState::load();
+                    state.error = result.err();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     #[cfg(target_os = "macos")]

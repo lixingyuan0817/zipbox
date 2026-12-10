@@ -39,17 +39,32 @@ use app::{
     OpenSelection, QuickLookAction, QuitZipBox, SaveQuickLook, SelectAllFiles, SettingsAction,
     ZipBoxApp,
 };
+use associations::ShellExtraction;
 use settings::AppearanceMode;
 
 struct ConfigurationWindowHandle(AnyWindowHandle);
 impl Global for ConfigurationWindowHandle {}
 
 fn main() {
-    let initial_paths: Vec<PathBuf> = std::env::args_os()
-        .skip(1)
+    let mut arguments = std::env::args_os().skip(1).peekable();
+    let extraction = arguments
+        .peek()
+        .and_then(|arg| arg.to_str())
+        .and_then(ShellExtraction::from_flag);
+    if extraction.is_some() {
+        arguments.next();
+    }
+    let initial_paths: Vec<PathBuf> = arguments
         .map(PathBuf::from)
-        .filter(|path| path.is_file())
+        .filter(|path| match extraction {
+            Some(_) => ShellExtraction::supports(path),
+            None => path.is_file(),
+        })
         .collect();
+    if extraction.is_some() && initial_paths.is_empty() {
+        eprintln!("请选择一个支持的压缩包。");
+        return;
+    }
     let settings = settings::Settings::initialize();
     let appearance = settings.appearance;
 
@@ -109,7 +124,7 @@ fn main() {
         if initial_paths.is_empty() {
             open_configuration_window(cx);
         } else {
-            open_archive_window(initial_paths, cx);
+            open_archive_windows(initial_paths, extraction, cx);
         }
         cx.activate(true);
     });
@@ -147,6 +162,10 @@ pub(crate) fn open_configuration_window(cx: &mut App) {
 }
 
 pub(crate) fn open_archive_window(paths: Vec<PathBuf>, cx: &mut App) {
+    open_archive_windows(paths, None, cx);
+}
+
+fn open_archive_windows(paths: Vec<PathBuf>, extraction: Option<ShellExtraction>, cx: &mut App) {
     for path in paths {
         #[allow(unused_mut)]
         let mut options = WindowOptions {
@@ -166,7 +185,7 @@ pub(crate) fn open_archive_window(paths: Vec<PathBuf>, cx: &mut App) {
             options.window_decorations = Some(WindowDecorations::Client);
         }
         gpui_kit::open_window(options, cx, move |window, cx| {
-            let view = cx.new(|cx| ZipBoxApp::new_archive_window(&path, window, cx));
+            let view = cx.new(|cx| ZipBoxApp::new_archive_window(&path, extraction, window, cx));
             view.update(cx, |this, cx| this.queue_open_paths(vec![path], window, cx));
             #[cfg(target_os = "macos")]
             window.defer(cx, show_archive_window_animated);

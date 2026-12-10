@@ -36,8 +36,9 @@ url = "2"
 block2 = "0.6"
 core-foundation = "0.10"
 futures-channel = "0.3"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSAnimation", "NSAnimationContext", "NSView", "NSWindow", "NSWorkspace", "block2", "objc2-uniform-type-identifiers"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSError"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSAnimation", "NSAnimationContext", "NSApplication", "NSView", "NSWindow", "NSWorkspace", "block2", "objc2-uniform-type-identifiers"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL", "NSError", "NSSet"] }
 objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTType"] }
 raw-window-handle = "0.6"
 

@@ -1,5 +1,108 @@
+use std::path::Path;
+
 pub(crate) const EXTENSIONS: &[&str] =
     &["zip", "7z", "rar", "tar", "tgz", "gz", "bz2", "xz", "zst"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShellExtraction {
+    Here,
+    InFolder,
+}
+
+impl ShellExtraction {
+    const HERE_FLAG: &str = "--extract-here";
+    const FOLDER_FLAG: &str = "--extract-to-folder";
+
+    pub(crate) fn from_flag(flag: &str) -> Option<Self> {
+        match flag {
+            Self::HERE_FLAG => Some(Self::Here),
+            Self::FOLDER_FLAG => Some(Self::InFolder),
+            _ => None,
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(crate) const ALL: [Self; 2] = [Self::Here, Self::InFolder];
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Here => "解压到此处",
+            Self::InFolder => "解压到同名文件夹",
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Here => Self::HERE_FLAG,
+            Self::InFolder => Self::FOLDER_FLAG,
+        }
+    }
+
+    pub(crate) fn supports(path: &Path) -> bool {
+        path.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    EXTENSIONS
+                        .iter()
+                        .any(|supported| supported.eq_ignore_ascii_case(ext))
+                })
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShellMenuLocation {
+    #[cfg(target_os = "macos")]
+    QuickActions,
+    #[cfg(target_os = "macos")]
+    Services,
+    #[cfg(target_os = "windows")]
+    Explorer,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl ShellMenuLocation {
+    pub(crate) const ALL: &'static [Self] = &[
+        #[cfg(target_os = "macos")]
+        Self::QuickActions,
+        #[cfg(target_os = "macos")]
+        Self::Services,
+        #[cfg(target_os = "windows")]
+        Self::Explorer,
+    ];
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) struct ShellMenuState {
+    enabled: Vec<(ShellMenuLocation, ShellExtraction)>,
+    pub error: Option<String>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl ShellMenuState {
+    pub(crate) fn load() -> Self {
+        let mut enabled = Vec::new();
+        for &location in ShellMenuLocation::ALL {
+            for action in ShellExtraction::ALL {
+                if platform::context_menu_present(location, action) {
+                    enabled.push((location, action));
+                }
+            }
+        }
+        Self {
+            enabled,
+            error: None,
+        }
+    }
+
+    pub(crate) fn enabled(&self, location: ShellMenuLocation, action: ShellExtraction) -> bool {
+        self.enabled.contains(&(location, action))
+    }
+}
 
 /// ZipBox 在 Info.plist 中自行声明的类型。系统按后缀解析时可能给出动态类型或其他应用的声明，
 /// 此时回退到这里声明的标识符。
@@ -47,6 +150,8 @@ pub(crate) fn register() -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 pub(crate) use platform::request_default;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) use platform::set_context_menu;
 #[cfg(target_os = "windows")]
 pub(crate) use platform::{open_default_apps, open_with_dialog, set_default};
 
@@ -54,16 +159,24 @@ pub(crate) use platform::{open_default_apps, open_with_dialog, set_default};
 mod platform {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use std::{fs, io};
 
     use block2::RcBlock;
     use core_foundation::base::TCFType;
+    use core_foundation::bundle::CFBundle;
+    use core_foundation::string::CFString;
     use core_foundation::url::{CFURL, CFURLRef};
     use futures_channel::oneshot;
-    use objc2_app_kit::NSWorkspace;
-    use objc2_foundation::{NSError, NSString, NSURL};
+    use gpui_kit::BackgroundExecutor;
+    use objc2::{msg_send, rc::Retained, runtime::AnyObject, sel};
+    use objc2_app_kit::{NSUpdateDynamicServices, NSWorkspace};
+    use objc2_foundation::{NSArray, NSError, NSSet, NSString, NSURL};
     use objc2_uniform_type_identifiers::UTType;
 
-    use super::{DECLARED_TYPES, EXTENSIONS, FormatAssociation};
+    use super::{
+        DECLARED_TYPES, EXTENSIONS, FormatAssociation, ShellExtraction, ShellMenuLocation,
+    };
 
     #[link(name = "CoreServices", kind = "framework")]
     unsafe extern "C" {
@@ -79,6 +192,352 @@ mod platform {
             })
             .map(Path::to_path_buf)
             .ok_or_else(|| "请运行已打包的 ZipBox.app 后登记文件关联。".to_string())
+    }
+
+    fn workflow_name(location: ShellMenuLocation, action: ShellExtraction) -> String {
+        let prefix = match location {
+            ShellMenuLocation::QuickActions => "ZipBox 快速操作",
+            ShellMenuLocation::Services => "ZipBox",
+        };
+        format!("{prefix} {}", action.label())
+    }
+
+    fn workflow_path(
+        services: &Path,
+        location: ShellMenuLocation,
+        action: ShellExtraction,
+    ) -> PathBuf {
+        services.join(format!("{}.workflow", workflow_name(location, action)))
+    }
+
+    fn workflow_owner(location: ShellMenuLocation, action: ShellExtraction) -> String {
+        match location {
+            ShellMenuLocation::QuickActions => {
+                format!("com.zipbox.app:quick-action:{}", action.flag())
+            }
+            ShellMenuLocation::Services => format!("com.zipbox.app:{}", action.flag()),
+        }
+    }
+
+    fn owns_workflow(path: &Path, location: ShellMenuLocation, action: ShellExtraction) -> bool {
+        path.symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_dir())
+            && fs::read_to_string(path.join("Contents/ZipBoxOwner"))
+                .is_ok_and(|owner| owner == workflow_owner(location, action))
+    }
+
+    pub(super) fn context_menu_present(
+        location: ShellMenuLocation,
+        action: ShellExtraction,
+    ) -> bool {
+        dirs::home_dir().is_some_and(|home| {
+            let services = home.join("Library/Services");
+            owns_workflow(
+                &workflow_path(&services, location, action),
+                location,
+                action,
+            )
+        })
+    }
+
+    fn workflow_info(location: ShellMenuLocation, action: ShellExtraction) -> String {
+        let icon = match location {
+            ShellMenuLocation::QuickActions => {
+                "<key>NSIconName</key><string>NSActionTemplate</string>"
+            }
+            ShellMenuLocation::Services => "",
+        };
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSServices</key>
+    <array><dict>
+        <key>NSMenuItem</key><dict><key>default</key><string>{name}</string></dict>
+        {icon}
+        <key>NSMessage</key><string>runWorkflowAsService</string>
+        <key>NSRequiredContext</key>
+        <dict><key>NSApplicationIdentifier</key><string>com.apple.finder</string></dict>
+        <key>NSSendFileTypes</key><array>
+            <string>public.zip-archive</string>
+            <string>org.7-zip.7-zip-archive</string>
+            <string>com.rarlab.rar-archive</string>
+            <string>public.tar-archive</string>
+            <string>org.gnu.gnu-zip-tar-archive</string>
+            <string>org.gnu.gnu-zip-archive</string>
+            <string>public.bzip2-archive</string>
+            <string>org.tukaani.xz-archive</string>
+            <string>com.zipbox.archive.zstd</string>
+        </array>
+    </dict></array>
+</dict>
+</plist>
+"#,
+            name = workflow_name(location, action),
+        )
+    }
+
+    fn write_workflow(
+        path: &Path,
+        bundle: &str,
+        location: ShellMenuLocation,
+        action: ShellExtraction,
+    ) -> io::Result<()> {
+        let command = format!(
+            "[ \"$#\" -gt 0 ] || exit 0\nexec /usr/bin/open -n -a '{}' --args {} \"$@\"",
+            bundle.replace('\'', "'\"'\"'"),
+            action.flag(),
+        );
+        let command = command
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let template = include_str!("../packaging/QuickAction.wflow");
+        let document = match location {
+            ShellMenuLocation::QuickActions => template.to_owned(),
+            ShellMenuLocation::Services => template.replace(
+                "<key>presentationMode</key><integer>4</integer>",
+                "<key>presentationMode</key><integer>9</integer>",
+            ),
+        }
+        .replace("ZIPBOX_COMMAND", &command);
+        let contents = path.join("Contents");
+        fs::create_dir_all(&contents)?;
+        fs::write(contents.join("Info.plist"), workflow_info(location, action))?;
+        fs::write(contents.join("document.wflow"), document)?;
+        fs::write(
+            contents.join("ZipBoxOwner"),
+            workflow_owner(location, action),
+        )
+    }
+
+    fn update_workflow(
+        services: &Path,
+        location: ShellMenuLocation,
+        action: ShellExtraction,
+        bundle: Option<&str>,
+    ) -> io::Result<()> {
+        let path = workflow_path(services, location, action);
+        let Some(bundle) = bundle else {
+            if owns_workflow(&path, location, action) {
+                fs::remove_dir_all(path)?;
+            }
+            return Ok(());
+        };
+        match path.symlink_metadata() {
+            Ok(_) if owns_workflow(&path, location, action) => return Ok(()),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} 已被占用", workflow_name(location, action)),
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        fs::create_dir_all(services)?;
+        let staging = tempfile::tempdir_in(services)?;
+        write_workflow(staging.path(), bundle, location, action)?;
+        fs::create_dir(&path)?;
+        if let Err(error) = fs::rename(staging.path().join("Contents"), path.join("Contents")) {
+            let _ = fs::remove_dir(&path);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    type CopyServiceActions = unsafe extern "C" fn() -> *mut NSArray<AnyObject>;
+    type UpdateServiceActions = unsafe extern "C" fn(&NSArray<AnyObject>);
+
+    struct FinderPresentation {
+        copy: CopyServiceActions,
+        save: UpdateServiceActions,
+        reset: UpdateServiceActions,
+    }
+
+    impl FinderPresentation {
+        fn load() -> Result<Self, String> {
+            let unavailable = || "此 macOS 版本无法在 ZipBox 中设置 Finder 快速操作。".to_string();
+            let appkit =
+                CFBundle::bundle_with_identifier(CFString::from_static_string("com.apple.AppKit"))
+                    .ok_or_else(unavailable)?;
+            let copy = appkit
+                .function_pointer_for_name(CFString::from_static_string("_NSCopyServiceActions"));
+            let save = appkit
+                .function_pointer_for_name(CFString::from_static_string("_NSSaveServiceActions"));
+            let reset = appkit
+                .function_pointer_for_name(CFString::from_static_string("_NSResetServiceActions"));
+            if copy.is_null() || save.is_null() || reset.is_null() {
+                return Err(unavailable());
+            }
+            Ok(unsafe {
+                Self {
+                    copy: std::mem::transmute::<_, CopyServiceActions>(copy),
+                    save: std::mem::transmute::<_, UpdateServiceActions>(save),
+                    reset: std::mem::transmute::<_, UpdateServiceActions>(reset),
+                }
+            })
+        }
+
+        fn entry(&self, path: &Path) -> Option<Retained<AnyObject>> {
+            let path = canonical(path.to_path_buf());
+            let entries = unsafe { Retained::from_raw((self.copy)()) }?;
+            entries.to_vec().into_iter().find(|entry| {
+                let supported: bool =
+                    unsafe { msg_send![&**entry, respondsToSelector: sel!(bundlePath)] };
+                if !supported {
+                    return false;
+                }
+                let registered: Option<Retained<NSString>> =
+                    unsafe { msg_send![&**entry, bundlePath] };
+                registered.is_some_and(|registered| {
+                    canonical(PathBuf::from(registered.to_string())) == path
+                })
+            })
+        }
+
+        fn enable(&self, entry: &AnyObject) -> Result<(), String> {
+            let supported: bool =
+                unsafe { msg_send![entry, respondsToSelector: sel!(setPresentationModes:)] };
+            if !supported {
+                return Err("此 macOS 版本无法设置快速操作的显示位置。".to_string());
+            }
+            // Automator's file metadata alone does not enable FinderPreview in the user's menu.
+            let modes = NSSet::from_slice(&[&*NSString::from_str("FinderPreview")]);
+            let entries = NSArray::from_slice(&[entry]);
+            unsafe {
+                let _: () = msg_send![entry, setPresentationModes: &*modes];
+                (self.save)(&entries);
+            }
+            Ok(())
+        }
+    }
+
+    pub(crate) async fn set_context_menu(
+        location: ShellMenuLocation,
+        action: ShellExtraction,
+        enabled: bool,
+        executor: &BackgroundExecutor,
+    ) -> Result<(), String> {
+        let home = dirs::home_dir().ok_or_else(|| "无法读取用户主目录。".to_string())?;
+        let bundle = if enabled {
+            Some(
+                bundle_path()
+                    .map_err(|_| "请运行已打包的 ZipBox.app 后开启 Finder 菜单。".to_string())?,
+            )
+        } else {
+            None
+        };
+        let bundle = bundle
+            .as_deref()
+            .map(|path| {
+                path.to_str()
+                    .ok_or_else(|| "应用路径无法表示为文本。".to_string())
+            })
+            .transpose()?;
+        let services = home.join("Library/Services");
+        let workflow = workflow_path(&services, location, action);
+        let owned = owns_workflow(&workflow, location, action);
+        let presentation = match location {
+            ShellMenuLocation::QuickActions if enabled => Some(FinderPresentation::load()?),
+            ShellMenuLocation::QuickActions if owned => FinderPresentation::load().ok(),
+            _ => None,
+        };
+        let entry_to_reset = if !enabled {
+            presentation
+                .as_ref()
+                .and_then(|presentation| presentation.entry(&workflow))
+        } else {
+            None
+        };
+
+        update_workflow(&services, location, action, bundle)
+            .map_err(|error| format!("更新 Finder 菜单失败：{error}"))?;
+        if let (Some(presentation), Some(entry)) = (&presentation, entry_to_reset) {
+            let entries = NSArray::from_slice(&[&*entry]);
+            unsafe { (presentation.reset)(&entries) };
+        }
+        NSUpdateDynamicServices();
+        if enabled && let Some(presentation) = presentation {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let result = loop {
+                if let Some(entry) = presentation.entry(&workflow) {
+                    break presentation.enable(&entry);
+                }
+                if Instant::now() >= deadline {
+                    break Err("Finder 尚未识别新安装的快速操作。".to_string());
+                }
+                executor.timer(Duration::from_millis(100)).await;
+            };
+            if let Err(error) = result {
+                if !owned {
+                    update_workflow(&services, location, action, None)
+                        .map_err(|cleanup| format!("{error} 移除快速操作失败：{cleanup}"))?;
+                    NSUpdateDynamicServices();
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn finder_menu_toggles_are_independent_and_preserve_existing_workflows() {
+        use ShellExtraction::{Here, InFolder};
+        use ShellMenuLocation::{QuickActions, Services};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let services = temporary.path().join("Services");
+        update_workflow(&services, QuickActions, Here, None).unwrap();
+        assert!(!services.exists());
+        let unowned = workflow_path(&services, QuickActions, InFolder);
+        fs::create_dir_all(&unowned).unwrap();
+        fs::write(unowned.join("sentinel"), b"existing workflow").unwrap();
+        let bundle = "/Applications/ZipBox's & Tests.app";
+        assert_eq!(
+            update_workflow(&services, QuickActions, InFolder, Some(bundle))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        update_workflow(&services, QuickActions, InFolder, None).unwrap();
+        assert_eq!(
+            fs::read(unowned.join("sentinel")).unwrap(),
+            b"existing workflow"
+        );
+
+        let legacy = services.join("ZipBox 解压到此处.workflow");
+        fs::create_dir_all(legacy.join("Contents")).unwrap();
+        fs::write(
+            legacy.join("Contents/ZipBoxOwner"),
+            "com.zipbox.app:--extract-here",
+        )
+        .unwrap();
+        let quick = workflow_path(&services, QuickActions, Here);
+        update_workflow(&services, QuickActions, Here, Some(bundle)).unwrap();
+        assert!(owns_workflow(&quick, QuickActions, Here));
+        assert!(owns_workflow(&legacy, Services, Here));
+        let info = fs::read_to_string(quick.join("Contents/Info.plist")).unwrap();
+        assert!(info.contains("NSActionTemplate"));
+        let document = fs::read_to_string(quick.join("Contents/document.wflow")).unwrap();
+        assert!(document.contains("<key>presentationMode</key><integer>4</integer>"));
+        assert!(document.contains(Here.flag()));
+        assert!(document.contains("'\"'\"'s &amp; Tests.app'"));
+        update_workflow(&services, Services, Here, None).unwrap();
+        assert!(!legacy.exists());
+        assert!(quick.exists());
+        update_workflow(&services, Services, InFolder, Some(bundle)).unwrap();
+        let folder_service = workflow_path(&services, Services, InFolder);
+        let info = fs::read_to_string(folder_service.join("Contents/Info.plist")).unwrap();
+        assert!(!info.contains("NSIconName"));
+        update_workflow(&services, QuickActions, Here, None).unwrap();
+        assert!(!quick.exists());
+        assert!(folder_service.exists());
+        assert_eq!(
+            fs::read(unowned.join("sentinel")).unwrap(),
+            b"existing workflow"
+        );
     }
 
     fn canonical(path: PathBuf) -> PathBuf {
@@ -210,13 +669,104 @@ mod platform {
     use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
     use windows_sys::core::GUID;
     use winreg::RegKey;
-    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_CREATED_NEW_KEY};
 
-    use super::{EXTENSIONS, FormatAssociation};
+    use super::{EXTENSIONS, FormatAssociation, ShellExtraction, ShellMenuLocation};
 
     const PROG_ID: &str = "ZipBox.Archive";
     const CAPABILITIES: &str = "Software\\ZipBox\\Capabilities";
     const OPEN_COMMAND: &str = "Software\\Classes\\ZipBox.Archive\\shell\\open\\command";
+    const MENU_OWNER: &str = "com.zipbox.app";
+
+    fn menu_key(action: ShellExtraction) -> String {
+        format!(
+            r"Software\Classes\*\shell\{MENU_OWNER}.{}",
+            &action.flag()[2..]
+        )
+    }
+
+    fn menu_owned(key: &RegKey) -> bool {
+        key.get_value::<String, _>("ZipBoxOwner")
+            .is_ok_and(|owner| owner == MENU_OWNER)
+    }
+
+    pub(super) fn context_menu_present(
+        _location: ShellMenuLocation,
+        action: ShellExtraction,
+    ) -> bool {
+        RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(menu_key(action))
+            .is_ok_and(|key| menu_owned(&key))
+    }
+
+    fn update_context_menu(
+        root: &RegKey,
+        action: ShellExtraction,
+        executable: Option<&str>,
+    ) -> io::Result<()> {
+        let path = menu_key(action);
+        let Some(executable) = executable else {
+            return match root.open_subkey(&path) {
+                Ok(key) if menu_owned(&key) => {
+                    drop(key);
+                    root.delete_subkey_all(&path)
+                }
+                Ok(_) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            };
+        };
+
+        let (key, disposition) = root.create_subkey(&path)?;
+        let created = disposition == REG_CREATED_NEW_KEY;
+        if !created && !menu_owned(&key) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "菜单名称已被占用",
+            ));
+        }
+        let result = (|| {
+            let applies_to = EXTENSIONS
+                .iter()
+                .map(|extension| format!(r#"System.FileExtension:=".{extension}""#))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            key.set_value("ZipBoxOwner", &MENU_OWNER)?;
+            key.set_value("MultiSelectModel", &"Single")?;
+            key.set_value("AppliesTo", &applies_to)?;
+            key.set_value("NeverDefault", &"")?;
+            let (command, _) = key.create_subkey("command")?;
+            command.set_value("", &format!("\"{executable}\" {} \"%1\"", action.flag()))?;
+            key.set_value("MUIVerb", &format!("ZipBox {}", action.label()))
+        })();
+        if result.is_err() && created {
+            drop(key);
+            let _ = root.delete_subkey_all(path);
+        }
+        result
+    }
+
+    pub(crate) fn set_context_menu(
+        _location: ShellMenuLocation,
+        action: ShellExtraction,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let executable = if enabled {
+            Some(std::env::current_exe().map_err(|error| error.to_string())?)
+        } else {
+            None
+        };
+        let executable = executable
+            .as_deref()
+            .map(|path| {
+                path.to_str()
+                    .ok_or_else(|| "应用路径无法表示为文本".to_string())
+            })
+            .transpose()?;
+        let result = update_context_menu(&RegKey::predef(HKEY_CURRENT_USER), action, executable);
+        notify_association_changed();
+        result.map_err(|error| format!("更新右键菜单失败：{error}"))
+    }
 
     fn notify_association_changed() {
         unsafe {
@@ -431,8 +981,7 @@ mod platform {
     }
 
     // Undocumented COM class also used by Chromium/Edge to show the per-type default-app dialog.
-    const IID_OPEN_WITH_LAUNCHER: GUID =
-        GUID::from_u128(0x6A28_3FE2_ECFA_4599_91C4_E809_5713_7B26);
+    const IID_OPEN_WITH_LAUNCHER: GUID = GUID::from_u128(0x6A28_3FE2_ECFA_4599_91C4_E809_5713_7B26);
 
     #[repr(C)]
     struct OpenWithLauncher {
@@ -455,7 +1004,9 @@ mod platform {
             .and_then(|key| key.get_value::<String, _>("OpenWithLauncher"))
             .or_else(|_| {
                 machine
-                    .open_subkey("SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\OpenWith")
+                    .open_subkey(
+                        "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\OpenWith",
+                    )
                     .and_then(|key| key.get_value::<String, _>("OpenWithLauncher"))
             })
             .ok()
@@ -475,7 +1026,10 @@ mod platform {
 
     fn launch_open_with(extension: &'static str, parent: isize) -> Result<(), String> {
         let clsid = launcher_clsid().ok_or_else(|| "系统未注册默认应用选择器".to_string())?;
-        let extension: Vec<u16> = format!(".{extension}").encode_utf16().chain(Some(0)).collect();
+        let extension: Vec<u16> = format!(".{extension}")
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
         // Blocks until the user closes the dialog; call from the UI thread so the
         // shell host gets the foreground window's activation context.
         let com = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) } >= 0;
@@ -512,6 +1066,52 @@ mod platform {
             unsafe { CoUninitialize() };
         }
         result
+    }
+
+    #[test]
+    fn context_menu_toggle_preserves_unowned_keys() {
+        let user = RegKey::predef(HKEY_CURRENT_USER);
+        let scratch = format!("Software\\ZipBoxContextMenuTest-{}", std::process::id());
+        let (root, _) = user.create_subkey(&scratch).unwrap();
+        let result = (|| -> io::Result<()> {
+            let here = menu_key(ShellExtraction::Here);
+            let folder = menu_key(ShellExtraction::InFolder);
+            let (unowned, _) = root.create_subkey(&folder)?;
+            unowned.set_value("", &"Existing command")?;
+            let executable = r"C:\Program Files\ZipBox\zipbox.exe";
+            update_context_menu(&root, ShellExtraction::Here, Some(executable))?;
+            assert_eq!(
+                update_context_menu(&root, ShellExtraction::InFolder, Some(executable))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            update_context_menu(&root, ShellExtraction::InFolder, None)?;
+            assert_eq!(unowned.get_value::<String, _>("")?, "Existing command");
+            drop(unowned);
+            root.delete_subkey_all(&folder)?;
+
+            update_context_menu(&root, ShellExtraction::InFolder, Some(executable))?;
+            for action in ShellExtraction::ALL {
+                let key = root.open_subkey(menu_key(action))?;
+                assert!(menu_owned(&key));
+                let command = key.open_subkey("command")?.get_value::<String, _>("")?;
+                assert_eq!(
+                    command,
+                    format!("\"{executable}\" {} \"%1\"", action.flag())
+                );
+            }
+            update_context_menu(&root, ShellExtraction::Here, None)?;
+            update_context_menu(&root, ShellExtraction::Here, None)?;
+            assert!(root.open_subkey(&here).is_err());
+            assert!(menu_owned(&root.open_subkey(&folder)?));
+            update_context_menu(&root, ShellExtraction::InFolder, None)?;
+            assert!(root.open_subkey(&folder).is_err());
+            Ok(())
+        })();
+        drop(root);
+        user.delete_subkey_all(&scratch).unwrap();
+        result.unwrap();
     }
 
     #[test]
