@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use chrono::{Datelike, Local, TimeZone};
@@ -203,6 +204,57 @@ fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
     p == pattern.len()
 }
 
+pub(crate) fn search_highlight_ranges(text: &str, lowercase_query: &str) -> Vec<Range<usize>> {
+    if lowercase_query.is_empty() {
+        return Vec::new();
+    }
+    let lowercase = text.to_lowercase();
+    let mut matches: Vec<_> = lowercase_query
+        .split(['*', '?'])
+        .filter(|term| !term.is_empty())
+        .flat_map(|term| {
+            lowercase
+                .match_indices(term)
+                .map(|(start, matched)| start..start + matched.len())
+        })
+        .collect();
+    if matches.is_empty() {
+        return matches;
+    }
+    matches.sort_unstable_by_key(|range| range.start);
+
+    // Lowercasing can change byte offsets, including within a single character.
+    let offsets: Vec<_> = (!text.is_ascii())
+        .then(|| {
+            let mut offset = 0;
+            text.char_indices()
+                .map(|(start, character)| {
+                    let pair = (start, offset);
+                    offset += character.to_lowercase().map(char::len_utf8).sum::<usize>();
+                    pair
+                })
+                .chain(std::iter::once((text.len(), lowercase.len())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut highlights: Vec<Range<usize>> = Vec::new();
+    for mut range in matches {
+        if !offsets.is_empty() {
+            let start = offsets.partition_point(|&(_, offset)| offset <= range.start) - 1;
+            let end = offsets.partition_point(|&(_, offset)| offset < range.end);
+            range = offsets[start].0..offsets[end].0;
+        }
+        if let Some(previous) = highlights.last_mut()
+            && range.start <= previous.end
+        {
+            previous.end = previous.end.max(range.end);
+        } else {
+            highlights.push(range);
+        }
+    }
+    highlights
+}
+
 pub fn reveal_in_file_manager(path: &Path) {
     #[cfg(target_os = "macos")]
     {
@@ -254,4 +306,19 @@ pub fn cache_safe_name(name: &str) -> String {
 
 pub fn supported_formats_text() -> &'static str {
     "ZIP · 7Z · RAR · ISO · CAB · XAR/PKG · TAR · GZ · BZ2 · XZ · ZST"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::search_highlight_ranges;
+
+    #[test]
+    fn search_highlights_use_original_utf8_boundaries() {
+        let text = "报告/İnDex-INDEX.TXT";
+        let matches = search_highlight_ranges(text, "*i*txt")
+            .into_iter()
+            .map(|range| &text[range])
+            .collect::<Vec<_>>();
+        assert_eq!(matches, ["İ", "I", "TXT"]);
+    }
 }

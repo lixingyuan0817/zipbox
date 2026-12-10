@@ -12,6 +12,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+#[cfg(target_os = "windows")]
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::associations::{self, AssociationState};
 use crate::engine::{
@@ -372,6 +374,7 @@ pub(crate) struct HoverPreview {
     pub path: String,
     pub pos: Point<Pixels>,
     pub payload: Option<PreviewPayload>,
+    pub visible: bool,
     pub loading: bool,
     pub password_needed: bool,
     pub generation: u64,
@@ -665,11 +668,18 @@ impl ZipBoxApp {
     pub fn new_configuration_window(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut app = Self::new(window, cx);
         app.configuration = Some(ConfigurationPage::General);
+        #[cfg(target_os = "windows")]
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active()
+                && let Some(state) = this.association_state_mut()
+            {
+                state.refresh_formats();
+                state.error = None;
+                cx.notify();
+            }
+        })
+        .detach();
         app
-    }
-
-    pub(crate) fn uses_viewer_preferences(&self) -> bool {
-        self.archive_window.is_some() || self.configuration.is_some()
     }
 
     pub fn active_tab(&self) -> Option<&TabState> {
@@ -1383,31 +1393,46 @@ impl ZipBoxApp {
             return;
         };
         let password_needed = entry.encrypted && password.is_none();
+        let generation = self
+            .hover
+            .as_ref()
+            .map(|hover| hover.generation + 1)
+            .unwrap_or(1);
         self.hover = Some(HoverPreview {
             path: row.path.clone(),
             pos: window.mouse_position(),
             payload: None,
+            visible: false,
             loading: !password_needed,
             password_needed,
-            generation: self.hover.as_ref().map(|h| h.generation).unwrap_or(0) + 1,
+            generation,
         });
-        if password_needed {
-            cx.notify();
-            return;
-        }
-        let generation = self.hover.as_ref().map(|h| h.generation).unwrap_or(0);
         let hover_path = row.path.clone();
         let cache_dir = self.cache_dir.path().join("preview");
-        let task = cx.spawn(async move |this, cx| {
+        let task = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(420))
+                .timer(Duration::from_millis(320))
                 .await;
-            let still_hovered = this
-                .update(cx, |this, _| {
-                    this.hover.as_ref().map(|hover| hover.generation) == Some(generation)
+            let visible = cx
+                .update(|window, cx| {
+                    this.update(cx, |this, cx| {
+                        let Some(hover) = this.hover.as_mut().filter(|hover| {
+                            hover.path == hover_path && hover.generation == generation
+                        }) else {
+                            return false;
+                        };
+                        if !window.is_window_hovered() {
+                            this.hover = None;
+                            return false;
+                        }
+                        hover.pos = window.mouse_position();
+                        hover.visible = true;
+                        cx.notify();
+                        true
+                    })
                 })
-                .unwrap_or(false);
-            if !still_hovered {
+                .is_ok_and(|result| result.unwrap_or(false));
+            if !visible || password_needed {
                 return;
             }
             let result = cx
@@ -1422,26 +1447,24 @@ impl ZipBoxApp {
                     )
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.hover.as_ref().map(|hover| hover.generation) != Some(generation)
-                    || this.hover.as_ref().map(|hover| hover.path.as_str())
-                        != Some(hover_path.as_str())
-                {
-                    return;
-                }
-                if let Some(hover) = &mut this.hover {
-                    hover.loading = false;
-                    match result {
-                        Ok(payload) => hover.payload = Some(payload),
-                        Err(EngineError::PasswordRequired | EngineError::WrongPassword) => {
-                            hover.password_needed = true;
+            let _ = cx.update(|_, cx| {
+                let _ =
+                    this.update(cx, |this, cx| {
+                        let Some(hover) = this.hover.as_mut().filter(|hover| {
+                            hover.path == hover_path && hover.generation == generation
+                        }) else {
+                            return;
+                        };
+                        hover.loading = false;
+                        match result {
+                            Ok(payload) => hover.payload = Some(payload),
+                            Err(EngineError::PasswordRequired | EngineError::WrongPassword) => {
+                                hover.password_needed = true;
+                            }
+                            Err(_) => {}
                         }
-                        Err(_) => {
-                            hover.loading = false;
-                        }
-                    }
-                }
-                cx.notify();
+                        cx.notify();
+                    });
             });
         });
         self.hover_task = Some(task);
@@ -2289,7 +2312,7 @@ impl ZipBoxApp {
                 self.list_focus.focus(window, cx);
             } else {
                 self.search_input.update(cx, |state, cx| {
-                    state.set_value(String::new(), window, cx);
+                    state.clean(window, cx);
                 });
             }
         } else {
@@ -3016,12 +3039,75 @@ impl ZipBoxApp {
     }
 
     #[cfg(target_os = "windows")]
-    pub(crate) fn open_default_apps(&mut self, cx: &mut Context<Self>) {
-        if let Err(error) = associations::open_default_apps() {
-            if let Some(state) = self.association_state_mut() {
+    pub(crate) fn set_default_association(
+        &mut self,
+        extension: &'static str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let parent = HasWindowHandle::window_handle(window)
+            .ok()
+            .and_then(|handle| match handle.as_raw() {
+                RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let Some(state) = self.association_state_mut() else {
+            return;
+        };
+        if state.registration.is_err() {
+            return;
+        }
+        let Some(format) = state
+            .formats
+            .iter_mut()
+            .find(|format| format.extension == extension)
+        else {
+            return;
+        };
+        if format.is_default {
+            return;
+        }
+        state.error = None;
+        match associations::set_default(extension) {
+            Ok(updated) => {
+                let is_default = updated.is_default;
+                *format = updated;
+                if is_default {
+                    self.show_toast(
+                        format!("已设置 .{extension} 的默认打开方式"),
+                        ToastKind::Success,
+                        cx,
+                    );
+                } else {
+                    state.error = associations::open_with_dialog(extension, parent).err();
+                    state.refresh_formats();
+                    let now_default = state
+                        .formats
+                        .iter()
+                        .any(|format| format.extension == extension && format.is_default);
+                    if now_default {
+                        self.show_toast(
+                            format!("已设置 .{extension} 的默认打开方式"),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }
+            }
+            Err(error) => {
                 state.error = Some(error);
                 cx.notify();
             }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn open_default_apps(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.association_state_mut() {
+            state.error = associations::open_default_apps().err();
+            cx.notify();
         }
     }
 

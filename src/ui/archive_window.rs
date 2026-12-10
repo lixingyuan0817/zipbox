@@ -1,10 +1,10 @@
 use super::*;
 use std::collections::BTreeSet;
 
-const GRID_ROW_HEIGHT: f32 = 112.0;
-const GRID_MIN_WIDTH: f32 = 128.0;
+const GRID_ROW_HEIGHT: f32 = 100.0;
+const GRID_MIN_WIDTH: f32 = 120.0;
 const GRID_GAP: f32 = 8.0;
-const GRID_PADDING: f32 = 12.0;
+const GRID_PADDING: f32 = WORKSPACE_GUTTER;
 const GRID_ROW_PADDING: f32 = 4.0;
 const MARQUEE_THRESHOLD: f64 = 3.0;
 const MARQUEE_SCROLL_EDGE: f32 = 24.0;
@@ -444,11 +444,15 @@ impl ZipBoxApp {
                     ),
             )
             .child(
-                icon_button("archive-sort", AppIcon::ArrowUpDown, "排序方式").on_click(
-                    cx.listener(|this, event: &ClickEvent, window, cx| {
+                icon_button("archive-sort", AppIcon::ArrowUpDown, "排序方式")
+                    .aria_expanded(
+                        self.menu
+                            .as_ref()
+                            .is_some_and(|menu| menu.kind == MenuKind::Sort),
+                    )
+                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                         this.open_archive_sort_menu(event.position(), window, cx)
-                    }),
-                ),
+                    })),
             )
     }
 
@@ -460,21 +464,22 @@ impl ZipBoxApp {
         let palette = self.palette;
         let state = self.archive_window.as_ref().expect("archive window state");
         let active = self.active_tab();
-        let toolbar = active.map(|tab| self.render_toolbar(tab.id, window, cx).into_any_element());
+        let toolbar = active.map(|tab| self.render_toolbar(tab, window, cx).into_any_element());
         let content = if let Some(tab) = active {
-            let compact = window.viewport_size().width < px(640.0);
-            let mut contents = v_flex().size_full().min_h_0().bg(palette.panel);
+            let compact = window.viewport_size().width < px(COMPACT_VIEWPORT_WIDTH);
             match state.view_mode {
-                ArchiveViewMode::List => {
-                    contents = contents
-                        .child(self.render_column_header(tab.id, compact, cx))
-                        .child(self.render_archive_list(tab, compact, cx));
-                }
+                ArchiveViewMode::List => v_flex()
+                    .size_full()
+                    .min_h_0()
+                    .when(!tab.visible.is_empty(), |this| {
+                        this.child(self.render_column_header(tab.id, compact, cx))
+                    })
+                    .child(self.render_archive_list(tab, compact, cx))
+                    .into_any_element(),
                 ArchiveViewMode::Icons => {
-                    contents = contents.child(self.render_archive_grid(tab, window, cx));
+                    self.render_archive_grid(tab, window, cx).into_any_element()
                 }
             }
-            contents.into_any_element()
         } else {
             let opening = self.job.is_some() || self.modal.is_some();
             v_flex()
@@ -530,6 +535,7 @@ impl ZipBoxApp {
         let palette = self.palette;
         let tab_id = tab.id;
         let rows = tab.visible.clone();
+        let search_query = tab.search.trim().to_lowercase();
         let selection = tab.selection.clone();
         let marquee_active = tab.marquee.is_some();
         let count = rows.len();
@@ -538,7 +544,7 @@ impl ZipBoxApp {
         let weak = cx.entity().downgrade();
         div()
             .id("archive-icon-grid")
-            .flex_1()
+            .size_full()
             .min_h_0()
             .relative()
             .track_focus(&self.list_focus)
@@ -630,6 +636,7 @@ impl ZipBoxApp {
                                                 marquee_active,
                                                 tile_width,
                                                 palette,
+                                                &search_query,
                                                 weak.clone(),
                                             )
                                         }))
@@ -653,115 +660,103 @@ impl ZipBoxApp {
 
     pub(super) fn render_archive_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
+        let bar = h_flex()
+            .h(px(32.0))
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(12.0))
+            .px(px(WORKSPACE_GUTTER))
+            .border_t_1()
+            .border_color(palette.separator)
+            .bg(palette.toolbar)
+            .text_size(px(12.0))
+            .text_color(palette.secondary);
+        if self.quicklook.is_none()
+            && let Some(job) = &self.job
+        {
+            return bar.child(self.render_job_status(job, cx));
+        }
+        let Some(tab) = self.active_tab() else {
+            return bar;
+        };
         let (selected, selected_size) = self.selection_summary();
-        let tab = self.active_tab();
-        let mut left = h_flex().flex_1().min_w_0().items_center().gap(px(8.0));
-        if let Some(tab) = tab {
-            let archive = tab.archive();
-            left = left
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .font_medium()
-                        .text_color(palette.text)
-                        .child(archive.format.label()),
-                )
-                .when(archive.encrypted, |this| {
-                    this.child(
-                        Icon::new(AppIcon::Lock)
-                            .size(px(12.0))
-                            .text_color(palette.warning),
-                    )
+        let archive = tab.archive();
+        let details = format!(
+            "{} · {} 文件，{} 文件夹 · 原始 {}，压缩包 {} · 压缩率 {}",
+            archive.format.label(),
+            format_count(archive.file_count()),
+            format_count(archive.dir_count()),
+            format_size(archive.total_size),
+            format_size(archive.physical_size),
+            format_ratio(archive.total_size, archive.physical_size),
+        );
+        bar.child(
+            div()
+                .id("archive-selection-status")
+                .role(Role::Status)
+                .flex_shrink_0()
+                .font_features(tabular_numbers())
+                .when(selected > 0, |this| {
+                    this.font_medium().text_color(palette.text)
                 })
-                .when(archive.is_split, |this| {
-                    this.child(
-                        Icon::new(AppIcon::Layers)
-                            .size(px(12.0))
-                            .text_color(palette.tertiary),
+                .child(if selected > 0 {
+                    format!(
+                        "已选 {} 项 · {}",
+                        format_count(selected),
+                        format_size(selected_size)
                     )
-                })
-                .when(!archive.warnings.is_empty(), |this| {
-                    this.child(
+                } else {
+                    format!("{} 项", format_count(tab.visible.len()))
+                }),
+        )
+        .child(div().min_w_0().flex_1())
+        .when(archive.encrypted, |this| {
+            this.child(div().flex_shrink_0().child("已加密"))
+        })
+        .when(archive.is_split, |this| {
+            this.child(div().flex_shrink_0().child("分卷"))
+        })
+        .when(!archive.warnings.is_empty(), |this| {
+            let warnings = archive.warnings.join("\n");
+            this.child(
+                h_flex()
+                    .id("archive-warnings")
+                    .gap(px(4.0))
+                    .flex_shrink_0()
+                    .items_center()
+                    .tooltip(move |window, cx| Tooltip::new(warnings.clone()).build(window, cx))
+                    .child(
                         Icon::new(AppIcon::TriangleAlert)
                             .size(px(12.0))
                             .text_color(palette.warning),
                     )
+                    .child("有警告"),
+            )
+        })
+        .child(
+            div()
+                .id("archive-details")
+                .min_w_0()
+                .truncate()
+                .font_features(tabular_numbers())
+                .tooltip({
+                    let details = details.clone();
+                    move |window, cx| Tooltip::new(details.clone()).build(window, cx)
                 })
-                .child(
-                    div()
-                        .w(px(1.0))
-                        .h(px(13.0))
-                        .flex_shrink_0()
-                        .bg(palette.separator),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_features(tabular_numbers())
-                        .child(format!(
-                            "{} 文件 · {} 文件夹 · 原始 {} · 压缩包 {} · 压缩率 {}",
-                            format_count(archive.file_count()),
-                            format_count(archive.dir_count()),
-                            format_size(archive.total_size),
-                            format_size(archive.physical_size),
-                            format_ratio(archive.total_size, archive.physical_size),
-                        )),
-                );
-        } else {
-            left = left.child(if self.job.is_some() {
-                "正在打开"
-            } else {
-                "未打开"
-            });
-        }
-        h_flex()
-            .h(px(36.0))
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(14.0))
-            .border_t_1()
-            .border_color(palette.separator)
-            .bg(palette.toolbar)
-            .text_size(px(11.5))
-            .text_color(palette.secondary)
-            .child(left)
-            .when_some(tab, |this, tab| {
-                this.child(
-                    div()
-                        .flex_shrink_0()
-                        .font_features(tabular_numbers())
-                        .child(if selected > 0 {
-                            format!("已选 {} 项 · {}", selected, format_size(selected_size))
-                        } else {
-                            format!("{} 项", format_count(tab.visible.len()))
-                        }),
-                )
-            })
-            .when(self.job.is_some(), |this| {
-                this.child(
-                    h_flex()
-                        .gap(px(5.0))
-                        .items_center()
-                        .child(Spinner::new().color(palette.accent))
-                        .child("处理中"),
-                )
-            })
-            .when(tab.is_some(), |this| {
-                this.child(
-                    icon_button(
-                        "archive-reveal",
-                        AppIcon::SquareArrowOutUpRight,
-                        "在文件管理器中显示",
-                    )
-                    .on_click(cx.listener(|this, _, _, _| {
-                        if let Some(tab) = this.active_tab() {
-                            reveal_in_file_manager(&tab.stack[0].archive.display_path);
-                        }
-                    })),
-                )
-            })
+                .child(details),
+        )
+        .child(
+            icon_button(
+                "archive-reveal",
+                AppIcon::SquareArrowOutUpRight,
+                "在文件管理器中显示",
+            )
+            .on_click(cx.listener(|this, _, _, _| {
+                if let Some(tab) = this.active_tab() {
+                    reveal_in_file_manager(&tab.stack[0].archive.display_path);
+                }
+            })),
+        )
     }
 }
 
@@ -774,8 +769,10 @@ fn render_archive_tile(
     marquee_active: bool,
     tile_width: Pixels,
     palette: Palette,
+    search_query: &str,
     weak: WeakEntity<ZipBoxApp>,
 ) -> AnyElement {
+    let (name, parent) = archive_search_labels(row, search_query, palette);
     let selected = selection.contains(&row.path);
     let visual = file_visual_for(&row.path, row.is_dir, palette.accent, palette.dark);
     let drag_paths = if selected && !marquee_active {
@@ -845,7 +842,13 @@ fn render_archive_tile(
                 palette.hover
             })
         })
-        .active(move |this| this.bg(palette.selected_hover))
+        .active(move |this| {
+            this.bg(if selected {
+                palette.selected_hover
+            } else {
+                palette.accent_soft_strong
+            })
+        })
         .cursor_pointer()
         .on_click(move |event, window, cx| {
             let _ = click.update(cx, |this, cx| {
@@ -870,9 +873,10 @@ fn render_archive_tile(
                 this.on_row_hover(tab_id, row_hover.clone(), *hovered, window, cx)
             });
         })
-        .on_mouse_move(move |event, _, cx| {
+        .on_mouse_move(move |event, _window, cx| {
+            let path = path.clone();
             let _ = mouse_move.update(cx, |this, cx| {
-                this.on_row_mouse_move(event.position, &path, cx)
+                this.on_row_mouse_move(event.position, &path, cx);
             });
         })
         .on_drag(payload, move |payload, _, _, cx| {
@@ -908,7 +912,7 @@ fn render_archive_tile(
                 .text_center()
                 .text_size(px(12.0))
                 .when(row.is_dir, |this| this.font_medium())
-                .child(row.name.clone()),
+                .child(name),
         )
         .child(
             div()
@@ -917,18 +921,13 @@ fn render_archive_tile(
                 .text_center()
                 .text_size(px(11.0))
                 .text_color(palette.tertiary)
-                .child(
-                    row.parent_hint
-                        .clone()
-                        .filter(|parent| !parent.is_empty())
-                        .unwrap_or_else(|| {
-                            if row.is_dir {
-                                "文件夹".to_string()
-                            } else {
-                                format_size(row.size)
-                            }
-                        }),
-                ),
+                .child(parent.unwrap_or_else(|| {
+                    StyledText::new(if row.is_dir {
+                        "文件夹".to_string()
+                    } else {
+                        format_size(row.size)
+                    })
+                })),
         )
         .into_any_element()
 }

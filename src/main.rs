@@ -9,6 +9,7 @@ mod theme;
 mod ui;
 mod util;
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::{cell::RefCell, rc::Rc};
@@ -16,6 +17,21 @@ use std::{cell::RefCell, rc::Rc};
 use gpui_kit::assets::AllAssets;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
+
+struct ZipBoxAssets;
+
+impl AssetSource for ZipBoxAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == "app-icon.png" {
+            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/AppIcon.png"))));
+        }
+        AllAssets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        AllAssets.list(path)
+    }
+}
 
 use app::{
     CloseTab, DeleteSelection, EscapeAction, ExtendSelectionDown, ExtendSelectionUp, ExtractAction,
@@ -38,7 +54,7 @@ fn main() {
     associations::initialize();
     let appearance = settings.appearance;
 
-    let app = gpui_kit::application().with_assets(AllAssets);
+    let app = gpui_kit::application().with_assets(ZipBoxAssets);
     #[cfg(target_os = "macos")]
     let (pending_open, launched) = {
         let pending_open = Rc::new(RefCell::new(Vec::<PathBuf>::new()));
@@ -232,7 +248,11 @@ fn register_keys(cx: &mut App) {
         KeyBinding::new("cmd-,", SettingsAction, context),
         KeyBinding::new("cmd-q", QuitZipBox, context),
     ]);
-    bindings.push(KeyBinding::new("ctrl-s", SaveQuickLook, Some("QuickLook")));
+    bindings.extend([
+        KeyBinding::new("ctrl-s", SaveQuickLook, Some("QuickLook")),
+        KeyBinding::new("escape", EscapeAction, Some("QuickLook")),
+        KeyBinding::new("escape", EscapeAction, Some("ArchiveDialog")),
+    ]);
     #[cfg(target_os = "macos")]
     bindings.push(KeyBinding::new("cmd-s", SaveQuickLook, Some("QuickLook")));
     let list_context = Some("FileList");

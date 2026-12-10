@@ -2,7 +2,7 @@ use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use gpui_kit::StatefulInteractiveElement as _;
+use gpui_kit::StatefulInteractiveElement;
 use gpui_kit::assets::IconName as AppIcon;
 use gpui_kit::base::{A11yDisabledExt as _, Radio, RadioGroup, animation::cubic_bezier, spring};
 use gpui_kit::component::{
@@ -15,8 +15,208 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::POWER_ICON_SVG;
+use crate::app::{RowData, ZipBoxApp};
 use crate::theme::Palette;
 pub(super) use crate::theme::{RADIUS_CONTROL, RADIUS_INNER, RADIUS_POPOVER, RADIUS_SURFACE};
+use crate::util::{color, search_highlight_ranges};
+
+pub(super) const WINDOW_CAPSULE_RIGHT: f32 = 6.0;
+pub(super) const WINDOW_CAPSULE_WIDTH: f32 = 98.0;
+pub(super) const WINDOW_CAPSULE_TOP: f32 = 4.0;
+pub(super) const WINDOW_CAPSULE_HEIGHT: f32 = 32.0;
+
+pub(crate) fn pointer_over_window_controls(window: &Window) -> bool {
+    let position = window.mouse_position();
+    let window_width = window.viewport_size().width;
+    let left_edge = window_width - px(WINDOW_CAPSULE_WIDTH + WINDOW_CAPSULE_RIGHT);
+    let right_edge = window_width - px(WINDOW_CAPSULE_RIGHT);
+    position.x >= left_edge
+        && position.x <= right_edge
+        && position.y >= px(WINDOW_CAPSULE_TOP)
+        && position.y <= px(WINDOW_CAPSULE_TOP + WINDOW_CAPSULE_HEIGHT)
+}
+
+fn track_window_menu_hover<E>(element: E, cx: &mut Context<ZipBoxApp>) -> E
+where
+    E: StatefulInteractiveElement + 'static,
+{
+    element.on_hover(cx.listener(|this, hovered, window, cx| {
+        if *hovered {
+            this.show_window_menu(window, cx);
+        } else if !pointer_over_window_controls(window) {
+            this.schedule_window_menu_close(cx);
+        }
+    }))
+}
+
+pub(super) fn window_close_button(cx: &mut Context<ZipBoxApp>) -> impl IntoElement {
+    track_window_menu_hover(
+        div()
+            .id("window-close")
+            .role(Role::Button)
+            .aria_label("关闭")
+            .size(px(26.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(13.0))
+            .bg(cx.theme().danger)
+            .hover(|this| this.opacity(0.82))
+            .active(|this| this.opacity(0.66))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+        cx,
+    )
+    .on_click(cx.listener(|this, _, window, cx| {
+        cx.stop_propagation();
+        this.hide_window_menu(cx);
+        if cx.windows().len() > 1 {
+            window.remove_window();
+        } else {
+            cx.quit();
+        }
+    }))
+    .child(
+        Icon::default()
+            .data(POWER_ICON_SVG)
+            .size(px(14.0))
+            .text_color(color(0x000000, 0.75)),
+    )
+}
+
+pub(super) fn window_controls_capsule(
+    progress: f32,
+    cx: &mut Context<ZipBoxApp>,
+) -> impl IntoElement {
+    let warning = cx.theme().warning;
+    let success = cx.theme().success;
+    let popover = cx.theme().popover;
+    let border = cx.theme().border;
+    let minimize = track_window_menu_hover(
+        div()
+            .id("window-minimize")
+            .role(Role::Button)
+            .aria_label("最小化")
+            .size(px(26.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(13.0))
+            .bg(warning)
+            .hover(|this| this.opacity(0.82))
+            .active(|this| this.opacity(0.66))
+            .cursor_pointer(),
+        cx,
+    )
+    .on_click(cx.listener(|this, _, window, cx| {
+        cx.stop_propagation();
+        this.hide_window_menu(cx);
+        window.minimize_window();
+    }))
+    .child(
+        Icon::new(AppIcon::Minus)
+            .size(px(14.0))
+            .text_color(color(0x000000, 0.75)),
+    );
+    let maximize = track_window_menu_hover(
+        div()
+            .id("window-maximize")
+            .role(Role::Button)
+            .aria_label("最大化或还原")
+            .size(px(26.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(13.0))
+            .bg(success)
+            .hover(|this| this.opacity(0.82))
+            .active(|this| this.opacity(0.66))
+            .cursor_pointer(),
+        cx,
+    )
+    .on_click(cx.listener(|this, _, window, cx| {
+        cx.stop_propagation();
+        this.hide_window_menu(cx);
+        window.zoom_window();
+    }))
+    .child(
+        Icon::new(AppIcon::Maximize2)
+            .size(px(13.0))
+            .text_color(color(0x000000, 0.75)),
+    );
+    track_window_menu_hover(
+        div()
+            .id("window-controls-capsule")
+            .absolute()
+            .top(px(WINDOW_CAPSULE_TOP))
+            .right(px(WINDOW_CAPSULE_RIGHT))
+            .w(px(WINDOW_CAPSULE_HEIGHT
+                + (WINDOW_CAPSULE_WIDTH - WINDOW_CAPSULE_HEIGHT) * progress))
+            .h(px(WINDOW_CAPSULE_HEIGHT))
+            .rounded(px(WINDOW_CAPSULE_HEIGHT / 2.0))
+            .bg(popover)
+            .border_1()
+            .border_color(border)
+            .overflow_hidden()
+            .opacity((progress * 5.0).min(1.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+        cx,
+    )
+    .on_click(cx.listener(|this, _, _window, cx| {
+        cx.stop_propagation();
+        this.hide_window_menu(cx);
+    }))
+    .child(
+        h_flex()
+            .absolute()
+            .top(px(3.0))
+            .right(px(36.0))
+            .gap(px(6.0))
+            .items_center()
+            .child(minimize)
+            .child(maximize),
+    )
+}
+
+pub(super) fn archive_search_labels(
+    row: &RowData,
+    lowercase_query: &str,
+    palette: Palette,
+) -> (StyledText, Option<StyledText>) {
+    let mut name = StyledText::new(row.name.clone());
+    let parent = row.parent_hint.as_ref().filter(|path| !path.is_empty());
+    let ranges = search_highlight_ranges(&row.path, lowercase_query);
+    if ranges.is_empty() {
+        return (name, parent.map(|path| StyledText::new(path.clone())));
+    }
+    let highlight = HighlightStyle {
+        color: Some(palette.text),
+        background_color: Some(palette.selected_hover),
+        ..Default::default()
+    };
+    let name_start = row.path.len() - row.name.len();
+    name = name.with_highlights(ranges.iter().filter(|range| range.end > name_start).map(
+        |range| {
+            (
+                range.start.saturating_sub(name_start)..range.end - name_start,
+                highlight,
+            )
+        },
+    ));
+    let parent = parent.map(|path| {
+        StyledText::new(path.clone()).with_highlights(
+            ranges
+                .into_iter()
+                .filter(|range| range.start < path.len())
+                .map(|range| (range.start..range.end.min(path.len()), highlight)),
+        )
+    });
+    (name, parent)
+}
 
 pub(super) fn tabular_numbers() -> FontFeatures {
     static FEATURES: LazyLock<FontFeatures> =
@@ -99,6 +299,25 @@ pub(super) fn section_title(text: &str, palette: Palette) -> impl IntoElement {
         .font_medium()
         .text_color(palette.text)
         .child(text.to_string())
+}
+
+pub(super) fn settings_section<E: IntoElement>(
+    title: &str,
+    body: E,
+    palette: Palette,
+) -> impl IntoElement {
+    v_flex()
+        .gap(px(8.0))
+        .child(section_title(title, palette))
+        .child(
+            div()
+                .rounded(px(RADIUS_SURFACE))
+                .border_1()
+                .border_color(palette.separator)
+                .bg(palette.card)
+                .overflow_hidden()
+                .child(div().px(px(16.0)).py(px(12.0)).child(body)),
+        )
 }
 
 pub(super) struct ChoiceGroupSpec {

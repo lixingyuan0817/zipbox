@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::util::color;
 
-pub(crate) const RADIUS_CONTROL: f32 = 6.0;
+pub(crate) const RADIUS_CONTROL: f32 = 8.0;
 pub(crate) const RADIUS_INNER: f32 = 8.0;
 pub(crate) const RADIUS_POPOVER: f32 = 10.0;
 pub(crate) const RADIUS_SURFACE: f32 = 12.0;
@@ -68,41 +68,40 @@ impl SystemColors {
 impl Palette {
     pub fn new(dark: bool) -> Self {
         let system = SystemColors::new(dark);
-        let background = color(if dark { 0x0A0A0A } else { 0xFAFAFA }, 1.0);
-        let foreground = color(if dark { 0xF5F5F5 } else { 0x171717 }, 1.0);
-        let muted = color(if dark { 0x262626 } else { 0xF5F5F5 }, 1.0);
-        let border = if dark {
-            color(0xFFFFFF, 0.12)
-        } else {
-            color(0xE5E5E5, 1.0)
-        };
-        let input = if dark { color(0xFFFFFF, 0.15) } else { border };
+        let background = color(if dark { 0x1B1C1F } else { 0xFFFFFF }, 1.0);
+        let chrome = color(if dark { 0x222328 } else { 0xF4F5F7 }, 1.0);
+        let floating = color(if dark { 0x282A30 } else { 0xFFFFFF }, 1.0);
+        let foreground = color(if dark { 0xF5F5F7 } else { 0x1C1E23 }, 1.0);
+        let muted = color(if dark { 0xFFFFFF } else { 0x182338 }, 0.06);
+        let border = color(if dark { 0xFFFFFF } else { 0x182338 }, 0.16);
+        let separator = color(if dark { 0xFFFFFF } else { 0x182338 }, 0.10);
+        let selection_indicator = color(if dark { 0x86BEFF } else { 0x005BBF }, 1.0);
         Self {
             dark,
             text: foreground,
-            secondary: color(if dark { 0xD4D4D4 } else { 0x404040 }, 1.0),
-            tertiary: color(if dark { 0xA3A3A3 } else { 0x525252 }, 1.0),
+            secondary: color(if dark { 0xC6C8D0 } else { 0x4A5060 }, 1.0),
+            tertiary: color(if dark { 0xA2A6B0 } else { 0x626877 }, 1.0),
             accent: foreground,
-            accent_soft_strong: color(if dark { 0x404040 } else { 0xE5E5E5 }, 1.0),
-            control: system.blue,
-            control_hover: system.blue.opacity(0.90),
-            control_active: system.blue.opacity(0.80),
-            control_foreground: color(0xFAFAFA, 1.0),
-            control_track: color(if dark { 0x404040 } else { 0xD4D4D4 }, 1.0),
-            selection_indicator: system.blue,
+            accent_soft_strong: color(if dark { 0xFFFFFF } else { 0x182338 }, 0.12),
+            control: color(if dark { 0x1668D6 } else { 0x0666CB }, 1.0),
+            control_hover: color(if dark { 0x2070DC } else { 0x005BBC }, 1.0),
+            control_active: color(if dark { 0x095ABD } else { 0x004EAA }, 1.0),
+            control_foreground: color(0xFFFFFF, 1.0),
+            control_track: color(if dark { 0x535560 } else { 0xCED1D9 }, 1.0),
+            selection_indicator,
             background,
-            sidebar: background,
+            sidebar: chrome,
             panel: background,
-            card: background,
-            popover: background,
-            dialog: background,
-            toolbar: background,
-            input,
+            card: floating,
+            popover: floating,
+            dialog: floating,
+            toolbar: chrome,
+            input: border,
             border,
-            separator: border,
+            separator,
             hover: muted,
-            selected: system.blue.opacity(if dark { 0.20 } else { 0.12 }),
-            selected_hover: system.blue.opacity(if dark { 0.28 } else { 0.18 }),
+            selected: selection_indicator.opacity(if dark { 0.18 } else { 0.10 }),
+            selected_hover: selection_indicator.opacity(if dark { 0.25 } else { 0.16 }),
             danger: system.red,
             success: system.green,
             warning: system.yellow,

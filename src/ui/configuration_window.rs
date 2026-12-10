@@ -17,22 +17,15 @@ impl ZipBoxApp {
             ConfigurationPage::Associations(state) => self.render_associations_content(state, cx),
         };
         let navigation = v_flex()
-            .w(px(168.0))
+            .w(px(144.0))
             .h_full()
             .flex_shrink_0()
-            .p(px(12.0))
+            .px(px(12.0))
+            .py(px(16.0))
             .gap(px(4.0))
+            .bg(palette.sidebar)
             .border_r_1()
             .border_color(palette.separator)
-            .child(
-                div()
-                    .px(px(9.0))
-                    .pt(px(5.0))
-                    .pb(px(8.0))
-                    .text_size(px(12.0))
-                    .text_color(palette.tertiary)
-                    .child("设置"),
-            )
             .child(
                 Button::new("configuration-general")
                     .ghost()
@@ -69,12 +62,13 @@ impl ZipBoxApp {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
+                    .bg(palette.background)
                     .child(
                         div()
                             .flex_shrink_0()
-                            .px(px(26.0))
-                            .pt(px(24.0))
-                            .pb(px(17.0))
+                            .px(px(24.0))
+                            .pt(px(20.0))
+                            .pb(px(16.0))
                             .text_size(px(20.0))
                             .font_medium()
                             .child(if general { "通用" } else { "文件关联" }),
@@ -89,7 +83,7 @@ impl ZipBoxApp {
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
-                            .px(px(26.0))
+                            .px(px(24.0))
                             .pb(px(24.0))
                             .child(content),
                     ),
