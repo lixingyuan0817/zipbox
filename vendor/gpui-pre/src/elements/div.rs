@@ -23,8 +23,9 @@ use crate::{
     KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent, ModifiersChangedEvent,
     MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels,
-    Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled, Task,
-    TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
+    Point, Render, ScrollEvent, SharedString, Size, SpringConfig, SpringState, Style,
+    StyleRefinement, Styled, Task, TooltipId, TouchPhase, Visibility, Window, WindowControlArea,
+    point, px, size,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -2655,96 +2656,113 @@ impl Interactivity {
                     tab_group = self.tab_index;
                 }
 
-                window.with_element_opacity(style.opacity, |window| {
-                    style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
-                        window.with_text_style(style.text_style().cloned(), |window| {
-                            window.with_content_mask(
-                                style.overflow_mask(bounds, window.rem_size()),
-                                |window| {
-                                    window.with_tab_group(tab_group, |window| {
-                                        // Register the container's own focus handle *inside* its
-                                        // tab group, so that focusing the container and then
-                                        // calling `focus_next` descends into this group's first
-                                        // item. Inserting it before `with_tab_group` would give the
-                                        // container a shallower tab path than its children; with
-                                        // sibling groups every container would then sort ahead of
-                                        // every item, and `focus_next` from a container would jump
-                                        // to the first item in the whole window instead of its own.
-                                        if let Some(focus_handle) = &self.tracked_focus_handle {
-                                            window.next_frame.tab_stops.insert(focus_handle);
-                                        }
-                                        if let Some(hitbox) = hitbox {
-                                            #[cfg(debug_assertions)]
-                                            self.paint_debug_info(
-                                                global_id, hitbox, &style, window, cx,
-                                            );
-
-                                            if let Some(drag) = cx.active_drag.as_ref() {
-                                                if let Some(mouse_cursor) = drag.cursor_style {
-                                                    window.set_window_cursor_style(mouse_cursor);
-                                                }
-                                            } else {
-                                                if let Some(mouse_cursor) = style.mouse_cursor {
-                                                    window.set_cursor_style(mouse_cursor, hitbox);
-                                                }
+                let press_scale = style
+                    .press_scale
+                    .filter(|_| self.aria.expanded.is_none() && !self.click_listeners.is_empty())
+                    .map_or(1.0, |(scale, response)| {
+                        element_state.as_mut().map_or(1.0, |state| {
+                            state.control_paint_scale(scale, response, hitbox, window, cx)
+                        })
+                    });
+                window.with_control_paint_scale(bounds.center(), press_scale, |window| {
+                    window.with_element_opacity(style.opacity, |window| {
+                        style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
+                            window.with_text_style(style.text_style().cloned(), |window| {
+                                window.with_content_mask(
+                                    style.overflow_mask(bounds, window.rem_size()),
+                                    |window| {
+                                        window.with_tab_group(tab_group, |window| {
+                                            // Register the container's own focus handle *inside* its
+                                            // tab group, so that focusing the container and then
+                                            // calling `focus_next` descends into this group's first
+                                            // item. Inserting it before `with_tab_group` would give the
+                                            // container a shallower tab path than its children; with
+                                            // sibling groups every container would then sort ahead of
+                                            // every item, and `focus_next` from a container would jump
+                                            // to the first item in the whole window instead of its own.
+                                            if let Some(focus_handle) = &self.tracked_focus_handle {
+                                                window.next_frame.tab_stops.insert(focus_handle);
                                             }
+                                            if let Some(hitbox) = hitbox {
+                                                #[cfg(debug_assertions)]
+                                                self.paint_debug_info(
+                                                    global_id, hitbox, &style, window, cx,
+                                                );
 
-                                            if let Some(group) = self.group.clone() {
-                                                GroupHitboxes::push(group, hitbox.id, cx);
-                                            }
+                                                if let Some(drag) = cx.active_drag.as_ref() {
+                                                    if let Some(mouse_cursor) = drag.cursor_style {
+                                                        window
+                                                            .set_window_cursor_style(mouse_cursor);
+                                                    }
+                                                } else {
+                                                    if let Some(mouse_cursor) = style.mouse_cursor {
+                                                        window
+                                                            .set_cursor_style(mouse_cursor, hitbox);
+                                                    }
+                                                }
 
-                                            if let Some(area) = self.window_control {
-                                                window.insert_window_control_hitbox(
-                                                    area,
-                                                    hitbox.clone(),
+                                                if let Some(group) = self.group.clone() {
+                                                    GroupHitboxes::push(group, hitbox.id, cx);
+                                                }
+
+                                                if let Some(area) = self.window_control {
+                                                    window.insert_window_control_hitbox(
+                                                        area,
+                                                        hitbox.clone(),
+                                                    );
+                                                }
+
+                                                self.paint_mouse_listeners(
+                                                    hitbox,
+                                                    element_state.as_mut(),
+                                                    window,
+                                                    cx,
+                                                );
+                                                self.paint_scroll_listener(
+                                                    hitbox, &style, window, cx,
                                                 );
                                             }
 
-                                            self.paint_mouse_listeners(
-                                                hitbox,
-                                                element_state.as_mut(),
-                                                window,
-                                                cx,
-                                            );
-                                            self.paint_scroll_listener(hitbox, &style, window, cx);
-                                        }
+                                            self.paint_keyboard_listeners(window, cx);
 
-                                        self.paint_keyboard_listeners(window, cx);
-
-                                        if window.a11y.is_active() {
-                                            if let Some(global_id) = global_id {
-                                                if !self.a11y_action_listeners.is_empty() {
-                                                    let node_id = global_id.accesskit_node_id();
-                                                    for (action, listener) in
-                                                        self.a11y_action_listeners.drain(..)
-                                                    {
-                                                        window.on_a11y_action(
-                                                            node_id, action, listener,
-                                                        );
+                                            if window.a11y.is_active() {
+                                                if let Some(global_id) = global_id {
+                                                    if !self.a11y_action_listeners.is_empty() {
+                                                        let node_id = global_id.accesskit_node_id();
+                                                        for (action, listener) in
+                                                            self.a11y_action_listeners.drain(..)
+                                                        {
+                                                            window.on_a11y_action(
+                                                                node_id, action, listener,
+                                                            );
+                                                        }
                                                     }
                                                 }
                                             }
-                                        }
 
-                                        f(&style, window, cx);
+                                            f(&style, window, cx);
 
-                                        if let Some(_hitbox) = hitbox {
-                                            #[cfg(any(feature = "inspector", debug_assertions))]
-                                            window.insert_inspector_hitbox(
-                                                _hitbox.id,
-                                                _inspector_id,
-                                                cx,
-                                            );
+                                            if let Some(_hitbox) = hitbox {
+                                                #[cfg(any(
+                                                    feature = "inspector",
+                                                    debug_assertions
+                                                ))]
+                                                window.insert_inspector_hitbox(
+                                                    _hitbox.id,
+                                                    _inspector_id,
+                                                    cx,
+                                                );
 
-                                            if let Some(group) = self.group.as_ref() {
-                                                GroupHitboxes::pop(group, cx);
+                                                if let Some(group) = self.group.as_ref() {
+                                                    GroupHitboxes::pop(group, cx);
+                                                }
                                             }
-                                        }
-                                    })
-                                },
-                            );
+                                        })
+                                    },
+                                );
+                            });
                         });
-                    });
+                    })
                 });
 
                 ((), element_state)
@@ -3144,9 +3162,10 @@ impl Interactivity {
                     //
                     // This design avoids an ABA problem that happens if you
                     // store the focus handle that registered the keypress.
+                    let animate_press = self.base_style.press_scale.is_some();
                     window.on_key_event({
                         let pending_keyboard_down = pending_keyboard_down.clone();
-                        move |event: &KeyDownEvent, phase, window, _cx| {
+                        move |event: &KeyDownEvent, phase, window, cx| {
                             if phase.bubble() && !window.default_prevented() {
                                 let stroke = &event.keystroke;
                                 let is_activation_key = (stroke.key.eq("enter")
@@ -3154,6 +3173,9 @@ impl Interactivity {
                                     && !stroke.modifiers.modified();
                                 *pending_keyboard_down.borrow_mut() =
                                     is_activation_key.then_some(window.focus_generation);
+                                if animate_press && !cx.reduce_motion() {
+                                    window.refresh();
+                                }
                             }
                         }
                     });
@@ -3181,6 +3203,9 @@ impl Interactivity {
                                     if pending != Some(window.focus_generation) {
                                         return;
                                     }
+                                    if animate_press && !cx.reduce_motion() {
+                                        window.refresh();
+                                    }
 
                                     let click_event = ClickEvent::Keyboard(KeyboardClickEvent {
                                         button,
@@ -3195,6 +3220,9 @@ impl Interactivity {
                                     // this isn't a clean activation, so cancel
                                     // the pending keydown.
                                     *pending_keyboard_down.borrow_mut() = None;
+                                    if animate_press && !cx.reduce_motion() {
+                                        window.refresh();
+                                    }
                                 }
                             }
                         }
@@ -3744,6 +3772,7 @@ pub struct InteractiveElementState {
     /// press (mirroring the browser clearing a control's pressed state on
     /// blur). `None` means no activation key is pending.
     pub(crate) pending_keyboard_down: Option<Rc<RefCell<Option<u64>>>>,
+    press_animation: Option<ControlPressAnimation>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
@@ -3751,6 +3780,69 @@ pub struct InteractiveElementState {
     /// or visible tooltip is still hovered after the element has moved.
     tooltip_source_bounds: Option<Rc<Cell<Bounds<Pixels>>>>,
     long_press_tooltip_active: Option<Rc<Cell<bool>>>,
+}
+
+struct ControlPressAnimation {
+    motion: SpringState,
+    target: f32,
+    time: std::time::Instant,
+}
+
+impl InteractiveElementState {
+    fn control_paint_scale(
+        &mut self,
+        scale: f32,
+        response: Duration,
+        hitbox: Option<&Hitbox>,
+        window: &Window,
+        cx: &App,
+    ) -> f32 {
+        if cx.reduce_motion() || response.is_zero() {
+            self.press_animation = None;
+            return 1.0;
+        }
+        let mouse_pressed = self.pending_mouse_down.as_ref().is_some_and(|down| {
+            down.borrow()
+                .as_ref()
+                .is_some_and(|event| event.button == MouseButton::Left)
+        }) && hitbox.is_some_and(|hitbox| hitbox.is_hovered(window));
+        let keyboard_pressed = self
+            .pending_keyboard_down
+            .as_ref()
+            .is_some_and(|down| *down.borrow() == Some(window.focus_generation));
+        let active = window.is_window_active() && (mouse_pressed || keyboard_pressed);
+        let target = if active { 1.0 } else { 0.0 };
+        let now = cx.background_executor().now();
+        if !active && self.press_animation.is_none() {
+            return 1.0;
+        }
+        let animation = self.press_animation.get_or_insert(ControlPressAnimation {
+            motion: SpringState {
+                position: 0.0,
+                velocity: 0.0,
+            },
+            target,
+            time: now,
+        });
+        let frequency = std::f32::consts::TAU / response.as_secs_f32();
+        let spring = SpringConfig::new(frequency * frequency, 2.0 * frequency, 1.0);
+        let elapsed = now.saturating_duration_since(animation.time).as_secs_f32();
+        animation.motion = spring.step(animation.motion, animation.target, elapsed);
+        animation.target = target;
+        animation.time = now;
+        if spring.is_settled(animation.motion, target, 0.005) {
+            animation.motion = SpringState {
+                position: target,
+                velocity: 0.0,
+            };
+            if !active {
+                self.press_animation = None;
+            }
+            return if active { scale } else { 1.0 };
+        }
+        window.request_animation_frame();
+        1.0 - (1.0 - scale) * animation.motion.position.clamp(0.0, 1.0)
+    }
 }
 
 /// Whether or not the element or a group that contains it is clicked by the mouse.

@@ -48,10 +48,67 @@ struct Layer {
     has_render_barrier: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PaintScale {
+    pub(crate) matrix: TransformationMatrix,
+    pub(crate) factor: f32,
+    pub(crate) clip: Bounds<ScaledPixels>,
+}
+
+impl PaintScale {
+    fn clip_mask(self, mask: &mut ContentMask<ScaledPixels>) {
+        mask.bounds = self
+            .matrix
+            .transform_bounds(mask.bounds)
+            .intersect(&self.clip);
+    }
+
+    fn apply(self, primitive: &mut Primitive) {
+        let bounds = |rect| self.matrix.transform_bounds(rect);
+        let length = |value: ScaledPixels| ScaledPixels(value.0 * self.factor);
+        match primitive {
+            Primitive::Quad(quad) => {
+                quad.bounds = bounds(quad.bounds);
+                self.clip_mask(&mut quad.content_mask);
+                quad.corner_radii = quad.corner_radii.map(|value| length(*value));
+                quad.border_widths = quad.border_widths.map(|value| length(*value));
+            }
+            Primitive::Shadow(shadow) => {
+                shadow.bounds = bounds(shadow.bounds);
+                shadow.shape_bounds = bounds(shadow.shape_bounds);
+                self.clip_mask(&mut shadow.content_mask);
+                shadow.corner_radii = shadow.corner_radii.map(|value| length(*value));
+                shadow.shape_corner_radii = shadow.shape_corner_radii.map(|value| length(*value));
+                shadow.blur_radius = length(shadow.blur_radius);
+            }
+            Primitive::Underline(line) => {
+                line.bounds = bounds(line.bounds);
+                self.clip_mask(&mut line.content_mask);
+                line.thickness = length(line.thickness);
+            }
+            Primitive::MonochromeSprite(sprite) => {
+                sprite.transformation = self.matrix.compose(sprite.transformation);
+                self.clip_mask(&mut sprite.content_mask);
+            }
+            Primitive::SubpixelSprite(sprite) => {
+                sprite.transformation = self.matrix.compose(sprite.transformation);
+                self.clip_mask(&mut sprite.content_mask);
+            }
+            Primitive::PolychromeSprite(sprite) => {
+                sprite.bounds = bounds(sprite.bounds);
+                self.clip_mask(&mut sprite.content_mask);
+                sprite.corner_radii = sprite.corner_radii.map(|value| length(*value));
+            }
+            _ => {}
+        }
+    }
+}
+
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
     pub(crate) paint_operations: Vec<PaintOperation>,
+    pub(crate) paint_scale: Option<PaintScale>,
     primitive_bounds: BoundsTree,
     layer_stack: Vec<usize>,
     layers: VecDeque<Layer>,
@@ -72,6 +129,7 @@ pub struct Scene {
 #[expect(missing_docs)]
 impl Scene {
     pub fn clear(&mut self) {
+        self.paint_scale = None;
         self.paint_operations.clear();
         self.primitive_bounds.clear();
         self.layer_stack.clear();
@@ -99,7 +157,12 @@ impl Scene {
     ) {
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
         animation.base_color = sprite.color;
-        if self.try_insert_primitive(sprite.into()) {
+        let mut primitive = sprite.into();
+        if let Some(scale) = self.paint_scale {
+            animation.paint_transform = scale.matrix.compose(animation.paint_transform);
+            scale.apply(&mut primitive);
+        }
+        if self.try_insert_primitive(primitive) {
             self.animations.push(animation);
         }
     }
@@ -127,7 +190,9 @@ impl Scene {
                 continue;
             };
             let pose = animation.transformation.at(elapsed);
-            sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
+            sprite.transformation = animation
+                .paint_transform
+                .compose(pose.into_matrix(animation.center, animation.scale_factor));
             sprite.color = animation.base_color.opacity(pose.alpha_factor());
         }
     }
@@ -217,7 +282,11 @@ impl Scene {
     }
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
-        self.try_insert_primitive(primitive.into());
+        let mut primitive = primitive.into();
+        if let Some(scale) = self.paint_scale {
+            scale.apply(&mut primitive);
+        }
+        self.try_insert_primitive(primitive);
     }
 
     /// Returns whether the primitive was kept, rather than clipped away.
@@ -280,7 +349,9 @@ impl Scene {
                 ..native_view
             }),
             #[cfg(any(target_os = "windows", target_os = "macos"))]
-            Primitive::BackdropBlur(blur) => self.backdrop_blurs.push(BackdropBlur { order, ..blur }),
+            Primitive::BackdropBlur(blur) => {
+                self.backdrop_blurs.push(BackdropBlur { order, ..blur })
+            }
         }
     }
 
@@ -295,7 +366,7 @@ impl Scene {
                     {
                         self.insert_animated_sprite(*sprite, *animation);
                     } else {
-                        self.insert_primitive(primitive.clone());
+                        self.try_insert_primitive(primitive.clone());
                     }
                 }
                 PaintOperation::StartLayer => self.push_layer(),
@@ -835,7 +906,9 @@ impl<'a> Iterator for BatchIterator<'a> {
                 let start = self.backdrop_blurs_start;
                 self.backdrop_blurs_iter.next();
                 self.backdrop_blurs_start += 1;
-                Some(PrimitiveBatch::BackdropBlurs(start..self.backdrop_blurs_start))
+                Some(PrimitiveBatch::BackdropBlurs(
+                    start..self.backdrop_blurs_start,
+                ))
             }
         }
     }
@@ -1185,6 +1258,7 @@ pub(crate) struct SpriteAnimation {
     scale_factor: f32,
     base_color: Hsla,
     sprite_index: usize,
+    paint_transform: TransformationMatrix,
 }
 
 impl SpriteAnimation {
@@ -1199,6 +1273,7 @@ impl SpriteAnimation {
             scale_factor,
             base_color: Hsla::default(),
             sprite_index: usize::MAX,
+            paint_transform: TransformationMatrix::unit(),
         }
     }
 }

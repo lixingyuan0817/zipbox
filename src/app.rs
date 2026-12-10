@@ -536,6 +536,7 @@ pub(crate) enum MenuKind {
     Breadcrumbs,
 }
 
+#[derive(Clone)]
 pub(crate) struct MenuState {
     pub pos: Point<Pixels>,
     pub kind: MenuKind,
@@ -567,6 +568,7 @@ pub(crate) struct ZipBoxApp {
     _search_subscription: Subscription,
     pub(crate) modal: Option<Modal>,
     pub(crate) menu: Option<MenuState>,
+    pub(crate) last_menu: Option<MenuState>,
     pub(crate) toast: Option<ToastState>,
     toast_task: Option<Task<()>>,
     toast_generation: u64,
@@ -653,6 +655,7 @@ impl ZipBoxApp {
             _search_subscription: search_subscription,
             modal: None,
             menu: None,
+            last_menu: None,
             toast: None,
             toast_task: None,
             toast_generation: 0,
@@ -677,13 +680,11 @@ impl ZipBoxApp {
         app.archive_window = Some(state);
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active()
-                && this
-                    .active_tab_mut()
-                    .and_then(|tab| tab.marquee.take())
-                    .is_some()
+                && let Some(tab) = this.active_tab_mut()
             {
-                cx.notify();
+                tab.marquee = None;
             }
+            cx.notify();
         })
         .detach();
         app
@@ -3354,12 +3355,14 @@ impl ZipBoxApp {
             .as_ref()
             .and_then(|menu| menu.return_focus.clone())
             .or_else(|| window.focused(cx));
-        self.menu = Some(MenuState {
+        let menu = MenuState {
             pos,
             kind,
             target_path,
             return_focus,
-        });
+        };
+        self.last_menu = Some(menu.clone());
+        self.menu = Some(menu);
         self.menu_focus.focus(window, cx);
         self.hover = None;
         cx.notify();

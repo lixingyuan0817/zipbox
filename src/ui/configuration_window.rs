@@ -27,7 +27,7 @@ impl ZipBoxApp {
             .border_r_1()
             .border_color(palette.separator)
             .child(
-                Button::new("configuration-general")
+                kit_button("configuration-general")
                     .ghost()
                     .w_full()
                     .h(px(36.0))
@@ -39,7 +39,7 @@ impl ZipBoxApp {
                     .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
             )
             .child(
-                Button::new("configuration-associations")
+                kit_button("configuration-associations")
                     .ghost()
                     .w_full()
                     .h(px(36.0))

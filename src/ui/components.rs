@@ -6,7 +6,7 @@ use gpui_kit::StatefulInteractiveElement;
 use gpui_kit::assets::IconName as AppIcon;
 use gpui_kit::base::{A11yDisabledExt as _, Radio, RadioGroup, animation::cubic_bezier, spring};
 use gpui_kit::component::{
-    Disableable as _, Icon, Sizable as _, StyledExt as _,
+    Disableable as _, Icon, StyledExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
@@ -18,8 +18,12 @@ use gpui_kit::*;
 
 use super::POWER_ICON_SVG;
 use crate::app::{RowData, ZipBoxApp};
-use crate::theme::{LEADING_CAPTION, Palette, TEXT_BODY, TEXT_CAPTION, morph_spring};
-pub(super) use crate::theme::{RADIUS_CONTROL, RADIUS_INNER, RADIUS_POPOVER, RADIUS_SURFACE};
+use crate::theme::{
+    LEADING_CAPTION, MOTION_SNAPPY, Palette, TEXT_BODY, TEXT_CAPTION, morph_spring,
+};
+pub(super) use crate::theme::{
+    RADIUS_CONTROL, RADIUS_GROUP, RADIUS_INNER, RADIUS_POPOVER, RADIUS_SURFACE,
+};
 use crate::util::search_highlight_ranges;
 
 const WINDOW_CAPSULE_RIGHT: f32 = 6.0;
@@ -52,7 +56,7 @@ pub(super) fn window_controls(
     let handles = &app.window_control_focus;
     let tab_stop = if expanded { focused.unwrap_or(2) } else { 2 };
     let control = |index: usize, id, label, icon: Icon| {
-        Button::new(id)
+        kit_button(id)
             .ghost()
             .size(px(WINDOW_BUTTON_SIZE))
             .rounded_full()
@@ -177,6 +181,7 @@ pub(super) fn archive_search_labels(
     row: &RowData,
     lowercase_query: &str,
     palette: Palette,
+    on_accent: bool,
 ) -> (StyledText, Option<StyledText>) {
     let mut name = StyledText::new(row.name.clone());
     let parent = row.parent_hint.as_ref().filter(|path| !path.is_empty());
@@ -185,8 +190,16 @@ pub(super) fn archive_search_labels(
         return (name, parent.map(|path| StyledText::new(path.clone())));
     }
     let highlight = HighlightStyle {
-        color: Some(palette.text),
-        background_color: Some(palette.selected_hover),
+        color: Some(if on_accent {
+            palette.control_foreground
+        } else {
+            palette.text
+        }),
+        background_color: Some(if on_accent {
+            palette.control_active
+        } else {
+            palette.selected_hover
+        }),
         ..Default::default()
     };
     let name_start = row.path.len() - row.name.len();
@@ -217,6 +230,7 @@ pub(super) fn tabular_numbers() -> FontFeatures {
 
 pub(super) const MOTION_FADE: Duration = Duration::from_millis(120);
 pub(super) const MOTION_FAST: Duration = Duration::from_millis(160);
+pub(super) const MOTION_EXIT: Duration = Duration::from_millis(180);
 pub(super) const MOTION_STANDARD: Duration = Duration::from_millis(240);
 
 pub(super) fn ease_enter() -> impl Fn(f32) -> f32 {
@@ -273,9 +287,15 @@ pub(super) fn primary_shortcut(key: &str) -> String {
     format!("{modifier}{key}")
 }
 
+pub(super) fn kit_button(id: impl Into<ElementId>) -> Button {
+    let mut button = Button::new(id).rounded(px(16.0));
+    button.style().press_scale = Some((0.97, MOTION_SNAPPY));
+    button
+}
+
 pub(super) fn icon_button(id: &'static str, icon: AppIcon, tip: impl Into<SharedString>) -> Button {
     let tip = tip.into();
-    Button::new(id)
+    kit_button(id)
         .ghost()
         .compact()
         .size(px(28.0))
@@ -300,6 +320,8 @@ pub(super) fn form_input(
 ) -> Input {
     Input::new(input)
         .h(px(34.0))
+        .rounded(px(RADIUS_CONTROL))
+        .bg(palette.card)
         .text_size(px(TEXT_BODY))
         .aria_label(match error {
             Some(message) => format!("{label}，错误：{message}"),
@@ -388,7 +410,7 @@ pub(super) fn choice_group<T: Copy + PartialEq + 'static, L: Into<SharedString>>
         .flex_shrink_0()
         .w(width * count as f32 + px(6.0))
         .p(px(3.0))
-        .rounded(px(RADIUS_CONTROL + 3.0))
+        .rounded_full()
         .bg(palette.hover)
         .child(
             div()
@@ -398,7 +420,7 @@ pub(super) fn choice_group<T: Copy + PartialEq + 'static, L: Into<SharedString>>
                 .w(width)
                 .h(px(28.0))
                 .rounded(px(RADIUS_CONTROL))
-                .bg(palette.card)
+                .bg(palette.popover)
                 .border_1()
                 .border_color(palette.separator),
         )
@@ -478,7 +500,6 @@ pub(super) fn toggle_row(
         )
         .child(
             Switch::new(id)
-                .large()
                 .flex_shrink_0()
                 .checked(enabled)
                 .accessibility_label(format!("{title}，{description}"))
@@ -695,6 +716,7 @@ impl MenuRow {
         cx: &mut App,
         return_focus: Option<FocusHandle>,
         palette: Palette,
+        interactive: bool,
     ) -> (AnyElement, Option<FocusHandle>) {
         let (id, label, icon, shortcut, state, on_click) = match self {
             Self::Action {
@@ -708,7 +730,7 @@ impl MenuRow {
             Self::Decoration { element, .. } => return (element, None),
         };
         let enabled = state != MenuItemState::Disabled;
-        let focus = enabled.then(|| {
+        let focus = (interactive && enabled).then(|| {
             window
                 .use_keyed_state((id.clone(), "menu-item-focus"), cx, |_, cx| {
                     cx.focus_handle()
@@ -718,7 +740,7 @@ impl MenuRow {
         });
         let danger = state == MenuItemState::Danger;
         let fg = if !enabled {
-            palette.tertiary
+            palette.inactive_label
         } else if danger {
             palette.error_text
         } else {
@@ -726,8 +748,9 @@ impl MenuRow {
         };
         let mut item = h_flex()
             .id(id)
-            .role(Role::MenuItem)
-            .aria_label(label.clone())
+            .when(interactive, |this| {
+                this.role(Role::MenuItem).aria_label(label.clone())
+            })
             .h(px(32.0))
             .mx(px(5.0))
             .px(px(8.0))

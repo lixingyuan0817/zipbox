@@ -50,7 +50,7 @@ impl ZipBoxApp {
                         cfg!(any(target_os = "macos", target_os = "windows")),
                         |this| {
                             this.child(
-                                Button::new("association-register")
+                                kit_button("association-register")
                                     .ghost()
                                     .small()
                                     .label(if registered { "刷新" } else { "登记格式" })
@@ -84,7 +84,7 @@ impl ZipBoxApp {
                     .items_center()
                     .justify_end()
                     .child(
-                        Button::new("association-system-settings")
+                        kit_button("association-system-settings")
                             .primary()
                             .small()
                             .label("打开系统默认应用")
@@ -182,7 +182,7 @@ impl ZipBoxApp {
                             })
                             .when(!format.is_default, |this| {
                                 this.child(
-                                    Button::new(ElementId::Name(SharedString::from(format!(
+                                    kit_button(ElementId::Name(SharedString::from(format!(
                                         "association-set-default-{extension}"
                                     ))))
                                     .ghost()

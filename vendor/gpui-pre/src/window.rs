@@ -5282,6 +5282,38 @@ impl Window {
         result
     }
 
+    pub(crate) fn with_control_paint_scale<R>(
+        &mut self,
+        center: Point<Pixels>,
+        factor: f32,
+        paint: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if factor == 1.0 {
+            return paint(self);
+        }
+        let center = center.scale(self.scale_factor());
+        let matrix = TransformationMatrix::unit()
+            .translate(center * (1.0 - factor))
+            .scale(size(factor, factor));
+        let clip = self.snapped_content_mask().bounds;
+        let previous = self.next_frame.scene.paint_scale;
+        self.next_frame.scene.paint_scale = Some(match previous {
+            Some(parent) => crate::scene::PaintScale {
+                matrix: parent.matrix.compose(matrix),
+                factor: parent.factor * factor,
+                clip: parent.clip.intersect(&parent.matrix.transform_bounds(clip)),
+            },
+            None => crate::scene::PaintScale {
+                matrix,
+                factor,
+                clip,
+            },
+        });
+        let result = paint(self);
+        self.next_frame.scene.paint_scale = previous;
+        result
+    }
+
     /// Paint the drop (non-inset) shadows from `shadows` into the scene at the current
     /// z-index. Inset shadows are skipped; paint those with [`Self::paint_inset_shadows`]
     /// after the element's background so they layer on top of the fill.

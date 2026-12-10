@@ -422,7 +422,7 @@ impl ZipBoxApp {
                 h_flex()
                     .items_center()
                     .p(px(2.0))
-                    .rounded(px(RADIUS_INNER))
+                    .rounded(px(RADIUS_GROUP))
                     .bg(palette.hover)
                     .child(
                         icon_button("archive-view-list", AppIcon::List, "列表视图")
@@ -465,107 +465,109 @@ impl ZipBoxApp {
         let state = self.archive_window.as_ref().expect("archive window state");
         let active = self.active_tab();
         let toolbar = active.map(|tab| self.render_toolbar(tab, window, cx).into_any_element());
-        let content =
-            if let Some(tab) = active {
-                let compact = window.viewport_size().width < px(COMPACT_VIEWPORT_WIDTH);
-                match state.view_mode {
-                    ArchiveViewMode::List => v_flex()
-                        .size_full()
-                        .min_h_0()
-                        .when(!tab.visible.is_empty(), |this| {
-                            this.child(self.render_column_header(tab.id, compact, cx))
-                        })
-                        .child(self.render_archive_list(tab, compact, cx))
-                        .into_any_element(),
-                    ArchiveViewMode::Icons => {
-                        self.render_archive_grid(tab, window, cx).into_any_element()
-                    }
-                }
-            } else {
-                let opening = self.job.is_some() || self.modal.is_some();
-                let message = state
-                    .open_error
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| "请重试或选择其他压缩包。".to_owned());
-                let can_retry = !matches!(state.open_error, Some(EngineError::UnsupportedFormat));
-                v_flex()
+        let content = if let Some(tab) = active {
+            let compact = window.viewport_size().width < px(COMPACT_VIEWPORT_WIDTH);
+            match state.view_mode {
+                ArchiveViewMode::List => v_flex()
                     .size_full()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(16.0))
-                    .p(px(24.0))
-                    .child(
-                        v_flex()
-                            .id("archive-open-state")
-                            .role(if opening { Role::Status } else { Role::Alert })
-                            .w_full()
-                            .max_w(px(440.0))
-                            .items_center()
-                            .gap(px(8.0))
-                            .text_center()
-                            .when(opening, |this| {
-                                this.child(Spinner::new().color(palette.control))
-                            })
-                            .when(!opening, |this| {
-                                this.child(
-                                    Icon::new(AppIcon::CircleAlert)
-                                        .size(px(28.0))
-                                        .text_color(palette.error_text),
-                                )
-                            })
-                            .child(div().text_size(px(TEXT_TITLE)).font_medium().child(
-                                if opening {
+                    .min_h_0()
+                    .when(!tab.visible.is_empty(), |this| {
+                        this.child(self.render_column_header(tab.id, compact, cx))
+                    })
+                    .child(self.render_archive_list(tab, compact, window.is_window_active(), cx))
+                    .into_any_element(),
+                ArchiveViewMode::Icons => {
+                    self.render_archive_grid(tab, window, cx).into_any_element()
+                }
+            }
+        } else {
+            let opening = self.job.is_some() || self.modal.is_some();
+            let message = state
+                .open_error
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "请重试或选择其他压缩包。".to_owned());
+            let can_retry = !matches!(state.open_error, Some(EngineError::UnsupportedFormat));
+            v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap(px(16.0))
+                .p(px(24.0))
+                .child(
+                    v_flex()
+                        .id("archive-open-state")
+                        .role(if opening { Role::Status } else { Role::Alert })
+                        .w_full()
+                        .max_w(px(440.0))
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_center()
+                        .when(opening, |this| {
+                            this.child(Spinner::new().color(palette.control))
+                        })
+                        .when(!opening, |this| {
+                            this.child(
+                                Icon::new(AppIcon::CircleAlert)
+                                    .size(px(28.0))
+                                    .text_color(palette.error_text),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(TEXT_TITLE))
+                                .font_medium()
+                                .child(if opening {
                                     "正在打开压缩包"
                                 } else {
                                     "无法打开压缩包"
-                                },
-                            ))
-                            .child(
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(px(TEXT_BODY))
+                                .text_color(palette.secondary)
+                                .child(state.source_name.clone()),
+                        )
+                        .when(!opening, |this| {
+                            this.child(
                                 div()
                                     .w_full()
-                                    .truncate()
-                                    .text_size(px(TEXT_BODY))
+                                    .text_size(px(TEXT_CAPTION))
+                                    .line_height(px(LEADING_CAPTION))
                                     .text_color(palette.secondary)
-                                    .child(state.source_name.clone()),
+                                    .child(message),
                             )
-                            .when(!opening, |this| {
+                        }),
+                )
+                .when(!opening, |this| {
+                    this.child(
+                        h_flex()
+                            .gap(px(8.0))
+                            .when(can_retry, |this| {
                                 this.child(
-                                    div()
-                                        .w_full()
-                                        .text_size(px(TEXT_CAPTION))
-                                        .line_height(px(LEADING_CAPTION))
-                                        .text_color(palette.secondary)
-                                        .child(message),
-                                )
-                            }),
-                    )
-                    .when(!opening, |this| {
-                        this.child(
-                            h_flex()
-                                .gap(px(8.0))
-                                .when(can_retry, |this| {
-                                    this.child(
-                                        Button::new("archive-retry-open")
-                                            .outline()
-                                            .label("重试")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.retry_open_archive(window, cx)
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    Button::new("archive-choose-other")
-                                        .primary()
-                                        .label("打开其他文件…")
+                                    kit_button("archive-retry-open")
+                                        .outline()
+                                        .label("重试")
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.choose_archive(window, cx)
+                                            this.retry_open_archive(window, cx)
                                         })),
-                                ),
-                        )
-                    })
-                    .into_any_element()
-            };
+                                )
+                            })
+                            .child(
+                                kit_button("archive-choose-other")
+                                    .primary()
+                                    .label("打开其他文件…")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.choose_archive(window, cx)
+                                    })),
+                            ),
+                    )
+                })
+                .into_any_element()
+        };
         v_flex()
             .size_full()
             .min_h_0()
@@ -828,7 +830,7 @@ fn render_archive_tile(
     search_query: &str,
     weak: WeakEntity<ZipBoxApp>,
 ) -> AnyElement {
-    let (name, parent) = archive_search_labels(row, search_query, palette);
+    let (name, parent) = archive_search_labels(row, search_query, palette, false);
     let selected = selection.contains(&row.path);
     let visual = file_visual_for(&row.path, row.is_dir, palette.accent, palette.dark);
     let drag_paths = if selected && !marquee_active {
