@@ -29,6 +29,7 @@ pub struct Settings {
     pub appearance: AppearanceMode,
     pub archive_hover_preview: bool,
     pub preview_sidebar: bool,
+    pub staging_monitor: bool,
 }
 
 impl Default for Settings {
@@ -37,6 +38,7 @@ impl Default for Settings {
             appearance: AppearanceMode::System,
             archive_hover_preview: false,
             preview_sidebar: false,
+            staging_monitor: false,
         }
     }
 }
@@ -70,6 +72,10 @@ impl Settings {
                 .get("preview_sidebar")
                 .and_then(Value::as_bool)
                 .unwrap_or(defaults.preview_sidebar),
+            staging_monitor: value
+                .get("staging_monitor")
+                .and_then(Value::as_bool)
+                .unwrap_or(defaults.staging_monitor),
         }
     }
 
@@ -93,59 +99,50 @@ impl Settings {
         Ok(())
     }
 
-    fn initialize_at(path: &Path) -> io::Result<Self> {
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
-        let previous = bytes
-            .as_ref()
-            .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
-            .filter(Value::is_object);
-        let settings = previous.as_ref().map(Self::decode).unwrap_or_default();
-        if let Some(bytes) = bytes.as_ref().filter(|_| previous.is_none()) {
-            let mut backup = tempfile::Builder::new()
-                .prefix("settings-invalid-")
-                .suffix(".json")
-                .tempfile_in(path.parent().expect("settings directory"))?;
-            backup.write_all(bytes)?;
-            backup.keep().map_err(|error| error.error)?;
-        }
-        let normalized = settings.merge_value(previous.clone().unwrap_or(Value::Null));
-        if previous.as_ref() != Some(&normalized) {
-            Self::write_config(path, &normalized)?;
-        }
-        Ok(settings)
-    }
-
-    pub fn initialize() -> Self {
-        let Some(path) = Self::config_path() else {
-            return Self::default();
-        };
-        Self::initialize_at(&path).unwrap_or_else(|error| {
-            eprintln!("无法初始化 ZipBox 设置：{error}");
-            Self::load()
-        })
-    }
-
-    pub fn load() -> Self {
-        Self::config_path()
-            .and_then(|path| std::fs::read(path).ok())
+    fn load_at(path: &Path) -> Self {
+        std::fs::read(path)
+            .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .map(|value| Self::decode(&value))
             .unwrap_or_default()
     }
 
-    pub fn save(&self) {
-        let Some(path) = Self::config_path() else {
-            return;
+    pub fn load() -> Self {
+        Self::config_path()
+            .as_deref()
+            .map(Self::load_at)
+            .unwrap_or_default()
+    }
+
+    fn save_at(&self, path: &Path) -> io::Result<()> {
+        let previous = match std::fs::read(path) {
+            Ok(bytes) => {
+                let value: Value = serde_json::from_slice(&bytes)?;
+                if !value.is_object() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "设置内容不是 JSON 对象",
+                    ));
+                }
+                value
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Value::Null,
+            Err(error) => return Err(error),
         };
-        let previous = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .unwrap_or(Value::Null);
-        if let Err(error) = Self::write_config(&path, &self.merge_value(previous)) {
+        let merged = self.merge_value(previous.clone());
+        if merged != previous {
+            Self::write_config(path, &merged)?;
+        }
+        Ok(())
+    }
+
+    pub fn try_save(&self) -> io::Result<()> {
+        let path = Self::config_path().ok_or_else(|| io::Error::other("找不到用户设置目录"))?;
+        self.save_at(&path)
+    }
+
+    pub fn save(&self) {
+        if let Err(error) = self.try_save() {
             eprintln!("无法保存 ZipBox 设置：{error}");
         }
     }
@@ -156,48 +153,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn startup_completes_partial_settings_without_losing_preferences() {
+    fn startup_reads_partial_settings_without_rewriting_them() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.json");
-        std::fs::write(
-            &path,
-            r#"{"dark_mode":true,"show_preview":false,"hover_preview":"invalid","custom":42}"#,
-        )
-        .unwrap();
-        let settings = Settings::initialize_at(&path).unwrap();
+        let original =
+            br#"{"dark_mode":true,"show_preview":false,"hover_preview":"invalid","custom":42}"#;
+        std::fs::write(&path, original).unwrap();
+        let mut settings = Settings::load_at(&path);
         assert_eq!(settings.appearance, AppearanceMode::Dark);
         assert!(!settings.archive_hover_preview);
         assert!(!settings.preview_sidebar);
+        assert!(!settings.staging_monitor);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        settings.staging_monitor = true;
+        settings.save_at(&path).unwrap();
         let value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(value["appearance"], "dark");
-        assert_eq!(value["archive_hover_preview"], false);
-        assert_eq!(value["preview_sidebar"], false);
+        assert_eq!(value["staging_monitor"], true);
         assert_eq!(value["custom"], 42);
     }
 
     #[test]
-    fn startup_creates_missing_settings_and_preserves_invalid_input() {
+    fn startup_leaves_missing_and_invalid_settings_untouched() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.json");
-        assert!(
-            !Settings::initialize_at(&path)
-                .unwrap()
-                .archive_hover_preview
-        );
-        assert!(path.is_file());
+        assert!(!Settings::load_at(&path).staging_monitor);
+        assert!(!path.exists());
         std::fs::write(&path, b"invalid settings").unwrap();
-        Settings::initialize_at(&path).unwrap();
-        assert!(serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).is_ok());
-        let backup = std::fs::read_dir(directory.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| {
-                path.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("settings-invalid-")
-            })
-            .unwrap();
-        assert_eq!(std::fs::read(backup).unwrap(), b"invalid settings");
+        let settings = Settings::load_at(&path);
+        assert!(!settings.staging_monitor);
+        assert!(settings.save_at(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"invalid settings");
     }
 }

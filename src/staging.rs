@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use gpui_kit::*;
@@ -9,36 +9,24 @@ use zipbox_engine::{self as engine, EngineError, OverwriteMode, ProgressUpdate};
 
 use crate::platform::{self, IslandDragEvent};
 
-fn debug_log(_message: impl AsRef<str>) {
-    #[cfg(debug_assertions)]
-    {
-        use std::io::Write as _;
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(std::env::temp_dir().join("zipbox-island.log"))
-        {
-            let _ = write!(
-                file,
-                "[app] {}
-",
-                _message.as_ref()
-            );
-        }
-    }
-}
-
 pub(crate) const FEED_WIDTH: f32 = 228.0;
 pub(crate) const FEED_HEIGHT: f32 = 80.0;
-pub(crate) const PANEL_WIDTH: f32 = 448.0;
-pub(crate) const PANEL_HEIGHT: f32 = 264.0;
+pub(crate) const PANEL_WIDTH: f32 = 480.0;
+pub(crate) const PANEL_HEIGHT: f32 = 340.0;
 pub(crate) const TOP_MARGIN: f32 = 8.0;
-static ISLAND_VISIBLE: AtomicBool = AtomicBool::new(false);
 pub(crate) const MAX_ITEMS: usize = 200;
 
 const EXTRACT_SETTLE_DELAY: Duration = Duration::from_millis(140);
 const DROP_FALLBACK_DELAY: Duration = Duration::from_millis(700);
-const FEED_OPEN_DELAY: Duration = Duration::from_millis(240);
+const FEED_OPEN_DELAY: Duration = Duration::from_millis(160);
+pub(crate) const ISLAND_MORPH_DURATION: Duration = Duration::from_millis(420);
+
+#[derive(Clone, Copy)]
+pub(crate) struct IslandMorph {
+    pub source: Bounds<Pixels>,
+    pub target: Bounds<Pixels>,
+    pub started: Instant,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IslandPresentation {
@@ -83,7 +71,7 @@ pub(crate) struct DragSession {
 }
 
 pub(crate) struct StagingStore {
-    temp: Arc<tempfile::TempDir>,
+    temp: Option<Arc<tempfile::TempDir>>,
     pub items: Vec<StagingItem>,
     next_id: u64,
     next_job_id: u64,
@@ -98,6 +86,7 @@ pub(crate) struct StagingStore {
     pub feed_hover: bool,
     pub feed_chomp: bool,
     pub feed_generation: u64,
+    pub morph: Option<IslandMorph>,
     pub container_hover: bool,
     pub eye_x: f32,
     pub eye_y: f32,
@@ -109,14 +98,16 @@ impl Global for GlobalStaging {}
 struct IslandEnabled(bool);
 impl Global for IslandEnabled {}
 
-#[derive(Clone)]
-pub(crate) struct IslandWindowHandle {
-    pub window: AnyWindowHandle,
+#[derive(Default)]
+struct IslandWindowState {
+    current: Option<(AnyWindowHandle, IslandPresentation)>,
+    opening: bool,
 }
-impl Global for IslandWindowHandle {}
+impl Global for IslandWindowState {}
 
 pub(crate) fn init(cx: &mut App) -> Entity<StagingStore> {
     cx.set_global(IslandEnabled(false));
+    cx.set_global(IslandWindowState::default());
     let store = cx.new(StagingStore::new);
     cx.set_global(GlobalStaging(store.clone()));
     store
@@ -131,47 +122,73 @@ pub(crate) fn store(cx: &App) -> Entity<StagingStore> {
     cx.global::<GlobalStaging>().0.clone()
 }
 
-pub(crate) fn register_island_window(cx: &mut App, window: AnyWindowHandle) {
-    cx.set_global(IslandWindowHandle { window });
+pub(crate) fn set_monitor(enabled_now: bool, cx: &mut App) -> Result<(), String> {
+    if enabled_now == enabled(cx) {
+        return Ok(());
+    }
+    if !enabled_now {
+        platform::stop_island_drag_monitor();
+        cx.set_global(IslandEnabled(false));
+        let store = store(cx);
+        store.update(cx, |store, cx| {
+            if !store.drag_active {
+                return;
+            }
+            store.drag_active = false;
+            store.hint = None;
+            store.session = None;
+            store.feed_hover = false;
+            store.container_hover = false;
+            if store.presentation == IslandPresentation::Feeding {
+                store.presentation = IslandPresentation::Hidden;
+            }
+            cx.notify();
+        });
+        sync_island(cx, false);
+        return Ok(());
+    }
+
+    let (sender, mut receiver) = futures::channel::mpsc::unbounded::<IslandDragEvent>();
+    platform::start_island_drag_monitor(Box::new(move |event| {
+        let _ = sender.unbounded_send(event);
+    }))?;
+    cx.set_global(IslandEnabled(true));
+    cx.spawn(async move |cx| {
+        while let Some(event) = receiver.next().await {
+            match event {
+                IslandDragEvent::FileDragStarted => cx.update(file_drag_started),
+                IslandDragEvent::PointerUp { over_island } => {
+                    cx.update(|cx| pointer_up(cx, over_island));
+                }
+                IslandDragEvent::PointerMoved {
+                    over_island,
+                    eye_x,
+                    eye_y,
+                } => {
+                    cx.update(|cx| pointer_moved(cx, over_island, eye_x, eye_y));
+                }
+            }
+        }
+    })
+    .detach();
+    Ok(())
 }
 
-pub(crate) fn start(cx: &mut App) {
-    let (sender, receiver) = futures::channel::mpsc::unbounded::<IslandDragEvent>();
-    match platform::start_island_drag_monitor(Box::new(move |event| {
-        let _ = sender.unbounded_send(event);
-    })) {
-        Ok(()) => {
-            cx.set_global(IslandEnabled(true));
-            cx.spawn(async move |cx| {
-                debug_log("app event receiver started");
-                let mut receiver = receiver;
-                while let Some(event) = receiver.next().await {
-                    match event {
-                        IslandDragEvent::FileDragStarted => {
-                            debug_log("event FileDragStarted");
-                            cx.update(file_drag_started);
-                        }
-                        IslandDragEvent::PointerUp { over_island } => {
-                            debug_log(format!("event PointerUp over={over_island}"));
-                            cx.update(|cx| pointer_up(cx, over_island));
-                        }
-                        IslandDragEvent::PointerMoved {
-                            over_island,
-                            eye_x,
-                            eye_y,
-                        } => {
-                            cx.update(|cx| pointer_moved(cx, over_island, eye_x, eye_y));
-                        }
-                    }
-                }
-            })
-            .detach();
+pub(crate) fn open_panel(cx: &mut App) {
+    let store = store(cx);
+    if store.read(cx).presentation == IslandPresentation::Panel {
+        if let Some((handle, IslandPresentation::Panel)) = cx.global::<IslandWindowState>().current
+        {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
         }
-        Err(error) => {
-            eprintln!("ZipBox 暂存区未启用：{error}");
-            cx.set_global(IslandEnabled(false));
-        }
+        return;
     }
+    store.update(cx, |store, cx| {
+        store.prepare_panel();
+        store.session = None;
+        cx.notify();
+    });
+    sync_island(cx, false);
 }
 
 pub(crate) fn file_drag_started(cx: &mut App) {
@@ -179,8 +196,10 @@ pub(crate) fn file_drag_started(cx: &mut App) {
         return;
     }
     let store = store(cx);
+    if store.read(cx).drag_active {
+        return;
+    }
     let presentation = store.read(cx).presentation;
-    debug_log(format!("file_drag_started presentation={presentation:?}"));
     store.update(cx, |store, cx| {
         store.drag_active = true;
         store.hint = Some(HintKind::External);
@@ -195,9 +214,7 @@ pub(crate) fn file_drag_started(cx: &mut App) {
         }
         cx.notify();
     });
-    if presentation != IslandPresentation::Panel {
-        sync_island(cx, true);
-    }
+    sync_island(cx, true);
 }
 
 pub(crate) fn internal_drag_started(cx: &mut App, count: usize, session: DragSession) {
@@ -219,9 +236,7 @@ pub(crate) fn internal_drag_started(cx: &mut App, count: usize, session: DragSes
         }
         cx.notify();
     });
-    if presentation != IslandPresentation::Panel {
-        sync_island(cx, true);
-    }
+    sync_island(cx, true);
 }
 
 pub(crate) fn pointer_moved(cx: &mut App, over_island: bool, eye_x: f32, eye_y: f32) {
@@ -320,7 +335,7 @@ pub(crate) fn pointer_up(cx: &mut App, over_island: bool) {
 }
 
 pub(crate) fn drop_paths(cx: &mut App, paths: Vec<PathBuf>) {
-    if !enabled(cx) || paths.is_empty() {
+    if paths.is_empty() {
         return;
     }
     let store = store(cx);
@@ -397,6 +412,10 @@ fn schedule_drop_fallback(store: Entity<StagingStore>, cx: &mut App) {
     .detach();
 }
 
+pub(crate) fn shutdown(cx: &mut App) {
+    store(cx).update(cx, |store, cx| store.clear(cx));
+}
+
 pub(crate) fn close_island(cx: &mut App) {
     let store = store(cx);
     store.update(cx, |store, cx| store.clear(cx));
@@ -404,10 +423,24 @@ pub(crate) fn close_island(cx: &mut App) {
     maybe_quit(cx);
 }
 
-pub(crate) fn on_window_closed(cx: &mut App) {
-    if !enabled(cx) {
-        maybe_quit(cx);
+pub(crate) fn request_close(cx: &mut App) {
+    let store = store(cx);
+    if store.read(cx).job.is_some() {
         return;
+    }
+    store.update(cx, |store, cx| store.request_clear(cx));
+    sync_island(cx, false);
+    quit_if_alone(cx);
+}
+
+pub(crate) fn on_window_closed(cx: &mut App, id: WindowId) {
+    if cx
+        .global::<IslandWindowState>()
+        .current
+        .is_some_and(|(handle, _)| handle.window_id() == id)
+    {
+        cx.global_mut::<IslandWindowState>().current = None;
+        store(cx).update(cx, |store, cx| store.clear(cx));
     }
     if has_real_windows(cx) {
         return;
@@ -428,7 +461,7 @@ pub(crate) fn quit_if_alone(cx: &mut App) {
 }
 
 fn maybe_quit(cx: &mut App) {
-    if cfg!(target_os = "macos") {
+    if crate::desktop::resident(cx) {
         return;
     }
     if !has_real_windows(cx) {
@@ -438,63 +471,146 @@ fn maybe_quit(cx: &mut App) {
 
 fn has_real_windows(cx: &App) -> bool {
     let island = cx
-        .try_global::<IslandWindowHandle>()
-        .map(|handle| handle.window.window_id());
+        .try_global::<IslandWindowState>()
+        .and_then(|state| state.current.map(|(window, _)| window.window_id()));
     cx.windows()
         .iter()
         .any(|window| Some(window.window_id()) != island)
 }
 
 pub(crate) fn sync_island(cx: &mut App, at_cursor: bool) {
-    let Some(handle) = cx.try_global::<IslandWindowHandle>().cloned() else {
-        return;
-    };
+    // A close or drop event can run while GPUI has temporarily borrowed the current window.
+    cx.defer(move |cx| sync_island_window(cx, at_cursor));
+}
+
+fn sync_island_window(cx: &mut App, at_cursor: bool) {
     let presentation = store(cx).read(cx).presentation;
-    debug_log(format!(
-        "sync presentation={presentation:?} at_cursor={at_cursor}"
-    ));
-    let (size, visible) = match presentation {
-        IslandPresentation::Hidden => (size(px(FEED_WIDTH), px(FEED_HEIGHT)), false),
-        IslandPresentation::Feeding => (size(px(FEED_WIDTH), px(FEED_HEIGHT)), true),
-        IslandPresentation::Panel => (size(px(PANEL_WIDTH), px(PANEL_HEIGHT)), true),
-    };
-    let window_handle = handle.window;
-    let _ = window_handle.update(cx, |_root, window, app| {
-        let resized = window.viewport_size() != size;
-        if resized {
-            window.resize(size);
-        }
-        if visible {
-            platform::island_present(window, true, at_cursor);
-            window.refresh();
-            if !ISLAND_VISIBLE.load(Ordering::SeqCst) || resized {
-                let handle = Window::window_handle(window);
-                app.spawn(async move |cx| {
-                    for delay in [60u64, 180] {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(delay))
-                            .await;
-                        let _ = handle.update(cx, |_, window, _| window.refresh());
-                    }
-                })
-                .detach();
+    let state = cx.global::<IslandWindowState>();
+    if state.opening {
+        return;
+    }
+    let mut morph_source = None;
+    if let Some((handle, current)) = state.current {
+        if current == presentation {
+            if at_cursor {
+                let _ = handle.update(cx, |_, window, _| {
+                    platform::island_present(window, current == IslandPresentation::Feeding, true);
+                });
             }
-            ISLAND_VISIBLE.store(true, Ordering::SeqCst);
-        } else {
-            platform::island_hide(window);
-            ISLAND_VISIBLE.store(false, Ordering::SeqCst);
+            return;
         }
+        if cfg!(target_os = "macos")
+            && current == IslandPresentation::Feeding
+            && presentation == IslandPresentation::Panel
+            && !cx.reduce_motion()
+        {
+            morph_source = Some(handle);
+        } else {
+            cx.global_mut::<IslandWindowState>().current = None;
+            remove_island_window(handle, cx);
+        }
+    }
+    if presentation == IslandPresentation::Hidden {
+        return;
+    }
+    let feeding = presentation == IslandPresentation::Feeding;
+    cx.global_mut::<IslandWindowState>().opening = true;
+    let task = crate::open_island_window(presentation, morph_source.is_none(), cx);
+    cx.spawn(async move |cx| {
+        let opened = task.await;
+        let animating = cx.update(|cx| {
+            let (Some(source), Ok(target)) = (morph_source, &opened) else {
+                return false;
+            };
+            if store(cx).read(cx).presentation != presentation {
+                return false;
+            }
+            let Some((source_bounds, target_bounds)) =
+                platform::prepare_island_morph(source, *target, cx)
+            else {
+                return false;
+            };
+            store(cx).update(cx, |store, cx| {
+                store.morph = Some(IslandMorph {
+                    source: source_bounds,
+                    target: target_bounds,
+                    started: Instant::now(),
+                });
+                cx.notify();
+            });
+            let _ = source.update(cx, |_, window, cx| {
+                window.bounds_changed(cx);
+                window.refresh();
+            });
+            true
+        });
+        if animating && let Some(source) = morph_source {
+            let until = Instant::now() + ISLAND_MORPH_DURATION;
+            while Instant::now() < until {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let _ = source.update(cx, |_, window, _| window.refresh());
+            }
+        }
+        cx.update(|cx| {
+            cx.global_mut::<IslandWindowState>().opening = false;
+            match opened {
+                Ok(handle) => {
+                    cx.global_mut::<IslandWindowState>().current = Some((handle, presentation));
+                    if store(cx).read(cx).presentation == presentation {
+                        let _ = handle.update(cx, |_, window, _| {
+                            platform::island_attach(window, feeding);
+                            if feeding || morph_source.is_some() {
+                                platform::island_present(window, feeding, true);
+                            }
+                            if !feeding && morph_source.is_some() {
+                                window.activate_window();
+                            }
+                            window.refresh();
+                        });
+                    }
+                    if let Some(source) = morph_source {
+                        remove_island_window(source, cx);
+                        store(cx).update(cx, |store, cx| {
+                            store.morph = None;
+                            cx.notify();
+                        });
+                    }
+                    if store(cx).read(cx).presentation != presentation {
+                        sync_island(cx, false);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("无法打开暂存区窗口：{error}");
+                    if let Some(source) = morph_source {
+                        cx.global_mut::<IslandWindowState>().current = None;
+                        remove_island_window(source, cx);
+                    }
+                    store(cx).update(cx, |store, cx| {
+                        store.presentation = IslandPresentation::Hidden;
+                        store.drag_active = false;
+                        store.morph = None;
+                        cx.notify();
+                    });
+                    quit_if_alone(cx);
+                }
+            }
+        });
+    })
+    .detach();
+}
+
+fn remove_island_window(handle: AnyWindowHandle, cx: &mut App) {
+    let _ = handle.update(cx, |_, window, _| {
+        platform::island_hide(window);
+        window.remove_window();
     });
 }
 impl StagingStore {
-    fn new(cx: &mut Context<Self>) -> Self {
-        let _ = cx;
-        let temp = tempfile::Builder::new()
-            .prefix("zipbox-staging-")
-            .tempdir()
-            .unwrap_or_else(|_| tempfile::tempdir().expect("staging temp directory"));
+    fn new(_: &mut Context<Self>) -> Self {
         Self {
-            temp: Arc::new(temp),
+            temp: None,
             items: Vec::new(),
             next_id: 1,
             next_job_id: 1,
@@ -509,10 +625,24 @@ impl StagingStore {
             feed_hover: false,
             feed_chomp: false,
             feed_generation: 1,
+            morph: None,
             container_hover: false,
             eye_x: 0.0,
             eye_y: 0.0,
         }
+    }
+
+    fn extraction_directory(&mut self) -> std::io::Result<Arc<tempfile::TempDir>> {
+        if let Some(temp) = &self.temp {
+            return Ok(temp.clone());
+        }
+        let temp = Arc::new(
+            tempfile::Builder::new()
+                .prefix("zipbox-staging-")
+                .tempdir()?,
+        );
+        self.temp = Some(temp.clone());
+        Ok(temp)
     }
 
     fn push_item(&mut self, path: PathBuf, extracted: bool) {
@@ -566,8 +696,20 @@ impl StagingStore {
     }
 
     pub(crate) fn add_extracted_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let temp = match self.extraction_directory() {
+            Ok(temp) => temp,
+            Err(error) => {
+                self.result = Some(StagingResult {
+                    success: false,
+                    message: format!("无法创建暂存目录：{error}"),
+                    path: None,
+                });
+                cx.notify();
+                return;
+            }
+        };
         self.next_id += 1;
-        let group = self.temp.path().join(format!("drop-{}", self.next_id));
+        let group = temp.path().join(format!("drop-{}", self.next_id));
         if std::fs::create_dir_all(&group).is_ok() {
             for path in paths {
                 let Some(name) = path.file_name() else {
@@ -617,14 +759,11 @@ impl StagingStore {
         self.feed_hover = false;
         self.feed_chomp = false;
         self.feed_generation = self.feed_generation.wrapping_add(1);
+        self.morph = None;
         self.container_hover = false;
         self.eye_x = 0.0;
         self.eye_y = 0.0;
-        if let Ok(entries) = std::fs::read_dir(self.temp.path()) {
-            for entry in entries.flatten() {
-                remove_path(&entry.path());
-            }
-        }
+        self.temp = None;
         cx.notify();
     }
 
@@ -653,8 +792,21 @@ impl StagingStore {
             return;
         }
 
+        let temp = match self.extraction_directory() {
+            Ok(temp) => temp,
+            Err(error) => {
+                self.prepare_panel();
+                self.result = Some(StagingResult {
+                    success: false,
+                    message: format!("无法创建暂存目录：{error}"),
+                    path: None,
+                });
+                cx.notify();
+                return;
+            }
+        };
         self.next_id += 1;
-        let dest = self.temp.path().join(format!("archive-{}", self.next_id));
+        let dest = temp.path().join(format!("archive-{}", self.next_id));
         let archive = session.archive;
         let password = session.password;
         let title = format!("正在解压 {} 项", paths.len());
@@ -679,6 +831,7 @@ impl StagingStore {
         let thread_progress = progress.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            let _temp = temp;
             let mut update = |update: ProgressUpdate| {
                 if let Ok(mut slot) = thread_progress.lock() {
                     *slot = update;
@@ -965,11 +1118,7 @@ impl StagingStore {
 
     pub(crate) fn request_clear(&mut self, cx: &mut Context<Self>) {
         if self.items.is_empty() {
-            self.presentation = IslandPresentation::Hidden;
-            self.feed_chomp = false;
-            self.feed_hover = false;
-            self.feed_generation = self.feed_generation.wrapping_add(1);
-            cx.notify();
+            self.clear(cx);
             return;
         }
         self.confirm_clear = true;

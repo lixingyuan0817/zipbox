@@ -160,15 +160,11 @@ impl Render for ZipBoxApp {
             }
         }))
         .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.focus_search(window, cx)))
-        .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+        .on_action(cx.listener(|this, _: &CloseTab, window, _| {
             if this.modal.is_some() {
                 return;
             }
-            if cx.windows().len() > 1 {
-                window.remove_window();
-            } else {
-                cx.quit();
-            }
+            window.remove_window();
         }))
         .on_action(cx.listener(|this, _: &SelectAllFiles, _window, cx| this.select_all(cx)))
         .on_action(cx.listener(|this, _: &MoveSelectionUp, window, cx| {
@@ -3045,6 +3041,38 @@ impl ZipBoxApp {
                     this.set_hover_preview(*enabled, cx);
                 }),
             ));
+        let desktop = cx.global::<crate::desktop::DesktopState>();
+        let autostart_hint = match &desktop.autostart {
+            Ok(_) if desktop.autostart_pending => {
+                "请在系统设置的「登录项与扩展」中允许 ZipBox 启动。"
+            }
+            Ok(_) => "登录系统时启动 ZipBox，关闭窗口后仍可通过系统托盘打开。",
+            Err(reason) => reason,
+        };
+        let background = v_flex()
+            .gap(px(4.0))
+            .child(toggle_row(
+                "setting-autostart",
+                "登录时启动",
+                autostart_hint,
+                desktop.autostart.as_ref().is_ok_and(|enabled| *enabled),
+                desktop.autostart.is_err(),
+                palette,
+                |enabled, _, cx| crate::desktop::set_autostart(*enabled, cx),
+            ))
+            .child(div().h(px(1.0)).w_full().bg(palette.separator))
+            .child(toggle_row(
+                "setting-staging-monitor",
+                "拖拽监听",
+                "拖动文件时自动显示灵动岛。关闭后仍可手动打开暂存区。",
+                crate::staging::enabled(cx),
+                !cfg!(any(target_os = "macos", target_os = "windows")),
+                palette,
+                |enabled, _, cx| crate::desktop::set_monitor(*enabled, cx),
+            ))
+            .when_some(desktop.error.as_deref(), |this, error| {
+                this.child(field_error("desktop-error", error, palette))
+            });
         let about = v_flex()
             .gap(px(10.0))
             .child(
@@ -3075,6 +3103,7 @@ impl ZipBoxApp {
             .gap(px(20.0))
             .pt(px(4.0))
             .child(settings_section("外观", appearance, palette))
+            .child(settings_section("后台运行", background, palette))
             .child(settings_section("预览", preview, palette))
             .child(settings_section("关于", about, palette))
             .into_any_element()

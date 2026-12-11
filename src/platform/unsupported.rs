@@ -2,7 +2,40 @@ use std::path::Path;
 
 use gpui_kit::{BackgroundExecutor, Window};
 
-use super::{FormatAssociation, ShellMenuAction, ShellMenuLocation};
+use super::{FormatAssociation, InstanceClaim, ShellMenuAction, ShellMenuLocation, TrayAction};
+
+pub struct InstanceGuard;
+pub struct TrayHandle;
+
+impl TrayHandle {
+    pub fn set_staging_enabled(&self, _enabled: bool) {}
+}
+
+pub fn claim_instance(
+    _request: &[u8],
+    _callback: Box<dyn Fn(Vec<u8>) + Send + Sync>,
+) -> Result<InstanceClaim<InstanceGuard>, String> {
+    Ok(InstanceClaim::Primary(InstanceGuard))
+}
+
+pub fn start_tray(
+    _enabled: bool,
+    _callback: Box<dyn Fn(TrayAction) + Send + Sync>,
+) -> Result<TrayHandle, String> {
+    Err("当前平台不支持系统托盘".to_string())
+}
+
+pub fn launched_at_login() -> bool {
+    false
+}
+
+pub fn autostart_status() -> Result<bool, String> {
+    Err("当前平台不支持登录时启动".to_string())
+}
+
+pub fn set_autostart(_enabled: bool) -> Result<(), String> {
+    autostart_status().map(|_| ())
+}
 
 pub(super) fn is_registered() -> bool {
     false

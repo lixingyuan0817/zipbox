@@ -617,6 +617,14 @@ pub fn reveal_in_file_manager(path: &Path) {
         .spawn();
 }
 
+mod desktop;
 mod island;
 
-pub use island::{attach_island, hide_island, present_island, start_drag_monitor};
+pub use desktop::{
+    InstanceGuard, TrayHandle, autostart_pending_approval, autostart_status, claim_instance,
+    launched_at_login, set_autostart, start_tray,
+};
+pub use island::{
+    attach_island, hide_island, prepare_island_morph, present_island, start_drag_monitor,
+    stop_drag_monitor,
+};

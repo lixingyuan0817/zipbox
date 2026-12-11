@@ -174,6 +174,21 @@ pub struct FormatAssociation {
     pub is_default: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayAction {
+    OpenSettings,
+    OpenStaging,
+    ToggleStaging,
+    Quit,
+}
+
+pub enum InstanceClaim<G> {
+    Primary(G),
+    Forwarded,
+}
+
+pub const INSTANCE_MAX_REQUEST: usize = 1024 * 1024;
+
 #[test]
 fn shell_menu_flags_round_trip() {
     use ShellMenuAction::*;

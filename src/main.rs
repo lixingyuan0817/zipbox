@@ -2,6 +2,7 @@
 #![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
 mod app;
+mod desktop;
 mod platform;
 mod settings;
 mod staging;
@@ -68,6 +69,10 @@ fn main() {
         .peekable()
     };
     let mut arguments = arguments;
+    let background = arguments.peek().is_some_and(|flag| flag == "--background");
+    if background {
+        arguments.next();
+    }
     let action = arguments
         .peek()
         .and_then(|arg| arg.to_str())
@@ -77,6 +82,7 @@ fn main() {
     }
     let initial_paths: Vec<PathBuf> = arguments
         .map(PathBuf::from)
+        .filter_map(|path| std::path::absolute(path).ok())
         .filter(|path| match action {
             Some(action) => action.supports(path),
             None => path.is_file(),
@@ -88,7 +94,16 @@ fn main() {
         eprintln!("{}：没有有效的选中项。", action.label());
         return;
     }
-    let settings = settings::Settings::initialize();
+    let request = desktop::LaunchRequest::new(background, action, &initial_paths);
+    let instance = match desktop::ResidentInstance::claim(&request) {
+        Ok(Some(instance)) => instance,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("无法启动 ZipBox：{error}");
+            return;
+        }
+    };
+    let settings = settings::Settings::load();
     let appearance = settings.appearance;
 
     let app = gpui_kit::application().with_assets(ZipBoxAssets);
@@ -124,6 +139,7 @@ fn main() {
         (pending_open, launched)
     };
     app.run(move |cx| {
+        let launched_at_login = platform::launched_at_login();
         gpui_kit::init(cx);
         cx.set_global(settings);
         cx.set_window_appearance(match appearance {
@@ -138,13 +154,11 @@ fn main() {
         theme::apply(cx, appearance.resolve_dark(system_dark));
         register_keys(cx);
         staging::init(cx);
-        staging::start(cx);
         cx.set_quit_mode(QuitMode::Explicit);
-        let window_closed = cx.on_window_closed(|cx, _| staging::on_window_closed(cx));
+        desktop::init(cx);
+        instance.receive(cx);
+        let window_closed = cx.on_window_closed(staging::on_window_closed);
         cx.set_global(WindowClosedSubscription(window_closed));
-        if staging::enabled(cx) {
-            open_island_window(cx);
-        }
         #[cfg(target_os = "macos")]
         let initial_paths = {
             let mut paths = initial_paths;
@@ -152,33 +166,38 @@ fn main() {
             *launched.borrow_mut() = Some(cx.to_async());
             paths
         };
-        if initial_paths.is_empty() {
-            open_configuration_window(cx);
-        } else {
-            match action {
-                Some(ShellMenuAction::CompressZip) => {
-                    open_compression_window(
-                        initial_paths,
-                        Some(zipbox_engine::CreateFormat::Zip),
-                        cx,
-                    );
-                }
-                Some(ShellMenuAction::Compress7z) => {
-                    open_compression_window(
-                        initial_paths,
-                        Some(zipbox_engine::CreateFormat::SevenZ),
-                        cx,
-                    );
-                }
-                Some(ShellMenuAction::Compress) => open_compression_window(initial_paths, None, cx),
-                Some(ShellMenuAction::Extract(extraction)) => {
-                    open_archive_windows(initial_paths, Some(extraction), cx);
-                }
-                None => open_archive_windows(initial_paths, None, cx),
-            }
-        }
-        cx.activate(true);
+        let background = (background || launched_at_login) && desktop::resident(cx);
+        dispatch_launch(action, initial_paths, background, cx);
     });
+}
+
+pub(crate) fn dispatch_launch(
+    action: Option<ShellMenuAction>,
+    paths: Vec<PathBuf>,
+    background: bool,
+    cx: &mut App,
+) {
+    if paths.is_empty() {
+        if background {
+            return;
+        }
+        open_configuration_window(cx);
+    } else {
+        match action {
+            Some(ShellMenuAction::CompressZip) => {
+                open_compression_window(paths, Some(zipbox_engine::CreateFormat::Zip), cx);
+            }
+            Some(ShellMenuAction::Compress7z) => {
+                open_compression_window(paths, Some(zipbox_engine::CreateFormat::SevenZ), cx);
+            }
+            Some(ShellMenuAction::Compress) => open_compression_window(paths, None, cx),
+            Some(ShellMenuAction::Extract(extraction)) => {
+                open_archive_windows(paths, Some(extraction), cx);
+            }
+            None => open_archive_windows(paths, None, cx),
+        }
+    }
+    cx.activate(true);
 }
 
 fn open_compression_window(
@@ -213,6 +232,7 @@ fn open_compression_window(
 }
 
 pub(crate) fn open_configuration_window(cx: &mut App) {
+    desktop::refresh_autostart(cx);
     let existing = cx
         .try_global::<ConfigurationWindowHandle>()
         .map(|state| state.0);
@@ -281,38 +301,72 @@ fn open_archive_windows(paths: Vec<PathBuf>, extraction: Option<ShellExtraction>
     }
 }
 
-fn open_island_window(cx: &mut App) {
-    let window_size = size(px(staging::FEED_WIDTH), px(staging::FEED_HEIGHT));
-    let bounds = cx
-        .displays()
-        .first()
-        .map(|display| {
-            let visible = display.visible_bounds();
-            let x = visible.origin.x + (visible.size.width - px(staging::FEED_WIDTH)) / 2.0;
-            let y = visible.origin.y + px(staging::TOP_MARGIN);
-            WindowBounds::Windowed(Bounds::new(point(x, y), window_size))
-        })
-        .unwrap_or_else(|| WindowBounds::centered(None, window_size, cx));
-    let options = WindowOptions {
-        window_bounds: Some(bounds),
-        kind: WindowKind::PopUp,
-        window_background: WindowBackgroundAppearance::Transparent,
-        focus: false,
-        show: false,
-        is_resizable: false,
-        is_movable: false,
-        is_minimizable: false,
-        titlebar: None,
-        app_id: Some("zipbox".to_string()),
-        ..Default::default()
+fn open_island_window(
+    presentation: staging::IslandPresentation,
+    show_panel: bool,
+    cx: &mut App,
+) -> Task<Result<AnyWindowHandle>> {
+    let feeding = presentation == staging::IslandPresentation::Feeding;
+    let options = if feeding {
+        let window_size = size(px(staging::FEED_WIDTH), px(staging::FEED_HEIGHT));
+        let bounds = cx
+            .displays()
+            .first()
+            .map(|display| {
+                let visible = display.visible_bounds();
+                let x = visible.origin.x + (visible.size.width - px(staging::FEED_WIDTH)) / 2.0;
+                let y = visible.origin.y + px(staging::TOP_MARGIN);
+                WindowBounds::Windowed(Bounds::new(point(x, y), window_size))
+            })
+            .unwrap_or_else(|| WindowBounds::centered(None, window_size, cx));
+        WindowOptions {
+            window_bounds: Some(bounds),
+            kind: WindowKind::PopUp,
+            window_background: WindowBackgroundAppearance::Transparent,
+            focus: false,
+            show: false,
+            is_resizable: false,
+            is_movable: false,
+            is_minimizable: false,
+            titlebar: None,
+            app_id: Some("zipbox".to_string()),
+            ..Default::default()
+        }
+    } else {
+        WindowOptions {
+            window_bounds: Some(WindowBounds::centered(
+                None,
+                size(px(staging::PANEL_WIDTH), px(staging::PANEL_HEIGHT)),
+                cx,
+            )),
+            window_min_size: Some(size(px(400.0), px(260.0))),
+            window_background: WindowBackgroundAppearance::Opaque,
+            show: show_panel,
+            focus: show_panel,
+            app_id: Some("zipbox".to_string()),
+            ..TitleBar::window_options()
+        }
     };
-    cx.open_window(options, |window, cx| {
-        let view = cx.new(|cx| ui::island::IslandView::new(window, cx));
-        staging::register_island_window(cx, window.window_handle());
-        platform::island_attach(window);
-        cx.new(|cx| gpui_kit::base::Root::new(view, window, cx).bg(transparent_black()))
-    })
-    .detach_and_log_err(cx);
+    let task = cx.open_window(options, move |window, cx| {
+        if !feeding {
+            platform::initialize_window(window);
+            window.set_window_title("暂存区");
+            window.on_window_should_close(cx, |_, cx| {
+                staging::request_close(cx);
+                false
+            });
+        }
+        let view = cx.new(|cx| ui::island::IslandView::new(window, feeding, cx));
+        cx.new(|cx| {
+            let root = gpui_kit::base::Root::new(view, window, cx);
+            if feeding {
+                root.bg(transparent_black())
+            } else {
+                root
+            }
+        })
+    });
+    cx.spawn(async move |_| task.await.map(Into::into))
 }
 
 fn register_keys(cx: &mut App) {

@@ -108,11 +108,7 @@ pub(super) fn window_controls(
     )
     .on_click(cx.listener(|this, _, window, cx| {
         this.hide_window_menu(cx);
-        if cx.windows().len() > 1 {
-            window.remove_window();
-        } else {
-            cx.quit();
-        }
+        window.remove_window();
     }));
     h_flex()
         .id("window-controls")

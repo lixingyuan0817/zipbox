@@ -589,6 +589,7 @@ pub(crate) struct ZipBoxApp {
     pub(crate) system_dark: bool,
     _appearance_subscription: Subscription,
     _settings_subscription: Subscription,
+    _desktop_subscription: Subscription,
     pub(crate) list_focus: FocusHandle,
     pub(crate) quicklook_focus: FocusHandle,
     pub(crate) modal_focus: FocusHandle,
@@ -619,11 +620,22 @@ pub(crate) struct ZipBoxApp {
     sidebar_task: Option<Task<()>>,
     pub(crate) quicklook: Option<QuickLookState>,
     quicklook_task: Option<Task<()>>,
-    pub(crate) cache_dir: Arc<tempfile::TempDir>,
+    cache_dir: std::cell::OnceCell<tempfile::TempDir>,
     next_cache_id: u64,
 }
 
 impl ZipBoxApp {
+    fn cache_directory(&self) -> &Path {
+        self.cache_dir
+            .get_or_init(|| {
+                tempfile::Builder::new()
+                    .prefix("zipbox-cache-")
+                    .tempdir()
+                    .unwrap_or_else(|_| tempfile::tempdir().expect("temporary cache directory"))
+            })
+            .path()
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         platform::initialize_window(window);
         let settings = Settings::load();
@@ -653,6 +665,8 @@ impl ZipBoxApp {
             this.apply_dark(this.settings.appearance.resolve_dark(this.system_dark), cx);
             cx.notify();
         });
+        let desktop_subscription =
+            cx.observe_global::<crate::desktop::DesktopState>(|_, cx| cx.notify());
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索文件…"));
         let search_subscription = cx.subscribe_in(
             &search_input,
@@ -663,12 +677,7 @@ impl ZipBoxApp {
                 }
             },
         );
-        let cache_dir = Arc::new(
-            tempfile::Builder::new()
-                .prefix("zipbox-cache-")
-                .tempdir()
-                .unwrap_or_else(|_| tempfile::tempdir().expect("temporary cache directory")),
-        );
+        let cache_dir = std::cell::OnceCell::new();
         Self {
             tabs: Vec::new(),
             active: None,
@@ -681,6 +690,7 @@ impl ZipBoxApp {
             system_dark,
             _appearance_subscription: appearance_subscription,
             _settings_subscription: settings_subscription,
+            _desktop_subscription: desktop_subscription,
             list_focus,
             quicklook_focus,
             modal_focus,
@@ -1570,7 +1580,7 @@ impl ZipBoxApp {
             generation,
         });
         let hover_path = row.path.clone();
-        let cache_dir = self.cache_dir.path().join("preview");
+        let cache_dir = self.cache_directory().join("preview");
         let task = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(320))
@@ -1702,7 +1712,7 @@ impl ZipBoxApp {
             return;
         }
         let preview_path = row.path.clone();
-        let cache_dir = self.cache_dir.path().join("preview");
+        let cache_dir = self.cache_directory().join("preview");
         let task = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(140))
@@ -1824,7 +1834,7 @@ impl ZipBoxApp {
         if password_needed {
             return;
         }
-        let cache_dir = self.cache_dir.path().join("preview");
+        let cache_dir = self.cache_directory().join("preview");
         // Do not seed the editor from a cached or shorter sidebar preview.
         self.quicklook_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
@@ -2294,7 +2304,7 @@ impl ZipBoxApp {
         let entry = entry.clone();
         let password = level.password.clone();
         self.next_cache_id += 1;
-        let nested_dir = self.cache_dir.path().join("nested").join(format!(
+        let nested_dir = self.cache_directory().join("nested").join(format!(
             "{}-{}",
             self.next_cache_id,
             cache_safe_name(entry.name())
@@ -3743,8 +3753,7 @@ impl ZipBoxApp {
         }
         self.next_cache_id += 1;
         let staging = self
-            .cache_dir
-            .path()
+            .cache_directory()
             .join("drag")
             .join(self.next_cache_id.to_string());
         std::fs::create_dir_all(&staging).ok()?;

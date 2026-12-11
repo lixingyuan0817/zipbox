@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::{Mutex, mpsc};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND as ComHwnd, POINTL};
@@ -10,11 +11,14 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::core::{Ref, Result, implement, w};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -33,7 +37,30 @@ const PROBE_TIMER: usize = 1;
 static ISLAND_HWND: AtomicIsize = AtomicIsize::new(0);
 static PROBE_HWND: AtomicIsize = AtomicIsize::new(0);
 static PROBE_GENERATION: AtomicUsize = AtomicUsize::new(0);
-static MONITOR: OnceLock<Mutex<MonitorState>> = OnceLock::new();
+static MONITOR: Mutex<Option<MonitorState>> = Mutex::new(None);
+static MONITOR_THREADS: Mutex<Option<MonitorThreads>> = Mutex::new(None);
+
+struct MonitorThreads {
+    probe: Option<(JoinHandle<()>, isize)>,
+    hook: Option<(JoinHandle<()>, u32)>,
+}
+
+impl Drop for MonitorThreads {
+    fn drop(&mut self) {
+        if let Some((_, thread_id)) = &self.hook {
+            unsafe { PostThreadMessageW(*thread_id, WM_QUIT, 0, 0) };
+        }
+        if let Some((_, hwnd)) = &self.probe {
+            unsafe { PostMessageW(*hwnd as HWND, WM_CLOSE, 0, 0) };
+        }
+        if let Some((hook, _)) = self.hook.take() {
+            let _ = hook.join();
+        }
+        if let Some((probe, _)) = self.probe.take() {
+            let _ = probe.join();
+        }
+    }
+}
 
 struct MonitorState {
     callback: Box<dyn Fn(IslandDragEvent) + Send + Sync>,
@@ -47,29 +74,26 @@ struct MonitorState {
     last_move_emit: Instant,
 }
 
-fn log(_message: impl AsRef<str>) {
-    #[cfg(debug_assertions)]
-    {
-        use std::io::Write as _;
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(std::env::temp_dir().join("zipbox-island.log"))
-        {
-            let _ = file.write_all(format!("[monitor] {}\n", _message.as_ref()).as_bytes());
-        }
-    }
-}
-
-pub fn attach_island(hwnd: isize) {
+pub fn attach_island(hwnd: isize, _feeding: bool) {
     ISLAND_HWND.store(hwnd, Ordering::SeqCst);
 }
 
-pub fn present_island(hwnd: isize, visible: bool, on_cursor_monitor: bool) -> bool {
+pub fn present_island(hwnd: isize, feeding: bool, on_cursor_monitor: bool) -> bool {
     if hwnd == 0 {
         return false;
     }
     unsafe {
+        if !feeding {
+            return SetWindowPos(
+                hwnd as HWND,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE,
+            ) != 0;
+        }
         let mut rect = RECT::default();
         if GetWindowRect(hwnd as HWND, &mut rect) == 0 {
             return false;
@@ -97,16 +121,21 @@ pub fn present_island(hwnd: isize, visible: bool, on_cursor_monitor: bool) -> bo
         let margin = TOP_MARGIN_LOGICAL * dpi / 96;
         let x = info.rcWork.left + (info.rcWork.right - info.rcWork.left - width) / 2;
         let y = info.rcWork.top + margin;
-        let mut flags = SWP_NOACTIVATE;
-        if visible {
-            flags |= SWP_SHOWWINDOW;
-        }
-        SetWindowPos(hwnd as HWND, HWND_TOPMOST, x, y, width, height, flags) != 0
+        SetWindowPos(
+            hwnd as HWND,
+            HWND_TOPMOST,
+            x,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        ) != 0
     }
 }
 
 pub fn hide_island(hwnd: isize) {
     if hwnd != 0 {
+        let _ = ISLAND_HWND.compare_exchange(hwnd, 0, Ordering::SeqCst, Ordering::SeqCst);
         unsafe { ShowWindow(hwnd as HWND, SW_HIDE) };
     }
 }
@@ -114,36 +143,79 @@ pub fn hide_island(hwnd: isize) {
 pub fn start_drag_monitor(
     callback: Box<dyn Fn(IslandDragEvent) + Send + Sync>,
 ) -> std::result::Result<(), String> {
-    if MONITOR.get().is_some() {
+    let mut threads = MONITOR_THREADS.lock().map_err(|error| error.to_string())?;
+    if threads.is_some() {
         return Ok(());
     }
-    MONITOR
-        .set(Mutex::new(MonitorState {
-            callback,
-            button_down: false,
-            generation: 0,
-            source_thread: 0,
-            detected: false,
-            rejected: false,
-            start: POINT::default(),
-            last_probe: Instant::now(),
-            last_move_emit: Instant::now(),
-        }))
-        .map_err(|_| "拖动监听状态已初始化".to_string())?;
+    *MONITOR.lock().map_err(|error| error.to_string())? = Some(MonitorState {
+        callback,
+        button_down: false,
+        generation: 0,
+        source_thread: 0,
+        detected: false,
+        rejected: false,
+        start: POINT::default(),
+        last_probe: Instant::now(),
+        last_move_emit: Instant::now(),
+    });
+    match start_monitor_threads() {
+        Ok(started) => {
+            *threads = Some(started);
+            Ok(())
+        }
+        Err(error) => {
+            MONITOR
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            Err(error)
+        }
+    }
+}
 
+pub fn stop_drag_monitor() {
+    let mut threads = MONITOR_THREADS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    MONITOR
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    // Join both loops before permitting another start, so queued probe messages
+    // and the old hook cannot be delivered to the replacement callback.
+    drop(threads.take());
+    PROBE_GENERATION.store(0, Ordering::SeqCst);
+}
+
+fn start_monitor_threads() -> std::result::Result<MonitorThreads, String> {
     let (ready, started) = mpsc::sync_channel(1);
-    std::thread::Builder::new()
+    let probe = thread::Builder::new()
         .name("zipbox-island-drop-probe".into())
         .spawn(move || run_probe_thread(ready))
         .map_err(|error| error.to_string())?;
-    started
-        .recv_timeout(Duration::from_secs(3))
-        .map_err(|error| error.to_string())??;
+    let probe_hwnd = match started
+        .recv()
+        .map_err(|error| error.to_string())
+        .and_then(|result| result)
+    {
+        Ok(hwnd) => hwnd,
+        Err(error) => {
+            let _ = probe.join();
+            return Err(error);
+        }
+    };
+    let mut threads = MonitorThreads {
+        probe: Some((probe, probe_hwnd)),
+        hook: None,
+    };
 
     let (ready, started) = mpsc::sync_channel(1);
-    std::thread::Builder::new()
+    let hook_thread = thread::Builder::new()
         .name("zipbox-island-monitor".into())
         .spawn(move || unsafe {
+            // Establish the queue before publishing the thread ID for shutdown.
+            let mut message = MSG::default();
+            PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
             let hook = SetWindowsHookExW(
                 WH_MOUSE_LL,
                 Some(mouse_hook),
@@ -154,20 +226,25 @@ pub fn start_drag_monitor(
                 let _ = ready.send(Err(std::io::Error::last_os_error().to_string()));
                 return;
             }
-            log("mouse hook installed");
-            let _ = ready.send(Ok(()));
-            message_loop();
+            if ready.send(Ok(GetCurrentThreadId())).is_ok() {
+                message_loop();
+            }
             UnhookWindowsHookEx(hook);
         })
         .map_err(|error| error.to_string())?;
-    let result = started
-        .recv_timeout(Duration::from_secs(3))
-        .map_err(|error| error.to_string())?;
-    if result.is_err() {
-        let probe = PROBE_HWND.load(Ordering::SeqCst) as HWND;
-        unsafe { PostMessageW(probe, WM_CLOSE, 0, 0) };
-    }
-    result
+    let hook_id = match started
+        .recv()
+        .map_err(|error| error.to_string())
+        .and_then(|result| result)
+    {
+        Ok(id) => id,
+        Err(error) => {
+            let _ = hook_thread.join();
+            return Err(error);
+        }
+    };
+    threads.hook = Some((hook_thread, hook_id));
+    Ok(threads)
 }
 
 fn message_loop() {
@@ -180,7 +257,7 @@ fn message_loop() {
     }
 }
 
-fn run_probe_thread(ready: mpsc::SyncSender<std::result::Result<(), String>>) {
+fn run_probe_thread(ready: mpsc::SyncSender<std::result::Result<isize, String>>) {
     unsafe {
         if let Err(error) = OleInitialize(None) {
             let _ = ready.send(Err(error.to_string()));
@@ -189,8 +266,7 @@ fn run_probe_thread(ready: mpsc::SyncSender<std::result::Result<(), String>>) {
         match create_probe_window() {
             Ok(hwnd) => {
                 PROBE_HWND.store(hwnd as isize, Ordering::SeqCst);
-                log("OLE file-format probe ready");
-                if ready.send(Ok(())).is_ok() {
+                if ready.send(Ok(hwnd as isize)).is_ok() {
                     message_loop();
                 }
                 PROBE_HWND.store(0, Ordering::SeqCst);
@@ -214,7 +290,7 @@ fn create_probe_window() -> std::result::Result<HWND, String> {
             lpszClassName: w!("ZipBox.FileDragProbe").as_ptr(),
             ..std::mem::zeroed()
         };
-        if RegisterClassW(&class) == 0 {
+        if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
             return Err(std::io::Error::last_os_error().to_string());
         }
         let hwnd = CreateWindowExW(
@@ -265,15 +341,16 @@ unsafe extern "system" fn probe_wndproc(
 ) -> LRESULT {
     match message {
         WM_PROBE => {
-            let source_thread = MONITOR.get().and_then(|monitor| {
-                let state = monitor.lock().ok()?;
+            let source_thread = (|| {
+                let monitor = MONITOR.lock().ok()?;
+                let state = monitor.as_ref()?;
                 (state.button_down
                     && state.generation == wparam
                     && !state.detected
                     && !state.rejected
                     && state.source_thread != 0)
                     .then_some(state.source_thread)
-            });
+            })();
             if source_thread.is_some_and(source_can_drag) {
                 let mut cursor = POINT::default();
                 unsafe {
@@ -383,8 +460,8 @@ fn offers_files(data: &IDataObject) -> bool {
 }
 
 fn resolve_probe(generation: usize, files: bool) {
-    if let Some(monitor) = MONITOR.get()
-        && let Ok(mut state) = monitor.lock()
+    if let Ok(mut monitor) = MONITOR.lock()
+        && let Some(state) = monitor.as_mut()
         && state.button_down
         && state.generation == generation
         && !state.detected
@@ -396,13 +473,12 @@ fn resolve_probe(generation: usize, files: bool) {
             (state.callback)(IslandDragEvent::FileDragStarted);
         }
     }
-    log(format!("active OLE drag offers files={files}"));
 }
 
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32
-        && let Some(monitor) = MONITOR.get()
-        && let Ok(mut state) = monitor.lock()
+        && let Ok(mut monitor) = MONITOR.lock()
+        && let Some(state) = monitor.as_mut()
     {
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
         let probe = PROBE_HWND.load(Ordering::SeqCst) as HWND;

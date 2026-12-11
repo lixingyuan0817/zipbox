@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::assets::IconName as AppIcon;
-use gpui_kit::base::{Spring, spring};
+use gpui_kit::base::{Spring, animation::cubic_bezier, spring};
 use gpui_kit::component::{
     Icon, StyledExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
@@ -15,20 +15,18 @@ use zipbox_engine::{CreateFormat, ProgressUpdate};
 use super::components::{icon_button, kit_button};
 use crate::platform;
 use crate::staging::{
-    self, HintKind, IslandPresentation, PANEL_HEIGHT, PANEL_WIDTH, StagingItem, StagingJob,
-    StagingStore,
+    self, HintKind, IslandMorph, IslandPresentation, StagingItem, StagingJob, StagingStore,
 };
-use crate::theme::{Palette, TEXT_CAPTION};
+use crate::theme::{
+    Palette, RADIUS_CONTROL, RADIUS_POPOVER, RADIUS_SURFACE, TEXT_BODY, TEXT_CAPTION,
+};
 use crate::util::{color, format_size};
 
-const SURFACE_RADIUS: f32 = 24.0;
-const HEADER_HEIGHT: f32 = 40.0;
+const HEADER_HEIGHT: f32 = super::TITLEBAR_HEIGHT;
 const FOOTER_HEIGHT: f32 = 42.0;
 const ROW_HEIGHT: f32 = 32.0;
-const VISIBLE_ROWS: usize = 5;
 
 const FEED_BLACK: u32 = 0x0B0B0C;
-const MENU_BLACK: u32 = 0x171719;
 const CAT_CREAM: u32 = 0xF6D8A8;
 
 const CAT_IDLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><path d="M7 12 6 3l10 6z" fill="#F6D8A8"/><path d="M33 12l1-9-10 6z" fill="#F6D8A8"/><rect x="6" y="8" width="28" height="27" rx="13" fill="#F6D8A8"/><path d="M2 22h5M2 26h5M38 22h-5M38 26h-5" stroke="#F6D8A8" stroke-opacity=".5" stroke-width="1.2" stroke-linecap="round"/><circle cx="11.5" cy="26" r="1.6" fill="#F2A6A6" fill-opacity=".6"/><circle cx="28.5" cy="26" r="1.6" fill="#F2A6A6" fill-opacity=".6"/><circle cx="15.5" cy="20.5" r="3.6" fill="#141416"/><circle cx="24.5" cy="20.5" r="3.6" fill="#141416"/><path d="M20 24.5l-1.5 1.5h3z" fill="#F2A6A6"/><path d="M18 28.5c1 1 3 1 4 0" stroke="#141416" stroke-width="1.4" stroke-linecap="round" fill="none"/></svg>"##;
@@ -43,22 +41,8 @@ fn amber(alpha: f32) -> Hsla {
     color(0xF6C177, alpha)
 }
 
-fn danger(alpha: f32) -> Hsla {
-    color(0xFF6B6B, alpha)
-}
-
-fn green(alpha: f32) -> Hsla {
-    color(0x30D158, alpha)
-}
-
-fn island_button(id: impl Into<ElementId>, cx: &App) -> Button {
-    kit_button(id).compact().rounded_full().custom(
-        ButtonCustomVariant::new(cx)
-            .foreground(white(0.80))
-            .hover_foreground(white(0.96))
-            .hover(white(0.10))
-            .active(white(0.16)),
-    )
+fn island_button(id: impl Into<ElementId>, _cx: &App) -> Button {
+    kit_button(id).ghost().compact().rounded_full()
 }
 
 fn island_icon_button(
@@ -85,10 +69,19 @@ pub(crate) struct IslandView {
     _blink_task: Task<()>,
     drop_over: bool,
     blink: bool,
+    feeding: bool,
+    feed_size: Size<Pixels>,
+    feed_top: Pixels,
+    titlebar_drag_armed: bool,
+    focus: FocusHandle,
 }
 
 impl IslandView {
-    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(window: &mut Window, feeding: bool, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        if !feeding {
+            window.focus(&focus, cx);
+        }
         let store = staging::store(cx);
         let subscription = cx.observe(&store, |_, _, cx| cx.notify());
         let appearance = cx.entity().downgrade();
@@ -128,6 +121,11 @@ impl IslandView {
             _blink_task: blink_task,
             drop_over: false,
             blink: false,
+            feeding,
+            feed_size: size(px(172.0), px(46.0)),
+            feed_top: px(4.0),
+            titlebar_drag_armed: false,
+            focus,
         }
     }
 
@@ -139,10 +137,7 @@ impl IslandView {
     }
 
     fn request_close(&mut self, cx: &mut Context<Self>) {
-        let store = staging::store(cx);
-        store.update(cx, |store, cx| store.request_clear(cx));
-        staging::sync_island(cx, false);
-        staging::quit_if_alone(cx);
+        staging::request_close(cx);
     }
 
     fn confirm_close(&mut self, cx: &mut Context<Self>) {
@@ -258,19 +253,20 @@ impl IslandView {
     }
 
     fn render_feeding(
-        &self,
+        &mut self,
         store: &Entity<StagingStore>,
         eye_x: f32,
         eye_y: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (excited, chomp, hint) = {
+        let (excited, chomp, hint, morphing) = {
             let state = store.read(cx);
             (
                 self.drop_over || state.feed_hover,
-                state.feed_chomp,
+                state.feed_chomp || state.presentation == IslandPresentation::Panel,
                 state.hint,
+                state.morph.is_some(),
             )
         };
         let hover = spring(
@@ -295,6 +291,9 @@ impl IslandView {
         .clamp(0.0, 1.0);
         let width = 172.0 + 22.0 * hover - 8.0 * bite;
         let height = 46.0 + 8.0 * hover - 6.0 * bite;
+        if store.read(cx).morph.is_none() {
+            self.feed_size = size(px(width), px(height));
+        }
         let cat_size = 34.0 + 5.0 * hover;
         let title = if chomp {
             "好吃！"
@@ -318,11 +317,13 @@ impl IslandView {
             .id("island-feed")
             .w(px(width))
             .h(px(height))
-            .rounded(px(height / 2.0))
-            .bg(color(FEED_BLACK, 1.0))
-            .border_1()
-            .border_color(if excited { amber(0.60) } else { white(0.10) })
-            .shadow_lg()
+            .when(!morphing, |this| {
+                this.rounded(px(height / 2.0))
+                    .bg(color(FEED_BLACK, 1.0))
+                    .border_1()
+                    .border_color(if excited { amber(0.60) } else { white(0.10) })
+                    .shadow_lg()
+            })
             .px(px(12.0))
             .gap(px(9.0))
             .items_center()
@@ -350,7 +351,95 @@ impl IslandView {
             .into_any_element()
     }
 
-    fn render_item_row(&self, item: &StagingItem, busy: bool, cx: &Context<Self>) -> AnyElement {
+    fn render_morph(
+        &mut self,
+        morph: IslandMorph,
+        palette: Palette,
+        store: &Entity<StagingStore>,
+        eye_x: f32,
+        eye_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let linear = (morph.started.elapsed().as_secs_f32()
+            / staging::ISLAND_MORPH_DURATION.as_secs_f32())
+        .clamp(0.0, 1.0);
+        if linear < 1.0 {
+            window.request_animation_frame();
+        }
+        let phase = cubic_bezier(0.25, 0.65, 0.25, 1.0)(linear);
+        let from = Bounds::new(
+            point(
+                morph.source.origin.x + (morph.source.size.width - self.feed_size.width) / 2.0,
+                morph.source.origin.y + self.feed_top,
+            ),
+            self.feed_size,
+        );
+        let lerp = |from: Pixels, to: Pixels| from + (to - from) * phase;
+        let rect = Bounds::new(
+            point(
+                lerp(from.origin.x, morph.target.origin.x),
+                lerp(from.origin.y, morph.target.origin.y),
+            ),
+            size(
+                lerp(from.size.width, morph.target.size.width),
+                lerp(from.size.height, morph.target.size.height),
+            ),
+        );
+        let radius = lerp(from.size.height / 2.0, px(RADIUS_SURFACE));
+        let feed_alpha = (1.0 - linear / 0.36).clamp(0.0, 1.0);
+        let panel_alpha = ((linear - 0.32) / 0.54).clamp(0.0, 1.0);
+        let color_phase = ((linear - 0.10) / 0.55).clamp(0.0, 1.0);
+        let background = color(FEED_BLACK, 1.0).blend(palette.background.alpha(color_phase));
+        let feed = (feed_alpha > 0.0).then(|| self.render_feeding(store, eye_x, eye_y, window, cx));
+        let panel = (panel_alpha > 0.0)
+            .then(|| self.render_panel(palette, store, eye_x, eye_y, radius, cx));
+        div()
+            .size_full()
+            .relative()
+            .child(
+                div()
+                    .absolute()
+                    .left(rect.origin.x)
+                    .top(rect.origin.y)
+                    .w(rect.size.width)
+                    .h(rect.size.height)
+                    .rounded(radius)
+                    .bg(background)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .when_some(feed, |this, feed| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top((rect.size.height - from.size.height) / 2.0)
+                                .left((rect.size.width - from.size.width) / 2.0)
+                                .opacity(feed_alpha)
+                                .child(feed),
+                        )
+                    })
+                    .when_some(panel, |this, panel| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full()
+                                .opacity(panel_alpha)
+                                .child(panel),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_item_row(
+        &self,
+        item: &StagingItem,
+        busy: bool,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let id = item.id;
         let name = item.name.clone();
         let meta = if item.missing {
@@ -378,27 +467,28 @@ impl IslandView {
                 "island-item-{id}"
             ))))
             .h(px(ROW_HEIGHT))
+            .flex_shrink_0()
             .w_full()
             .px(px(8.0))
             .gap(px(8.0))
             .items_center()
-            .rounded(px(8.0))
-            .hover(|this| this.bg(white(0.06)))
+            .rounded(px(RADIUS_CONTROL))
+            .hover(|this| this.bg(palette.hover))
             .child(Icon::new(icon).size(px(14.0)).text_color(if item.is_dir {
-                amber(0.9)
+                palette.control
             } else {
-                white(0.55)
+                palette.secondary
             }))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(12.0))
+                    .text_size(px(TEXT_BODY))
                     .text_color(if item.missing {
-                        danger(0.95)
+                        palette.error_text
                     } else {
-                        white(0.90)
+                        palette.text
                     })
                     .child(name),
             )
@@ -407,9 +497,9 @@ impl IslandView {
                     .flex_shrink_0()
                     .text_size(px(TEXT_CAPTION))
                     .text_color(if item.missing {
-                        danger(0.95)
+                        palette.error_text
                     } else {
-                        white(0.42)
+                        palette.secondary
                     })
                     .child(meta),
             )
@@ -417,7 +507,13 @@ impl IslandView {
             .into_any_element()
     }
 
-    fn render_progress(&self, job: &StagingJob, cx: &Context<Self>) -> AnyElement {
+    fn render_progress(
+        &self,
+        job: &StagingJob,
+        palette: Palette,
+        radius: Pixels,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let progress = job
             .progress
             .lock()
@@ -441,7 +537,12 @@ impl IslandView {
         };
         h_flex()
             .h(px(FOOTER_HEIGHT))
+            .flex_shrink_0()
             .w_full()
+            .border_t_1()
+            .border_color(palette.separator)
+            .bg(palette.toolbar)
+            .rounded_b(radius)
             .px(px(12.0))
             .gap(px(10.0))
             .items_center()
@@ -459,14 +560,14 @@ impl IslandView {
                                     .min_w_0()
                                     .truncate()
                                     .text_size(px(TEXT_CAPTION))
-                                    .text_color(white(0.55))
+                                    .text_color(palette.secondary)
                                     .child(current),
                             )
                             .child(
                                 div()
                                     .flex_shrink_0()
                                     .text_size(px(TEXT_CAPTION))
-                                    .text_color(white(0.35))
+                                    .text_color(palette.tertiary)
                                     .child(format!("{:.0}%", ratio * 100.0)),
                             ),
                     )
@@ -475,13 +576,13 @@ impl IslandView {
                             .h(px(3.0))
                             .w_full()
                             .rounded_full()
-                            .bg(white(0.14))
+                            .bg(palette.control_track)
                             .child(
                                 div()
                                     .h_full()
                                     .w(relative(ratio))
                                     .rounded_full()
-                                    .bg(amber(0.9)),
+                                    .bg(palette.control),
                             ),
                     ),
             )
@@ -495,6 +596,7 @@ impl IslandView {
     fn render_result(
         &self,
         store: &Entity<StagingStore>,
+        palette: Palette,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let result = store.read(cx).result.as_ref()?;
@@ -508,8 +610,12 @@ impl IslandView {
             .px(px(10.0))
             .gap(px(8.0))
             .items_center()
-            .rounded(px(9.0))
-            .bg(if success { green(0.12) } else { danger(0.14) })
+            .rounded(px(RADIUS_CONTROL))
+            .bg(if success {
+                palette.success.opacity(0.12)
+            } else {
+                palette.danger.opacity(0.12)
+            })
             .child(
                 Icon::new(if success {
                     AppIcon::Check
@@ -517,7 +623,11 @@ impl IslandView {
                     AppIcon::CircleAlert
                 })
                 .size(px(14.0))
-                .text_color(if success { green(0.95) } else { danger(0.95) }),
+                .text_color(if success {
+                    palette.success
+                } else {
+                    palette.error_text
+                }),
             )
             .child(
                 div()
@@ -525,7 +635,11 @@ impl IslandView {
                     .min_w_0()
                     .truncate()
                     .text_size(px(TEXT_CAPTION))
-                    .text_color(if success { white(0.80) } else { danger(0.95) })
+                    .text_color(if success {
+                        palette.text
+                    } else {
+                        palette.error_text
+                    })
                     .child(message),
             );
         if let Some(path) = path {
@@ -549,7 +663,7 @@ impl IslandView {
         Some(row.into_any_element())
     }
 
-    fn render_compress_menu(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_compress_menu(&self, palette: Palette, cx: &Context<Self>) -> AnyElement {
         let mut menu = v_flex()
             .id("island-format-menu")
             .absolute()
@@ -558,10 +672,10 @@ impl IslandView {
             .w(px(172.0))
             .p(px(4.0))
             .gap(px(1.0))
-            .rounded(px(14.0))
-            .bg(color(MENU_BLACK, 1.0))
+            .rounded(px(RADIUS_POPOVER))
+            .bg(palette.popover)
             .border_1()
-            .border_color(white(0.10))
+            .border_color(palette.border)
             .shadow_lg();
         for format in [CreateFormat::Zip, CreateFormat::SevenZ, CreateFormat::TarGz] {
             menu = menu.child(
@@ -575,25 +689,25 @@ impl IslandView {
                     .px(px(8.0))
                     .gap(px(8.0))
                     .items_center()
-                    .rounded(px(7.0))
+                    .rounded(px(RADIUS_CONTROL))
                     .cursor_pointer()
-                    .hover(|this| this.bg(white(0.08)))
+                    .hover(|this| this.bg(palette.hover))
                     .child(
                         Icon::new(AppIcon::FileArchive)
                             .size(px(14.0))
-                            .text_color(amber(0.9)),
+                            .text_color(palette.control),
                     )
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(12.0))
-                            .text_color(white(0.88))
+                            .text_size(px(TEXT_BODY))
+                            .text_color(palette.text)
                             .child(format.label()),
                     )
                     .child(
                         div()
                             .text_size(px(TEXT_CAPTION))
-                            .text_color(white(0.38))
+                            .text_color(palette.tertiary)
                             .child(format!(".{}", format.extension())),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -610,6 +724,7 @@ impl IslandView {
         store: &Entity<StagingStore>,
         eye_x: f32,
         eye_y: f32,
+        radius: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = store.read(cx);
@@ -638,6 +753,7 @@ impl IslandView {
                 .gap(px(8.0))
                 .items_center()
                 .bg(palette.toolbar)
+                .rounded_t(radius)
                 .border_b_1()
                 .border_color(palette.separator)
                 .child(app_icon)
@@ -684,6 +800,7 @@ impl IslandView {
                 .gap(px(8.0))
                 .items_center()
                 .bg(palette.toolbar)
+                .rounded_t(radius)
                 .border_b_1()
                 .border_color(palette.separator)
                 .child(app_icon)
@@ -695,6 +812,7 @@ impl IslandView {
                         .text_size(px(14.0))
                         .font_medium()
                         .text_color(palette.text)
+                        .window_control_area(WindowControlArea::Drag)
                         .child(title),
                 )
                 .child(
@@ -709,7 +827,12 @@ impl IslandView {
                         .text_color(palette.secondary)
                         .child(format!("{count}")),
                 )
-                .child(div().flex_1())
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                )
                 .when(!busy && alone, |this| {
                     this.child(
                         icon_button(
@@ -726,7 +849,7 @@ impl IslandView {
                             .compact()
                             .size(px(26.0))
                             .rounded_full()
-                            .icon(Icon::new(AppIcon::X).size(px(14.0)))
+                            .icon(Icon::default().data(super::POWER_ICON_SVG))
                             .accessibility_label("关闭暂存区（清空）")
                             .tooltip("关闭暂存区（清空）")
                             .custom(
@@ -749,17 +872,17 @@ impl IslandView {
                 .px(px(10.0))
                 .gap(px(6.0))
                 .items_center()
-                .rounded(px(8.0))
-                .bg(amber(0.12))
+                .rounded(px(RADIUS_CONTROL))
+                .bg(palette.selected)
                 .child(
                     Icon::new(AppIcon::Download)
                         .size(px(12.0))
-                        .text_color(amber(0.95)),
+                        .text_color(palette.control),
                 )
                 .child(
                     div()
                         .text_size(px(TEXT_CAPTION))
-                        .text_color(amber(0.95))
+                        .text_color(palette.control)
                         .child(match state.hint {
                             Some(HintKind::Internal { count }) => {
                                 format!("松开以继续添加 {count} 项")
@@ -775,7 +898,9 @@ impl IslandView {
             .min_h_0()
             .w_full()
             .px(px(10.0))
+            .py(px(6.0))
             .gap(px(1.0))
+            .overflow_y_scroll()
             .when(busy || confirm, |this| this.opacity(0.45));
         if state.items.is_empty() {
             list = list.child(
@@ -788,49 +913,40 @@ impl IslandView {
                     .child(
                         div()
                             .text_size(px(TEXT_CAPTION))
-                            .text_color(white(0.55))
+                            .text_color(palette.secondary)
                             .child("暂存区为空"),
                     )
                     .child(
                         div()
                             .text_size(px(TEXT_CAPTION))
-                            .text_color(white(0.32))
+                            .text_color(palette.secondary)
                             .child("把文件拖进来喂我"),
                     ),
             );
         } else {
-            for item in state.items.iter().take(VISIBLE_ROWS) {
-                list = list.child(self.render_item_row(item, busy || confirm, cx));
-            }
-            if count > VISIBLE_ROWS {
-                list = list.child(
-                    h_flex()
-                        .h(px(24.0))
-                        .w_full()
-                        .px(px(8.0))
-                        .items_center()
-                        .text_size(px(TEXT_CAPTION))
-                        .text_color(white(0.38))
-                        .child(format!("还有 {} 项", count - VISIBLE_ROWS)),
-                );
+            for item in &state.items {
+                list = list.child(self.render_item_row(item, busy || confirm, palette, cx));
             }
         }
 
-        let result_row = self.render_result(store, cx);
+        let result_row = self.render_result(store, palette, cx);
 
         let footer = if let Some(job) = state.job.as_ref() {
-            self.render_progress(job, cx)
+            self.render_progress(job, palette, radius, cx)
         } else {
             let compress = {
-                let button =
-                    island_icon_button("island-compress", AppIcon::Package, "压缩暂存文件", cx)
-                        .on_click(cx.listener(|_this, _, _, cx| {
-                            let store = staging::store(cx);
-                            store.update(cx, |store, cx| {
-                                store.compress_menu = !store.compress_menu;
-                                cx.notify();
-                            });
-                        }));
+                let button = kit_button("island-compress")
+                    .compact()
+                    .icon(Icon::new(AppIcon::Package).size(px(14.0)))
+                    .label("压缩")
+                    .tooltip("压缩暂存文件")
+                    .on_click(cx.listener(|_this, _, _, cx| {
+                        let store = staging::store(cx);
+                        store.update(cx, |store, cx| {
+                            store.compress_menu = !store.compress_menu;
+                            cx.notify();
+                        });
+                    }));
                 div()
                     .id("island-compress-wrap")
                     .relative()
@@ -845,12 +961,19 @@ impl IslandView {
                             });
                         }
                     }))
-                    .when(menu_open, |this| this.child(self.render_compress_menu(cx)))
+                    .when(menu_open, |this| {
+                        this.child(self.render_compress_menu(palette, cx))
+                    })
                     .child(button)
             };
             h_flex()
                 .h(px(FOOTER_HEIGHT))
+                .flex_shrink_0()
                 .w_full()
+                .border_t_1()
+                .border_color(palette.separator)
+                .bg(palette.toolbar)
+                .rounded_b(radius)
                 .px(px(12.0))
                 .gap(px(8.0))
                 .items_center()
@@ -858,7 +981,7 @@ impl IslandView {
                     div()
                         .flex_1()
                         .text_size(px(TEXT_CAPTION))
-                        .text_color(white(0.32))
+                        .text_color(palette.secondary)
                         .child(if count == 0 {
                             "把文件拖进来喂我"
                         } else {
@@ -872,19 +995,42 @@ impl IslandView {
         v_flex()
             .id("island-panel")
             .relative()
-            .w(px(PANEL_WIDTH - 12.0))
-            .h(px(PANEL_HEIGHT - 10.0))
-            .rounded(px(SURFACE_RADIUS))
-            .bg(color(FEED_BLACK, 1.0))
-            .border_1()
-            .border_color(if drop_target {
-                amber(0.60)
-            } else {
-                white(0.14)
-            })
-            .shadow_lg()
+            .size_full()
+            .bg(palette.background)
+            .rounded(radius)
+            .text_color(palette.text)
             .overflow_hidden()
-            .child(titlebar)
+            .child(
+                div()
+                    .id("staging-titlebar")
+                    .flex_shrink_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, _| {
+                            this.titlebar_drag_armed = !window.default_prevented();
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| {
+                            this.titlebar_drag_armed = false;
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, _| {
+                        if event.pressed_button != Some(MouseButton::Left) {
+                            this.titlebar_drag_armed = false;
+                        } else if this.titlebar_drag_armed {
+                            this.titlebar_drag_armed = false;
+                            window.start_window_move();
+                        }
+                    }))
+                    .on_click(cx.listener(|_, event: &ClickEvent, window, _| {
+                        if event.click_count() >= 2 && !window.default_prevented() {
+                            platform::titlebar_double_click(window);
+                        }
+                    }))
+                    .child(titlebar),
+            )
             .when_some(drag_banner, |this, banner| this.child(banner))
             .when_some(result_row, |this, row| {
                 this.child(div().py(px(3.0)).child(row))
@@ -932,10 +1078,17 @@ impl Render for IslandView {
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         ));
-        let content = match presentation {
-            IslandPresentation::Hidden => div().into_any_element(),
-            IslandPresentation::Feeding => self.render_feeding(&store, eye_x, eye_y, window, cx),
-            IslandPresentation::Panel => self.render_panel(palette, &store, eye_x, eye_y, cx),
+        let morph = store.read(cx).morph;
+        if self.feeding
+            && let Some(morph) = morph
+        {
+            return self.render_morph(morph, palette, &store, eye_x, eye_y, window, cx);
+        }
+        let content = if self.feeding {
+            self.feed_top = px(4.0 + (1.0 - appear) * 6.0);
+            self.render_feeding(&store, eye_x, eye_y, window, cx)
+        } else {
+            self.render_panel(palette, &store, eye_x, eye_y, px(0.0), cx)
         };
 
         let mut root = div()
@@ -944,10 +1097,19 @@ impl Render for IslandView {
             .flex()
             .justify_center()
             .items_start()
-            .pt(px(4.0))
-            .px(px(6.0))
             .relative()
-            .top(px((1.0 - appear) * 6.0))
+            .when(self.feeding, |this| {
+                this.pt(px(4.0)).px(px(6.0)).top(px((1.0 - appear) * 6.0))
+            })
+            .when(!self.feeding, |this| {
+                this.bg(palette.background)
+                    .key_context("ZipBox")
+                    .track_focus(&self.focus)
+                    .on_action(
+                        cx.listener(|this, _: &crate::app::CloseTab, _, cx| this.request_close(cx)),
+                    )
+                    .on_action(|_: &crate::app::QuitZipBox, _, cx| cx.quit())
+            })
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.drop_over = false;
                 staging::drop_paths(cx, paths.paths().to_vec());
@@ -994,6 +1156,6 @@ impl Render for IslandView {
             }));
         }
 
-        root.child(content)
+        root.child(content).into_any_element()
     }
 }
