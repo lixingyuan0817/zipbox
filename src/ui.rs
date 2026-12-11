@@ -24,6 +24,7 @@ use gpui_kit::*;
 use zipbox_engine::{EngineError, OverwriteMode, PreviewPayload};
 
 use crate::app::*;
+use crate::platform::{self, reveal_in_file_manager};
 use crate::settings::AppearanceMode;
 use crate::theme::{
     LEADING_CAPTION, Palette, TEXT_BODY, TEXT_CAPTION, TEXT_TITLE, morph_spring, smooth_spring,
@@ -271,11 +272,7 @@ impl ZipBoxApp {
             }))
             .on_click(cx.listener(|_this, event: &ClickEvent, window, _cx| {
                 if event.click_count() >= 2 && !window.default_prevented() {
-                    #[cfg(target_os = "macos")]
-                    window.titlebar_double_click();
-                    // Windows toggles maximize natively through the drag areas.
-                    #[cfg(target_os = "linux")]
-                    window.zoom_window();
+                    platform::titlebar_double_click(window);
                 }
             }))
             .child(

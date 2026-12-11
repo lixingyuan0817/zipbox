@@ -306,12 +306,6 @@ pub fn apply(cx: &mut App, dark: bool) {
         theme.colors.link = palette.selection_indicator;
         theme.colors.link_hover = palette.selection_indicator;
         theme.colors.link_active = palette.selection_indicator;
-        theme.mono_font_family = if cfg!(target_os = "macos") {
-            "SF Mono".into()
-        } else if cfg!(target_os = "windows") {
-            "Cascadia Mono".into()
-        } else {
-            "JetBrains Mono".into()
-        };
+        theme.mono_font_family = crate::platform::MONO_FONT_FAMILY.into();
     });
 }

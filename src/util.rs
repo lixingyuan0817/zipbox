@@ -255,36 +255,6 @@ pub(crate) fn search_highlight_ranges(text: &str, lowercase_query: &str) -> Vec<
     highlights
 }
 
-pub fn reveal_in_file_manager(path: &Path) {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open")
-            .arg("-R")
-            .arg(path)
-            .spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{}", path.display()))
-            .spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let parent = path.parent().unwrap_or(path);
-        let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
-    }
-}
-
-pub fn open_in_file_manager(path: &Path) {
-    let target = if path.is_dir() {
-        path
-    } else {
-        path.parent().unwrap_or(path)
-    };
-    let _ = open::that(target);
-}
-
 pub fn cache_safe_name(name: &str) -> String {
     let safe: String = name
         .chars()

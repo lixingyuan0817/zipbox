@@ -2,7 +2,7 @@
 #![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
 mod app;
-mod associations;
+mod platform;
 mod settings;
 mod theme;
 mod ui;
@@ -38,7 +38,7 @@ use app::{
     OpenSelection, QuickLookAction, QuitZipBox, SaveQuickLook, SelectAllFiles, SettingsAction,
     ZipBoxApp,
 };
-use associations::ShellExtraction;
+use platform::ShellExtraction;
 use settings::AppearanceMode;
 
 struct ConfigurationWindowHandle(AnyWindowHandle);
@@ -176,7 +176,7 @@ fn open_archive_windows(paths: Vec<PathBuf>, extraction: Option<ShellExtraction>
             window_min_size: Some(size(px(900.0), px(520.0))),
             window_background: WindowBackgroundAppearance::Opaque,
             app_id: Some("zipbox".to_string()),
-            show: !cfg!(target_os = "macos"),
+            show: platform::SHOW_ARCHIVE_ON_CREATE,
             ..TitleBar::window_options()
         };
         #[cfg(target_os = "linux")]
@@ -186,65 +186,11 @@ fn open_archive_windows(paths: Vec<PathBuf>, extraction: Option<ShellExtraction>
         gpui_kit::open_window(options, cx, move |window, cx| {
             let view = cx.new(|cx| ZipBoxApp::new_archive_window(&path, extraction, window, cx));
             view.update(cx, |this, cx| this.queue_open_paths(vec![path], window, cx));
-            #[cfg(target_os = "macos")]
-            window.defer(cx, show_archive_window_animated);
+            platform::show_archive_window(window, cx);
             view
         })
         .detach_and_log_err(cx);
     }
-}
-
-#[cfg(target_os = "macos")]
-fn show_archive_window_animated(window: &mut Window, cx: &mut App) {
-    use objc2_app_kit::{
-        NSAnimatablePropertyContainer, NSAnimationContext, NSView, NSWindowAnimationBehavior,
-        NSWorkspace,
-    };
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-    let native_window = HasWindowHandle::window_handle(window)
-        .ok()
-        .and_then(|handle| {
-            let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-                return None;
-            };
-            // SAFETY: The AppKit handle refers to a live NSView on the main thread.
-            let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-            view.setNeedsDisplay(true);
-            view.window()
-        });
-    let Some(native_window) = native_window else {
-        window.activate_window();
-        return;
-    };
-    let animate = !cx.reduce_motion()
-        && !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
-    let handle = Window::window_handle(window);
-    cx.spawn(async move |cx| {
-        if handle.update(cx, |_, _, _| ()).is_err() {
-            return;
-        }
-        let frame = native_window.frame();
-        let behavior = native_window.animationBehavior();
-        native_window.setAnimationBehavior(NSWindowAnimationBehavior::None);
-        if animate {
-            let mut origin = frame.origin;
-            origin.y -= 10.0;
-            native_window.setFrameOrigin(origin);
-            native_window.setAlphaValue(0.0);
-        }
-        native_window.makeKeyAndOrderFront(None);
-        native_window.setAnimationBehavior(behavior);
-        if animate {
-            NSAnimationContext::beginGrouping();
-            NSAnimationContext::currentContext().setDuration(0.24);
-            let animator = native_window.animator();
-            animator.setFrame_display(frame, true);
-            animator.setAlphaValue(1.0);
-            NSAnimationContext::endGrouping();
-        }
-    })
-    .detach();
 }
 
 fn register_keys(cx: &mut App) {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::associations::AssociationState;
+use crate::platform::{AssociationState, DEFAULT_APPS_HINT, SUPPORTS_FILE_ASSOCIATIONS};
 
 impl ZipBoxApp {
     pub(super) fn render_associations_content(
@@ -9,10 +9,7 @@ impl ZipBoxApp {
     ) -> AnyElement {
         let palette = self.palette;
         let registered = state.registered;
-        #[cfg(target_os = "macos")]
         let pending = state.pending.is_some();
-        #[cfg(not(target_os = "macos"))]
-        let pending = false;
         let registration = v_flex().gap(px(12.0)).child(
             h_flex()
                 .gap(px(12.0))
@@ -44,44 +41,35 @@ impl ZipBoxApp {
                             "文件格式尚未登记"
                         })),
                 )
-                .when(
-                    cfg!(any(target_os = "macos", target_os = "windows")),
-                    |this| {
-                        this.child(
-                            kit_button("association-register")
-                                .ghost()
-                                .small()
-                                .label(if registered { "刷新" } else { "登记格式" })
-                                .disabled(pending)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.repair_associations(cx)),
-                                ),
-                        )
-                    },
-                ),
+                .when(SUPPORTS_FILE_ASSOCIATIONS, |this| {
+                    this.child(
+                        kit_button("association-register")
+                            .ghost()
+                            .small()
+                            .label(if registered { "刷新" } else { "登记格式" })
+                            .disabled(pending)
+                            .on_click(cx.listener(|this, _, _, cx| this.repair_associations(cx))),
+                    )
+                }),
         );
-        #[cfg(target_os = "windows")]
-        let registration = registration.when(registered, |this| {
-            this.child(
-                div()
-                    .text_size(px(TEXT_CAPTION))
-                    .text_color(palette.secondary)
-                    .child("点击格式右侧的「设为默认」。需要 Windows 确认时，请选择 ZipBox 并点击「始终」。"),
-            )
-            .child(
-                h_flex()
-                    .gap(px(8.0))
-                    .items_center()
-                    .justify_end()
-                    .child(
+        let registration =
+            registration.when_some(DEFAULT_APPS_HINT.filter(|_| registered), |this, hint| {
+                this.child(
+                    div()
+                        .text_size(px(TEXT_CAPTION))
+                        .text_color(palette.secondary)
+                        .child(hint),
+                )
+                .child(
+                    h_flex().gap(px(8.0)).items_center().justify_end().child(
                         kit_button("association-system-settings")
                             .primary()
                             .small()
                             .label("打开系统默认应用")
                             .on_click(cx.listener(|this, _, _, cx| this.open_default_apps(cx))),
                     ),
-            )
-        });
+                )
+            });
         let registration = registration.when_some(state.error.as_ref(), |this, message| {
             this.child(
                 h_flex()
@@ -147,12 +135,8 @@ impl ZipBoxApp {
                             })
                             .child(application),
                     );
-                #[cfg(target_os = "macos")]
                 let setting = state.pending == Some(extension);
-                #[cfg(target_os = "windows")]
-                let setting = false;
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
-                let row =
+                row.when(SUPPORTS_FILE_ASSOCIATIONS, |row| {
                     row.child(
                         h_flex()
                             .w(px(104.0))
@@ -194,8 +178,8 @@ impl ZipBoxApp {
                                     })),
                                 )
                             }),
-                    );
-                row
+                    )
+                })
             }));
         v_flex()
             .gap(px(20.0))

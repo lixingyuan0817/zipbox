@@ -291,11 +291,7 @@ pub(super) fn dialog_surface(palette: Palette) -> Div {
 }
 
 pub(super) fn primary_shortcut(key: &str) -> String {
-    let modifier = if cfg!(target_os = "macos") {
-        "⌘"
-    } else {
-        "Ctrl+"
-    };
+    let modifier = crate::platform::PRIMARY_SHORTCUT_MODIFIER;
     format!("{modifier}{key}")
 }
 

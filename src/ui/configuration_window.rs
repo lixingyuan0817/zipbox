@@ -1,6 +1,5 @@
 use super::*;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-use crate::associations::{ShellExtraction, ShellMenuLocation, ShellMenuState};
+use crate::platform::{ShellExtraction, ShellMenuLocation, ShellMenuState};
 
 impl ZipBoxApp {
     pub(super) fn render_configuration_workspace(
@@ -24,7 +23,6 @@ impl ZipBoxApp {
                 "configuration-associations-scroll",
                 self.render_associations_content(state, cx),
             ),
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
             ConfigurationPage::ShellMenu(state) => (
                 "右键菜单",
                 "configuration-shell-menu-scroll",
@@ -69,19 +67,20 @@ impl ZipBoxApp {
                         cx.listener(|this, _, window, cx| this.open_associations(window, cx)),
                     ),
             );
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        let navigation = navigation.child(
-            kit_button("configuration-shell-menu")
-                .ghost()
-                .w_full()
-                .h(px(36.0))
-                .justify_start()
-                .label("右键菜单")
-                .icon(Icon::new(AppIcon::Ellipsis).size(px(16.0)))
-                .selected(matches!(page, ConfigurationPage::ShellMenu(_)))
-                .toggled(matches!(page, ConfigurationPage::ShellMenu(_)))
-                .on_click(cx.listener(|this, _, _, cx| this.open_shell_menu(cx))),
-        );
+        let navigation = navigation.when(!ShellMenuLocation::ALL.is_empty(), |navigation| {
+            navigation.child(
+                kit_button("configuration-shell-menu")
+                    .ghost()
+                    .w_full()
+                    .h(px(36.0))
+                    .justify_start()
+                    .label("右键菜单")
+                    .icon(Icon::new(AppIcon::Ellipsis).size(px(16.0)))
+                    .selected(matches!(page, ConfigurationPage::ShellMenu(_)))
+                    .toggled(matches!(page, ConfigurationPage::ShellMenu(_)))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_shell_menu(cx))),
+            )
+        });
         h_flex()
             .flex_1()
             .min_h_0()
@@ -116,7 +115,6 @@ impl ZipBoxApp {
             )
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn render_shell_menu_content(
         &self,
         state: &ShellMenuState,
@@ -130,16 +128,7 @@ impl ZipBoxApp {
                 this.child(field_error("shell-menu-error", error, palette))
             });
         for &location in ShellMenuLocation::ALL {
-            let (id, title) = match location {
-                #[cfg(target_os = "macos")]
-                ShellMenuLocation::QuickActions => {
-                    ("shell-menu-finder-quick-actions", "Finder 快速操作")
-                }
-                #[cfg(target_os = "macos")]
-                ShellMenuLocation::Services => ("shell-menu-finder-services", "Finder 服务"),
-                #[cfg(target_os = "windows")]
-                ShellMenuLocation::Explorer => ("shell-menu-explorer", "资源管理器"),
-            };
+            let (id, title, help) = location.section();
             let mut rows = v_flex().id(id);
             for action in ShellExtraction::ALL {
                 let (id, description) = match action {
@@ -160,11 +149,9 @@ impl ZipBoxApp {
                     }),
                 ));
             }
-            #[cfg(target_os = "windows")]
-            let rows = rows.child(form_message(
-                "Windows 11 可在「显示更多选项」中查看。",
-                palette.secondary,
-            ));
+            let rows = rows.when_some(help, |rows, message| {
+                rows.child(form_message(message, palette.secondary))
+            });
             content = content.child(settings_section(title, rows, palette));
         }
         content.into_any_element()

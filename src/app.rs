@@ -12,16 +12,12 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-#[cfg(target_os = "windows")]
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use zipbox_engine::{
     self as engine, ArchiveFormat, EngineError, EngineResult, OpenedArchive, OverwriteMode,
     PreviewPayload, ProgressUpdate, ZipEdits,
 };
 
-use crate::associations::{self, AssociationState, ShellExtraction};
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-use crate::associations::{ShellMenuLocation, ShellMenuState};
+use crate::platform::{self, AssociationState, ShellExtraction, ShellMenuLocation, ShellMenuState};
 use crate::settings::{AppearanceMode, Settings};
 use crate::theme::{self, Palette};
 use crate::util::*;
@@ -524,7 +520,6 @@ pub(crate) struct ConfirmModal {
 pub(crate) enum ConfigurationPage {
     General,
     Associations(AssociationState),
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     ShellMenu(ShellMenuState),
 }
 
@@ -559,7 +554,6 @@ pub(crate) struct ZipBoxApp {
     pub(crate) settings: Settings,
     pub(crate) archive_window: Option<ArchiveWindowState>,
     pub(crate) configuration: Option<ConfigurationPage>,
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) shell_menu_busy: bool,
     pub(crate) palette: Palette,
     pub(crate) system_dark: bool,
@@ -598,8 +592,7 @@ pub(crate) struct ZipBoxApp {
 
 impl ZipBoxApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        #[cfg(target_os = "macos")]
-        window.set_native_titlebar_visibility(false);
+        platform::initialize_window(window);
         let settings = Settings::load();
         let system_dark = is_dark_appearance(window.appearance());
         let palette = Palette::new(settings.appearance.resolve_dark(system_dark));
@@ -648,7 +641,6 @@ impl ZipBoxApp {
             settings,
             archive_window: None,
             configuration: None,
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
             shell_menu_busy: false,
             palette,
             system_dark,
@@ -721,7 +713,6 @@ impl ZipBoxApp {
                     state.refresh_formats();
                     state.error = None;
                 }
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
                 Some(ConfigurationPage::ShellMenu(state)) => *state = ShellMenuState::load(),
                 _ => return,
             }
@@ -2719,7 +2710,7 @@ impl ZipBoxApp {
                     }
                     this.show_toast(message, ToastKind::Success, cx);
                     if open_after {
-                        open_in_file_manager(&dest_for_done);
+                        platform::open_in_file_manager(&dest_for_done);
                     }
                 }
                 Err(EngineError::Cancelled) => {}
@@ -3151,17 +3142,15 @@ impl ZipBoxApp {
         let Some(state) = self.association_state_mut() else {
             return;
         };
-        #[cfg(target_os = "macos")]
         if state.pending.is_some() {
             return;
         }
-        let result = associations::register();
+        let result = platform::register();
         *state = AssociationState::load();
         state.error = result.err();
         cx.notify();
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) fn open_shell_menu(&mut self, cx: &mut Context<Self>) {
         if self.configuration.is_some() {
             self.configuration = Some(ConfigurationPage::ShellMenu(ShellMenuState::load()));
@@ -3169,7 +3158,6 @@ impl ZipBoxApp {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) fn set_shell_extraction(
         &mut self,
         location: ShellMenuLocation,
@@ -3187,12 +3175,9 @@ impl ZipBoxApp {
         state.error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            #[cfg(target_os = "macos")]
             let result =
-                associations::set_context_menu(location, action, enabled, cx.background_executor())
+                platform::set_context_menu(location, action, enabled, cx.background_executor())
                     .await;
-            #[cfg(target_os = "windows")]
-            let result = associations::set_context_menu(location, action, enabled);
             let _ = this.update(cx, |this, cx| {
                 this.shell_menu_busy = false;
                 if let Some(ConfigurationPage::ShellMenu(state)) = &mut this.configuration {
@@ -3205,7 +3190,6 @@ impl ZipBoxApp {
         .detach();
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn set_default_association(
         &mut self,
         extension: &'static str,
@@ -3215,11 +3199,16 @@ impl ZipBoxApp {
         let Some(state) = self.association_state_mut() else {
             return;
         };
-        if state.pending.is_some() {
+        if state.pending.is_some()
+            || !state
+                .formats
+                .iter()
+                .any(|format| format.extension == extension && !format.is_default)
+        {
             return;
         }
-        let receiver = match associations::request_default(extension) {
-            Ok(receiver) => receiver,
+        let request = match platform::request_default(extension, window) {
+            Ok(request) => request,
             Err(error) => {
                 state.error = Some(error);
                 cx.notify();
@@ -3229,23 +3218,22 @@ impl ZipBoxApp {
         state.error = None;
         state.pending = Some(extension);
         cx.spawn_in(window, async move |this, cx| {
-            let result = receiver
-                .await
-                .unwrap_or_else(|_| Err("系统未返回关联设置结果".to_string()));
+            let result = request.await;
             let _ = cx.update(|_window, app| {
                 let _ = this.update(app, |this, cx| {
-                    if let Some(state) = this.association_state_mut() {
-                        if state.pending.is_none() || state.pending == Some(extension) {
-                            *state = AssociationState::load();
-                            state.error = result.as_ref().err().cloned();
-                        }
+                    if let Some(state) = this.association_state_mut()
+                        && (state.pending.is_none() || state.pending == Some(extension))
+                    {
+                        *state = AssociationState::load();
+                        state.error = result.as_ref().err().cloned();
                     }
                     match result {
-                        Ok(()) => this.show_toast(
+                        Ok(true) => this.show_toast(
                             format!("已设置 .{extension} 的默认打开方式"),
                             ToastKind::Success,
                             cx,
                         ),
+                        Ok(false) => cx.notify(),
                         Err(error) => this.show_toast(error, ToastKind::Error, cx),
                     }
                 });
@@ -3255,72 +3243,9 @@ impl ZipBoxApp {
         cx.notify();
     }
 
-    #[cfg(target_os = "windows")]
-    pub(crate) fn set_default_association(
-        &mut self,
-        extension: &'static str,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        let parent = HasWindowHandle::window_handle(window)
-            .ok()
-            .and_then(|handle| match handle.as_raw() {
-                RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
-                _ => None,
-            })
-            .unwrap_or(0);
-        let Some(state) = self.association_state_mut() else {
-            return;
-        };
-        let Some(format) = state
-            .formats
-            .iter_mut()
-            .find(|format| format.extension == extension)
-        else {
-            return;
-        };
-        if format.is_default {
-            return;
-        }
-        state.error = None;
-        match associations::set_default(extension) {
-            Ok(updated) => {
-                let is_default = updated.is_default;
-                *format = updated;
-                if is_default {
-                    self.show_toast(
-                        format!("已设置 .{extension} 的默认打开方式"),
-                        ToastKind::Success,
-                        cx,
-                    );
-                } else {
-                    state.error = associations::open_with_dialog(extension, parent).err();
-                    state.refresh_formats();
-                    let now_default = state
-                        .formats
-                        .iter()
-                        .any(|format| format.extension == extension && format.is_default);
-                    if now_default {
-                        self.show_toast(
-                            format!("已设置 .{extension} 的默认打开方式"),
-                            ToastKind::Success,
-                            cx,
-                        );
-                    }
-                    cx.notify();
-                }
-            }
-            Err(error) => {
-                state.error = Some(error);
-                cx.notify();
-            }
-        }
-    }
-
-    #[cfg(target_os = "windows")]
     pub(crate) fn open_default_apps(&mut self, cx: &mut Context<Self>) {
         if let Some(state) = self.association_state_mut() {
-            state.error = associations::open_default_apps().err();
+            state.error = platform::open_default_apps().err();
             cx.notify();
         }
     }
