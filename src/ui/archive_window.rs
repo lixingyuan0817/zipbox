@@ -1,6 +1,7 @@
 use super::*;
 use crate::theme::MOTION_SNAPPY;
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 const GRID_ROW_HEIGHT: f32 = 112.0;
 const GRID_MIN_WIDTH: f32 = 104.0;
@@ -860,6 +861,11 @@ impl ZipBoxApp {
         let focused_path = tab.preview_path.clone().filter(|_| keyboard_focused);
         let marquee_active = tab.marquee.is_some();
         let count = rows.len();
+        let thumbnails = Arc::new(
+            rows.iter()
+                .map(|row| self.thumbnail_for(tab_id, &row.path))
+                .collect::<Vec<_>>(),
+        );
         let show_view_focus = keyboard_focused && (focused_path.is_none() || count == 0);
         let columns = self.archive_grid_columns(window);
         let tile_width = grid_tile_width(window.viewport_size().width, columns);
@@ -964,6 +970,7 @@ impl ZipBoxApp {
                                                 &search_query,
                                                 selection_active,
                                                 focused_path.as_ref() == Some(&rows[index].path),
+                                                thumbnails[index].clone(),
                                                 weak.clone(),
                                             )
                                         }))
@@ -1009,6 +1016,7 @@ impl ZipBoxApp {
         let Some(tab) = self.active_tab() else {
             return bar;
         };
+        let tab_id = tab.id;
         let (selected, selected_size) = self.selection_summary();
         let archive = tab.archive();
         let details = format!(
@@ -1074,6 +1082,13 @@ impl ZipBoxApp {
                     move |window, cx| Tooltip::new(details.clone()).build(window, cx)
                 })
                 .child(details),
+        )
+        .child(
+            icon_button("archive-info", AppIcon::Info, "压缩包信息").on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.open_archive_properties(tab_id, window, cx);
+                },
+            )),
         )
         .child(
             icon_button(
@@ -1203,6 +1218,7 @@ fn render_archive_tile(
     search_query: &str,
     selection_active: bool,
     focused: bool,
+    thumbnail: Option<PathBuf>,
     weak: WeakEntity<ZipBoxApp>,
 ) -> AnyElement {
     let selected = selection.contains(&row.path);
@@ -1319,7 +1335,17 @@ fn render_archive_tile(
                 .when(!selected, |this| {
                     this.group_hover("archive-tile", move |style| style.bg(palette.hover))
                 })
-                .child(archive_tile_glyph(visual, row.is_dir, palette))
+                .child(if let Some(thumbnail) = thumbnail {
+                    div()
+                        .w(px(56.0))
+                        .h(px(56.0))
+                        .overflow_hidden()
+                        .rounded(px(RADIUS_INNER))
+                        .child(img(thumbnail).object_fit(ObjectFit::Contain).size_full())
+                        .into_any_element()
+                } else {
+                    archive_tile_glyph(visual, row.is_dir, palette).into_any_element()
+                })
                 .when(row.encrypted, |this| {
                     this.child(
                         div()

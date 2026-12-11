@@ -117,6 +117,11 @@ pub fn open_archive(
         .filter(|e| !e.is_dir)
         .map(|e| e.size)
         .sum();
+    let comment = if format == ArchiveFormat::Zip {
+        read_zip_comment(&prepared.physical_path)
+    } else {
+        None
+    };
     Ok(OpenedArchive {
         format,
         physical_path: prepared.physical_path,
@@ -128,9 +133,21 @@ pub fn open_archive(
         is_split: prepared.is_split,
         physical_size,
         total_size,
+        comment,
         warnings: listed.warnings,
         temp: prepared.temp,
     })
+}
+
+fn read_zip_comment(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let archive = zip::ZipArchive::new(file).ok()?;
+    let comment = archive.comment();
+    if comment.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(comment).into_owned())
+    }
 }
 
 struct ListedArchive {

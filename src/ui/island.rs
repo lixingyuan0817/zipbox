@@ -715,6 +715,50 @@ impl IslandView {
                     })),
             );
         }
+        menu = menu
+            .child(div().h(px(1.0)).w_full().my(px(3.0)).bg(palette.separator))
+            .child(
+                h_flex()
+                    .id("island-format-more")
+                    .h(px(30.0))
+                    .w_full()
+                    .px(px(8.0))
+                    .gap(px(8.0))
+                    .items_center()
+                    .rounded(px(RADIUS_CONTROL))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(palette.hover))
+                    .child(
+                        Icon::new(AppIcon::SlidersHorizontal)
+                            .size(px(14.0))
+                            .text_color(palette.control),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(TEXT_BODY))
+                            .text_color(palette.text)
+                            .child("更多选项…"),
+                    )
+                    .on_click(cx.listener(|_this, _, _, cx| {
+                        let store = staging::store(cx);
+                        let paths = store
+                            .read(cx)
+                            .items
+                            .iter()
+                            .filter(|item| !item.missing)
+                            .map(|item| item.path.clone())
+                            .collect::<Vec<_>>();
+                        if paths.is_empty() {
+                            return;
+                        }
+                        store.update(cx, |store, cx| {
+                            store.compress_menu = false;
+                            cx.notify();
+                        });
+                        crate::open_compression_window(paths, None, cx);
+                    })),
+            );
         menu.into_any_element()
     }
 

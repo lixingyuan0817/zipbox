@@ -221,6 +221,14 @@ pub(crate) fn internal_drag_started(cx: &mut App, count: usize, session: DragSes
     if !enabled(cx) {
         return;
     }
+    start_internal_session(cx, count, session);
+}
+
+pub(crate) fn stage_archive_selection(cx: &mut App, count: usize, session: DragSession) {
+    start_internal_session(cx, count, session);
+}
+
+fn start_internal_session(cx: &mut App, count: usize, session: DragSession) {
     let store = store(cx);
     let presentation = store.read(cx).presentation;
     store.update(cx, |store, cx| {

@@ -12,7 +12,9 @@ use gpui_kit::component::{
     button::ButtonVariants as _,
     h_flex,
     input::{Input, Textarea},
+    menu::{DropdownMenu as _, PopupMenuItem},
     progress::Progress,
+    scroll::ScrollableElement as _,
     spinner::Spinner,
     text::TextView,
     tooltip::Tooltip,
@@ -24,7 +26,7 @@ use zipbox_engine::{EngineError, OverwriteMode, PreviewPayload};
 
 use crate::app::*;
 use crate::platform::{self, reveal_in_file_manager};
-use crate::settings::AppearanceMode;
+use crate::settings::{AppearanceMode, ExtractOverwrite};
 use crate::theme::{
     LEADING_CAPTION, Palette, TEXT_BODY, TEXT_CAPTION, TEXT_TITLE, morph_spring, smooth_spring,
 };
@@ -73,6 +75,7 @@ fn archive_crumbs(directory: &str) -> Vec<(&str, &str)> {
 impl Render for ZipBoxApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_sidebar_preview(window, cx);
+        self.ensure_thumbnails(cx);
         let palette = self.palette;
         let mut view = v_flex()
             .id("zipbox-root")
@@ -235,6 +238,12 @@ impl ZipBoxApp {
             });
         let has_docs = self.active_tab().is_some();
         let title_tab_id = self.active_tab().map(|tab| tab.id);
+        let content_search_on = self.active_tab().is_some_and(|tab| tab.search_content);
+        let (files_only, encrypted_only) = self
+            .active_tab()
+            .map(|tab| (tab.search_files_only, tab.search_encrypted_only))
+            .unwrap_or((false, false));
+        let search_filter_active = files_only || encrypted_only;
         let can_delete = self
             .active_tab()
             .is_some_and(|tab| tab.editable() && !tab.selection.is_empty());
@@ -344,6 +353,96 @@ impl ZipBoxApp {
                                     ),
                             ),
                         )
+                        .child(
+                            kit_button("titlebar-content-search")
+                                .ghost()
+                                .compact()
+                                .size(px(26.0))
+                                .rounded_full()
+                                .toggled(content_search_on)
+                                .icon(if content_search_on {
+                                    Icon::new(AppIcon::TextSearch)
+                                        .size(px(16.0))
+                                        .text_color(palette.control)
+                                } else {
+                                    Icon::new(AppIcon::TextSearch).size(px(16.0))
+                                })
+                                .tooltip(if content_search_on {
+                                    "搜索文件内容，已开启"
+                                } else {
+                                    "搜索文件内容"
+                                })
+                                .accessibility_label(if content_search_on {
+                                    "搜索文件内容，已开启"
+                                } else {
+                                    "搜索文件内容，已关闭"
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(tab_id) = title_tab_id {
+                                        this.toggle_search_content(tab_id, window, cx);
+                                    }
+                                })),
+                        )
+                        .child({
+                            let filter_weak = cx.entity().downgrade();
+                            kit_button("titlebar-search-filter")
+                                .ghost()
+                                .compact()
+                                .size(px(26.0))
+                                .rounded_full()
+                                .toggled(search_filter_active)
+                                .icon(if search_filter_active {
+                                    Icon::new(AppIcon::Funnel)
+                                        .size(px(16.0))
+                                        .text_color(palette.control)
+                                } else {
+                                    Icon::new(AppIcon::Funnel).size(px(16.0))
+                                })
+                                .tooltip("搜索筛选")
+                                .accessibility_label("搜索筛选")
+                                .dropdown_menu(move |menu, _, _| {
+                                    let weak = filter_weak.clone();
+                                    menu.item(
+                                        PopupMenuItem::new("仅显示文件")
+                                            .checked(files_only)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = weak.update(cx, |this, cx| {
+                                                    if let Some(tab_id) =
+                                                        this.active_tab().map(|tab| tab.id)
+                                                    {
+                                                        this.set_search_filters(
+                                                            tab_id,
+                                                            !files_only,
+                                                            encrypted_only,
+                                                            cx,
+                                                        );
+                                                    }
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("仅显示加密项")
+                                            .checked(encrypted_only)
+                                            .on_click({
+                                                let weak = filter_weak.clone();
+                                                move |_, _, cx| {
+                                                    let _ = weak.update(cx, |this, cx| {
+                                                        if let Some(tab_id) =
+                                                            this.active_tab().map(|tab| tab.id)
+                                                        {
+                                                            this.set_search_filters(
+                                                                tab_id,
+                                                                files_only,
+                                                                !encrypted_only,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                })
+                        })
                         .child(
                             kit_button("titlebar-delete")
                                 .ghost()
@@ -982,6 +1081,13 @@ impl ZipBoxApp {
         let tab_id = tab.id;
         let compact = window.viewport_size().width < px(COMPACT_VIEWPORT_WIDTH);
         if !tab.search.trim().is_empty() {
+            let status = if tab.content_loading {
+                " · 正在搜索内容"
+            } else if tab.content_error.is_some() {
+                " · 内容搜索失败"
+            } else {
+                ""
+            };
             return div()
                 .id("archive-search-count")
                 .role(Role::Status)
@@ -991,7 +1097,10 @@ impl ZipBoxApp {
                 .text_size(px(12.0))
                 .font_features(tabular_numbers())
                 .text_color(palette.secondary)
-                .child(format!("{} 个搜索结果", format_count(tab.visible.len())))
+                .child(format!(
+                    "{} 个搜索结果{status}",
+                    format_count(tab.visible.len())
+                ))
                 .into_any_element();
         }
         let crumbs = archive_crumbs(&tab.current_dir);
@@ -1217,6 +1326,30 @@ impl ZipBoxApp {
     }
 }
 
+fn compression_format_item(
+    weak: WeakEntity<ZipBoxApp>,
+    format: zipbox_engine::CreateFormat,
+    checked: bool,
+    disabled: bool,
+) -> PopupMenuItem {
+    PopupMenuItem::new(format.label())
+        .checked(checked)
+        .disabled(disabled)
+        .on_click(move |_, _, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(draft) = this
+                    .compression
+                    .as_mut()
+                    .and_then(|state| state.draft.as_mut())
+                {
+                    draft.format = format;
+                    draft.error = None;
+                    cx.notify();
+                }
+            });
+        })
+}
+
 fn sort_header(
     id: &'static str,
     label: &str,
@@ -1329,33 +1462,54 @@ impl ZipBoxApp {
         };
         use zipbox_engine::{CompressionLevel, CreateFormat};
 
-        let format = choice_group(
-            ChoiceGroupSpec {
-                id: "compression-format",
-                label: "格式",
-                segment_width: 84.0,
-            },
-            [
-                ("zip", CreateFormat::Zip, "ZIP"),
-                ("7z", CreateFormat::SevenZ, "7z"),
-                ("tar-gz", CreateFormat::TarGz, "TAR.GZ"),
-            ],
-            draft.format,
-            palette,
-            cx.listener(|this, format: &CreateFormat, _, cx| {
-                if let Some(draft) = this
-                    .compression
-                    .as_mut()
-                    .and_then(|state| state.draft.as_mut())
-                {
-                    draft.format = *format;
-                    draft.error = None;
-                    cx.notify();
+        let single_source_ok = state.sources.len() == 1 && state.sources[0].is_file();
+        let format_weak = cx.entity().downgrade();
+        let current_format = draft.format;
+        let format = kit_button("compression-format")
+            .label(format!("格式：{}", current_format.label()))
+            .dropdown_caret(true)
+            .accessibility_label("选择压缩格式")
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu;
+                for format in [CreateFormat::Zip, CreateFormat::SevenZ] {
+                    menu = menu.item(compression_format_item(
+                        format_weak.clone(),
+                        format,
+                        current_format == format,
+                        false,
+                    ));
                 }
-            }),
-            window,
-            cx,
-        );
+                menu = menu.separator();
+                for format in [
+                    CreateFormat::Tar,
+                    CreateFormat::TarGz,
+                    CreateFormat::TarBz2,
+                    CreateFormat::TarXz,
+                    CreateFormat::TarZst,
+                ] {
+                    menu = menu.item(compression_format_item(
+                        format_weak.clone(),
+                        format,
+                        current_format == format,
+                        false,
+                    ));
+                }
+                menu = menu.separator();
+                for format in [
+                    CreateFormat::Gzip,
+                    CreateFormat::Bzip2,
+                    CreateFormat::Xz,
+                    CreateFormat::Zstd,
+                ] {
+                    menu = menu.item(compression_format_item(
+                        format_weak.clone(),
+                        format,
+                        current_format == format,
+                        !single_source_ok,
+                    ));
+                }
+                menu
+            });
         let level = choice_group(
             ChoiceGroupSpec {
                 id: "compression-level",
@@ -1900,6 +2054,14 @@ impl ZipBoxApp {
                     Some(&primary_shortcut("E")),
                     MenuItemState::Enabled,
                     cx.listener(|this, _, window, cx| this.menu_extract(window, cx)),
+                ));
+                items.push(context_item(
+                    "ctx-stage",
+                    "发送到暂存区",
+                    AppIcon::Package,
+                    None,
+                    MenuItemState::Enabled,
+                    cx.listener(|this, _, _window, cx| this.menu_send_to_staging(cx)),
                 ));
                 if is_archive {
                     items.push(context_item(
@@ -2542,12 +2704,16 @@ impl ZipBoxApp {
             }
             Modal::Rename(modal) => self.render_rename_modal(modal, viewport.height, window, cx),
             Modal::Confirm(modal) => self.render_confirm_modal(modal, viewport.height, window, cx),
+            Modal::Properties(modal) => {
+                self.render_properties_modal(modal, viewport.height, window, cx)
+            }
         };
         let title = match modal {
             Modal::Extract(_) => "解压",
             Modal::Password(_) => "输入密码",
             Modal::Rename(_) => "重命名",
             Modal::Confirm(modal) => modal.title.as_str(),
+            Modal::Properties(_) => "压缩包信息",
         };
         modal_backdrop()
             .id("modal-backdrop")
@@ -2612,6 +2778,24 @@ impl ZipBoxApp {
             Some(ExtractError::WrongPassword) => Some("密码不正确，请重新输入。"),
             _ => None,
         };
+        let space_error = match modal.error {
+            Some(ExtractError::InsufficientSpace { needed, available }) => Some(format!(
+                "磁盘空间不足：需要 {}，当前可用 {}。请更换解压位置或释放空间。",
+                format_size(needed),
+                format_size(available)
+            )),
+            _ => None,
+        };
+        let ratio_warning = (archive.physical_size > 0
+            && archive.total_size > 256 * 1024 * 1024
+            && archive.total_size / archive.physical_size >= 100)
+            .then(|| {
+                format!(
+                    "解压后约 {}，是压缩包体积的 {} 倍，请确认来源可信并留意磁盘空间。",
+                    format_size(archive.total_size),
+                    archive.total_size / archive.physical_size
+                )
+            });
         let overwrite_message = match modal.overwrite {
             OverwriteMode::Overwrite => Some(("同名文件将被替换。", palette.warning_text)),
             OverwriteMode::Rename if dest_exists => {
@@ -2673,6 +2857,9 @@ impl ZipBoxApp {
                         palette.secondary,
                     )),
             )
+            .when_some(ratio_warning, |this, warning| {
+                this.child(form_message(&warning, palette.warning_text))
+            })
             .child(
                 v_flex()
                     .gap(px(6.0))
@@ -2697,6 +2884,9 @@ impl ZipBoxApp {
                     )
                     .when_some(dest_error, |this, error| {
                         this.child(field_error("extract-destination-error", error, palette))
+                    })
+                    .when_some(space_error.clone(), |this, error| {
+                        this.child(field_error("extract-space-error", &error, palette))
                     }),
             )
             .child(
@@ -2995,6 +3185,156 @@ impl ZipBoxApp {
         .into_any_element()
     }
 
+    fn render_properties_modal(
+        &self,
+        modal: &PropertiesModal,
+        viewport_h: Pixels,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = self.palette;
+        let Some(tab) = self.tab_by_id(modal.tab_id) else {
+            return div().into_any_element();
+        };
+        let archive = tab.archive();
+        let tab_id = modal.tab_id;
+        let path = archive.display_path.clone();
+        let property_row = |label: &'static str, value: String| {
+            h_flex()
+                .w_full()
+                .gap(px(16.0))
+                .justify_between()
+                .py(px(6.0))
+                .border_b_1()
+                .border_color(palette.separator)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(TEXT_CAPTION))
+                        .text_color(palette.secondary)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_align(TextAlign::Right)
+                        .truncate()
+                        .child(value),
+                )
+        };
+        let status = match (archive.encrypted, archive.is_split) {
+            (true, true) => "已加密 · 分卷",
+            (true, false) => "已加密",
+            (false, true) => "分卷",
+            (false, false) => "普通",
+        };
+        let body = v_flex()
+            .gap(px(2.0))
+            .pt(px(4.0))
+            .child(property_row("名称", archive.display_name.clone()))
+            .child(property_row(
+                "位置",
+                archive.display_path.display().to_string(),
+            ))
+            .child(property_row("格式", archive.format.label().to_string()))
+            .child(property_row("状态", status.to_string()))
+            .child(property_row("原始大小", format_size(archive.total_size)))
+            .child(property_row(
+                "压缩后大小",
+                format_size(archive.physical_size),
+            ))
+            .child(property_row(
+                "压缩率",
+                format_ratio(archive.total_size, archive.physical_size),
+            ))
+            .child(property_row(
+                "内容",
+                format!(
+                    "{} 个文件，{} 个文件夹",
+                    format_count(archive.file_count()),
+                    format_count(archive.dir_count())
+                ),
+            ))
+            .when(!archive.warnings.is_empty(), |this| {
+                this.child(property_row(
+                    "提示",
+                    format!("{} 条", archive.warnings.len()),
+                ))
+            })
+            .when_some(
+                archive
+                    .comment
+                    .as_ref()
+                    .filter(|comment| !comment.trim().is_empty()),
+                |this, comment| {
+                    this.child(
+                        v_flex()
+                            .gap(px(6.0))
+                            .pt(px(12.0))
+                            .child(section_title("压缩包注释", palette))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_h(px(180.0))
+                                    .overflow_y_scrollbar()
+                                    .rounded(px(RADIUS_CONTROL))
+                                    .bg(palette.hover)
+                                    .p(px(10.0))
+                                    .text_size(px(TEXT_CAPTION))
+                                    .line_height(px(LEADING_CAPTION))
+                                    .text_color(palette.secondary)
+                                    .child(comment.clone()),
+                            ),
+                    )
+                },
+            );
+        let footer = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(7.0))
+            .child(
+                kit_button("properties-test")
+                    .small()
+                    .label("测试完整性")
+                    .icon(Icon::new(AppIcon::Check).size(px(13.0)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.test_archive(tab_id, window, cx)
+                    })),
+            )
+            .child(div().flex_1())
+            .child(
+                kit_button("properties-reveal")
+                    .small()
+                    .label("显示位置")
+                    .on_click({
+                        let path = path.clone();
+                        move |_, _, _| reveal_in_file_manager(&path)
+                    }),
+            )
+            .child(
+                kit_button("properties-close")
+                    .small()
+                    .primary()
+                    .label("关闭")
+                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+            );
+        modal_shell(
+            palette,
+            !cx.reduce_motion(),
+            viewport_h,
+            DialogSpec {
+                width: 520.0,
+                title: "压缩包信息",
+                subtitle: Some(archive.display_name.clone()),
+            },
+            body,
+            footer,
+            cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
+        )
+        .into_any_element()
+    }
+
     fn render_settings_content(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = self.palette;
         let appearance = choice_group(
@@ -3073,6 +3413,48 @@ impl ZipBoxApp {
             .when_some(desktop.error.as_deref(), |this, error| {
                 this.child(field_error("desktop-error", error, palette))
             });
+        let extraction = v_flex()
+            .gap(px(10.0))
+            .child(
+                v_flex()
+                    .gap(px(6.0))
+                    .child(section_title("同名文件", palette))
+                    .child(choice_group(
+                        ChoiceGroupSpec {
+                            id: "setting-extract-overwrite",
+                            label: "同名文件默认处理",
+                            segment_width: 88.0,
+                        },
+                        [
+                            ("overwrite-replace", ExtractOverwrite::Overwrite, "覆盖"),
+                            ("overwrite-skip", ExtractOverwrite::Skip, "跳过"),
+                            ("overwrite-rename", ExtractOverwrite::Rename, "自动重命名"),
+                        ],
+                        self.settings.extract_overwrite,
+                        palette,
+                        cx.listener(|this, value: &ExtractOverwrite, _, cx| {
+                            this.set_extract_overwrite(*value, cx);
+                        }),
+                        window,
+                        cx,
+                    )),
+            )
+            .child(div().h(px(1.0)).w_full().bg(palette.separator))
+            .child(toggle_row(
+                "setting-extract-open-after",
+                "完成后打开文件夹",
+                "解压完成后自动在文件管理器中显示目标文件夹",
+                self.settings.extract_open_after,
+                false,
+                palette,
+                cx.listener(|this, enabled: &bool, _window, cx| {
+                    this.set_extract_open_after(*enabled, cx);
+                }),
+            ))
+            .child(form_message(
+                "这些选项会作为新解压对话框的默认值。",
+                palette.secondary,
+            ));
         let about = v_flex()
             .gap(px(10.0))
             .child(
@@ -3105,6 +3487,7 @@ impl ZipBoxApp {
             .child(settings_section("外观", appearance, palette))
             .child(settings_section("后台运行", background, palette))
             .child(settings_section("预览", preview, palette))
+            .child(settings_section("解压", extraction, palette))
             .child(settings_section("关于", about, palette))
             .into_any_element()
     }

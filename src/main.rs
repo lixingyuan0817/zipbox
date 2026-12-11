@@ -200,7 +200,7 @@ pub(crate) fn dispatch_launch(
     cx.activate(true);
 }
 
-fn open_compression_window(
+pub(crate) fn open_compression_window(
     paths: Vec<PathBuf>,
     quick_format: Option<zipbox_engine::CreateFormat>,
     cx: &mut App,

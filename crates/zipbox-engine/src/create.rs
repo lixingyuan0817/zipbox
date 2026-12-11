@@ -18,7 +18,15 @@ use super::types::{
 pub enum CreateFormat {
     Zip,
     SevenZ,
+    Tar,
     TarGz,
+    TarBz2,
+    TarXz,
+    TarZst,
+    Gzip,
+    Bzip2,
+    Xz,
+    Zstd,
 }
 
 impl CreateFormat {
@@ -26,7 +34,15 @@ impl CreateFormat {
         match self {
             Self::Zip => "ZIP",
             Self::SevenZ => "7Z",
+            Self::Tar => "TAR",
             Self::TarGz => "TAR.GZ",
+            Self::TarBz2 => "TAR.BZ2",
+            Self::TarXz => "TAR.XZ",
+            Self::TarZst => "TAR.ZST",
+            Self::Gzip => "GZ",
+            Self::Bzip2 => "BZ2",
+            Self::Xz => "XZ",
+            Self::Zstd => "ZST",
         }
     }
 
@@ -34,7 +50,15 @@ impl CreateFormat {
         match self {
             Self::Zip => "zip",
             Self::SevenZ => "7z",
+            Self::Tar => "tar",
             Self::TarGz => "tar.gz",
+            Self::TarBz2 => "tar.bz2",
+            Self::TarXz => "tar.xz",
+            Self::TarZst => "tar.zst",
+            Self::Gzip => "gz",
+            Self::Bzip2 => "bz2",
+            Self::Xz => "xz",
+            Self::Zstd => "zst",
         }
     }
 
@@ -44,6 +68,25 @@ impl CreateFormat {
 
     pub fn supports_split(self) -> bool {
         matches!(self, Self::Zip | Self::SevenZ)
+    }
+
+    pub fn is_tar(self) -> bool {
+        matches!(
+            self,
+            Self::Tar | Self::TarGz | Self::TarBz2 | Self::TarXz | Self::TarZst
+        )
+    }
+
+    pub fn is_single_stream(self) -> bool {
+        matches!(self, Self::Gzip | Self::Bzip2 | Self::Xz | Self::Zstd)
+    }
+
+    pub fn supports_sources(self, sources: &[PathBuf]) -> bool {
+        if self.is_single_stream() {
+            sources.len() == 1 && sources[0].is_file()
+        } else {
+            !sources.is_empty()
+        }
     }
 }
 
@@ -94,6 +137,24 @@ impl CompressionLevel {
     }
 
     fn gzip(self) -> u32 {
+        match self {
+            Self::Store => 0,
+            Self::Fast => 1,
+            Self::Normal => 6,
+            Self::Ultra => 9,
+        }
+    }
+
+    fn bzip2(self) -> u32 {
+        match self {
+            Self::Store => 1,
+            Self::Fast => 1,
+            Self::Normal => 6,
+            Self::Ultra => 9,
+        }
+    }
+
+    fn xz(self) -> u32 {
         match self {
             Self::Store => 0,
             Self::Fast => 1,
@@ -595,18 +656,13 @@ fn write_7z(
     Ok((files, dirs))
 }
 
-fn write_tar_gz(
-    temp: &mut NamedTempFile,
+fn write_tar_entries<W: Write>(
+    writer: W,
     plan: &[PlannedEntry],
-    options: &CreateOptions,
     tracker: &mut Tracker<'_>,
     cancel: &AtomicBool,
-) -> EngineResult<(usize, usize)> {
-    let encoder = flate2::write::GzEncoder::new(
-        temp.as_file_mut(),
-        flate2::Compression::new(options.level.gzip()),
-    );
-    let mut builder = tar::Builder::new(encoder);
+) -> EngineResult<(W, usize, usize)> {
+    let mut builder = tar::Builder::new(writer);
     let mut files = 0usize;
     let mut dirs = 0usize;
     for entry in plan {
@@ -650,13 +706,163 @@ fn write_tar_gz(
         tracker.finish();
         files += 1;
     }
-    let encoder = builder
+    let writer = builder
         .into_inner()
         .map_err(|e| EngineError::message(format!("完成 TAR 失败：{e}")))?;
+    Ok((writer, files, dirs))
+}
+
+fn write_tar(
+    temp: &mut NamedTempFile,
+    plan: &[PlannedEntry],
+    tracker: &mut Tracker<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<(usize, usize)> {
+    let (writer, files, dirs) = write_tar_entries(temp.as_file_mut(), plan, tracker, cancel)?;
+    writer.flush()?;
+    Ok((files, dirs))
+}
+
+fn write_tar_gz(
+    temp: &mut NamedTempFile,
+    plan: &[PlannedEntry],
+    options: &CreateOptions,
+    tracker: &mut Tracker<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<(usize, usize)> {
+    let encoder = flate2::write::GzEncoder::new(
+        temp.as_file_mut(),
+        flate2::Compression::new(options.level.gzip()),
+    );
+    let (encoder, files, dirs) = write_tar_entries(encoder, plan, tracker, cancel)?;
     encoder
         .finish()
         .map_err(|e| EngineError::message(format!("完成 GZIP 失败：{e}")))?;
     Ok((files, dirs))
+}
+
+fn write_tar_bz2(
+    temp: &mut NamedTempFile,
+    plan: &[PlannedEntry],
+    options: &CreateOptions,
+    tracker: &mut Tracker<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<(usize, usize)> {
+    let encoder = bzip2::write::BzEncoder::new(
+        temp.as_file_mut(),
+        bzip2::Compression::new(options.level.bzip2()),
+    );
+    let (encoder, files, dirs) = write_tar_entries(encoder, plan, tracker, cancel)?;
+    encoder
+        .finish()
+        .map_err(|e| EngineError::message(format!("完成 BZIP2 失败：{e}")))?;
+    Ok((files, dirs))
+}
+
+fn write_tar_xz(
+    temp: &mut NamedTempFile,
+    plan: &[PlannedEntry],
+    options: &CreateOptions,
+    tracker: &mut Tracker<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<(usize, usize)> {
+    let encoder = xz2::write::XzEncoder::new(temp.as_file_mut(), options.level.xz());
+    let (encoder, files, dirs) = write_tar_entries(encoder, plan, tracker, cancel)?;
+    encoder
+        .finish()
+        .map_err(|e| EngineError::message(format!("完成 XZ 失败：{e}")))?;
+    Ok((files, dirs))
+}
+
+fn write_tar_zst(
+    temp: &mut NamedTempFile,
+    plan: &[PlannedEntry],
+    options: &CreateOptions,
+    tracker: &mut Tracker<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<(usize, usize)> {
+    let encoder =
+        zstd::stream::write::Encoder::new(temp.as_file_mut(), options.level.zstd() as i32)
+            .map_err(|e| EngineError::message(format!("ZSTD 初始化失败：{e}")))?;
+    let (encoder, files, dirs) = write_tar_entries(encoder, plan, tracker, cancel)?;
+    encoder
+        .finish()
+        .map_err(|e| EngineError::message(format!("完成 ZSTD 失败：{e}")))?;
+    Ok((files, dirs))
+}
+
+fn write_single_stream(
+    temp: &mut NamedTempFile,
+    plan: &[PlannedEntry],
+    options: &CreateOptions,
+    tracker: &mut Tracker<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<(usize, usize)> {
+    if plan.len() != 1 || plan[0].is_dir {
+        return Err(EngineError::message("单文件压缩只能选择一个文件"));
+    }
+    let entry = &plan[0];
+    let source = entry
+        .source
+        .as_ref()
+        .ok_or_else(|| EngineError::message("找不到要压缩的文件"))?;
+    tracker.start(&entry.name);
+    let file = File::open(source)?;
+    {
+        let mut reader = ProgressReader {
+            inner: file,
+            tracker,
+            cancel,
+        };
+        match options.format {
+            CreateFormat::Gzip => {
+                let mut encoder = flate2::write::GzEncoder::new(
+                    temp.as_file_mut(),
+                    flate2::Compression::new(options.level.gzip()),
+                );
+                std::io::copy(&mut reader, &mut encoder)
+                    .map_err(|e| EngineError::message(format!("写入 GZIP 失败：{e}")))?;
+                encoder
+                    .finish()
+                    .map_err(|e| EngineError::message(format!("完成 GZIP 失败：{e}")))?;
+            }
+            CreateFormat::Bzip2 => {
+                let mut encoder = bzip2::write::BzEncoder::new(
+                    temp.as_file_mut(),
+                    bzip2::Compression::new(options.level.bzip2()),
+                );
+                std::io::copy(&mut reader, &mut encoder)
+                    .map_err(|e| EngineError::message(format!("写入 BZIP2 失败：{e}")))?;
+                encoder
+                    .finish()
+                    .map_err(|e| EngineError::message(format!("完成 BZIP2 失败：{e}")))?;
+            }
+            CreateFormat::Xz => {
+                let mut encoder =
+                    xz2::write::XzEncoder::new(temp.as_file_mut(), options.level.xz());
+                std::io::copy(&mut reader, &mut encoder)
+                    .map_err(|e| EngineError::message(format!("写入 XZ 失败：{e}")))?;
+                encoder
+                    .finish()
+                    .map_err(|e| EngineError::message(format!("完成 XZ 失败：{e}")))?;
+            }
+            CreateFormat::Zstd => {
+                let mut encoder = zstd::stream::write::Encoder::new(
+                    temp.as_file_mut(),
+                    options.level.zstd() as i32,
+                )
+                .map_err(|e| EngineError::message(format!("ZSTD 初始化失败：{e}")))?;
+                std::io::copy(&mut reader, &mut encoder)
+                    .map_err(|e| EngineError::message(format!("写入 ZSTD 失败：{e}")))?;
+                encoder
+                    .finish()
+                    .map_err(|e| EngineError::message(format!("完成 ZSTD 失败：{e}")))?;
+            }
+            _ => return Err(EngineError::UnsupportedFormat),
+        }
+    }
+    tracker.finish();
+    Ok((1, 0))
 }
 
 fn remove_existing_parts(dest: &Path) {
@@ -798,13 +1004,14 @@ fn create_archive_impl(
     if options.sources.is_empty() {
         return Err(EngineError::message("请选择要压缩的文件或文件夹"));
     }
-    if options.format != CreateFormat::Zip && options.format != CreateFormat::SevenZ {
-        if options.password_ref().is_some() {
-            return Err(EngineError::message("此格式不支持密码"));
-        }
-        if options.split_bytes.is_some() {
-            return Err(EngineError::message("此格式不支持分卷"));
-        }
+    if options.password_ref().is_some() && !options.format.supports_password() {
+        return Err(EngineError::message("此格式不支持密码"));
+    }
+    if options.split_bytes.is_some() && !options.format.supports_split() {
+        return Err(EngineError::message("此格式不支持分卷"));
+    }
+    if !options.format.supports_sources(&options.sources) {
+        return Err(EngineError::message("单文件压缩只能选择一个文件"));
     }
     let parent = options
         .dest
@@ -835,7 +1042,15 @@ fn create_archive_impl(
     let result = match options.format {
         CreateFormat::Zip => write_zip(&mut temp, &plan, options, &mut tracker, cancel),
         CreateFormat::SevenZ => write_7z(&mut temp, &plan, options, &mut tracker, cancel),
+        CreateFormat::Tar => write_tar(&mut temp, &plan, &mut tracker, cancel),
         CreateFormat::TarGz => write_tar_gz(&mut temp, &plan, options, &mut tracker, cancel),
+        CreateFormat::TarBz2 => write_tar_bz2(&mut temp, &plan, options, &mut tracker, cancel),
+        CreateFormat::TarXz => write_tar_xz(&mut temp, &plan, options, &mut tracker, cancel),
+        CreateFormat::TarZst => write_tar_zst(&mut temp, &plan, options, &mut tracker, cancel),
+        format if format.is_single_stream() => {
+            write_single_stream(&mut temp, &plan, options, &mut tracker, cancel)
+        }
+        _ => Err(EngineError::UnsupportedFormat),
     };
     let (files, dirs) = result?;
     if cancel.load(Ordering::Relaxed) {

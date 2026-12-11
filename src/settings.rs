@@ -23,6 +23,33 @@ impl AppearanceMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ArchiveViewMode {
+    #[default]
+    List,
+    Icons,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SortKey {
+    #[default]
+    Name,
+    Size,
+    Modified,
+    Compressed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ExtractOverwrite {
+    Overwrite,
+    Skip,
+    #[default]
+    Rename,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -30,6 +57,11 @@ pub struct Settings {
     pub archive_hover_preview: bool,
     pub preview_sidebar: bool,
     pub staging_monitor: bool,
+    pub archive_view_mode: ArchiveViewMode,
+    pub sort_key: SortKey,
+    pub sort_asc: bool,
+    pub extract_overwrite: ExtractOverwrite,
+    pub extract_open_after: bool,
 }
 
 impl Default for Settings {
@@ -39,6 +71,11 @@ impl Default for Settings {
             archive_hover_preview: false,
             preview_sidebar: false,
             staging_monitor: false,
+            archive_view_mode: ArchiveViewMode::List,
+            sort_key: SortKey::Name,
+            sort_asc: true,
+            extract_overwrite: ExtractOverwrite::Rename,
+            extract_open_after: false,
         }
     }
 }
@@ -76,6 +113,26 @@ impl Settings {
                 .get("staging_monitor")
                 .and_then(Value::as_bool)
                 .unwrap_or(defaults.staging_monitor),
+            archive_view_mode: value
+                .get("archive_view_mode")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .unwrap_or(defaults.archive_view_mode),
+            sort_key: value
+                .get("sort_key")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .unwrap_or(defaults.sort_key),
+            sort_asc: value
+                .get("sort_asc")
+                .and_then(Value::as_bool)
+                .unwrap_or(defaults.sort_asc),
+            extract_overwrite: value
+                .get("extract_overwrite")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .unwrap_or(defaults.extract_overwrite),
+            extract_open_after: value
+                .get("extract_open_after")
+                .and_then(Value::as_bool)
+                .unwrap_or(defaults.extract_open_after),
         }
     }
 
@@ -164,12 +221,18 @@ mod tests {
         assert!(!settings.archive_hover_preview);
         assert!(!settings.preview_sidebar);
         assert!(!settings.staging_monitor);
+        assert_eq!(settings.archive_view_mode, ArchiveViewMode::List);
+        assert_eq!(settings.sort_key, SortKey::Name);
+        assert!(settings.sort_asc);
+        assert_eq!(settings.extract_overwrite, ExtractOverwrite::Rename);
+        assert!(!settings.extract_open_after);
         assert_eq!(std::fs::read(&path).unwrap(), original);
         settings.staging_monitor = true;
         settings.save_at(&path).unwrap();
         let value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(value["appearance"], "dark");
         assert_eq!(value["staging_monitor"], true);
+        assert_eq!(value["extract_overwrite"], "rename");
         assert_eq!(value["custom"], 42);
     }
 

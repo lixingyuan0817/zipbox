@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -20,7 +20,8 @@ use zipbox_engine::{
 use crate::platform::{
     self, AssociationState, ShellExtraction, ShellMenuAction, ShellMenuLocation, ShellMenuState,
 };
-use crate::settings::{AppearanceMode, Settings};
+use crate::settings::{AppearanceMode, ExtractOverwrite, Settings};
+pub(crate) use crate::settings::{ArchiveViewMode, SortKey};
 use crate::theme::{self, Palette};
 use crate::util::*;
 
@@ -48,25 +49,14 @@ actions!(
     ]
 );
 
+const THUMBNAIL_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const THUMBNAIL_BATCH: usize = 80;
+
 fn is_dark_appearance(appearance: WindowAppearance) -> bool {
     matches!(
         appearance,
         WindowAppearance::Dark | WindowAppearance::VibrantDark
     )
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SortKey {
-    Name,
-    Size,
-    Modified,
-    Compressed,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ArchiveViewMode {
-    List,
-    Icons,
 }
 
 pub(crate) struct ArchiveWindowState {
@@ -85,7 +75,7 @@ impl ArchiveWindowState {
             source_name: Self::display_name(path),
             open_error: None,
             pending_extraction: None,
-            view_mode: ArchiveViewMode::List,
+            view_mode: settings.archive_view_mode,
             hover_preview: settings.archive_hover_preview,
         }
     }
@@ -153,11 +143,22 @@ pub(crate) struct TabState {
     pub sort_asc: bool,
     pub scroll: UniformListScrollHandle,
     pub search: String,
+    pub search_content: bool,
+    pub content_matches: Arc<BTreeSet<String>>,
+    pub content_loading: bool,
+    pub content_error: Option<String>,
+    pub search_files_only: bool,
+    pub search_encrypted_only: bool,
     pub preview_path: Option<String>,
 }
 
 impl TabState {
-    pub fn new(id: u64, archive: OpenedArchive, password: Option<String>) -> Self {
+    pub fn new(
+        id: u64,
+        archive: OpenedArchive,
+        password: Option<String>,
+        settings: &Settings,
+    ) -> Self {
         let current_dir = initial_dir(&archive);
         let mut tab = Self {
             id,
@@ -172,10 +173,16 @@ impl TabState {
             last_clicked: None,
             marquee: None,
             visible: Arc::new(Vec::new()),
-            sort_key: SortKey::Name,
-            sort_asc: true,
+            sort_key: settings.sort_key,
+            sort_asc: settings.sort_asc,
             scroll: UniformListScrollHandle::new(),
             search: String::new(),
+            search_content: false,
+            content_matches: Arc::new(BTreeSet::new()),
+            content_loading: false,
+            content_error: None,
+            search_files_only: false,
+            search_encrypted_only: false,
             preview_path: None,
         };
         tab.rebuild();
@@ -216,6 +223,13 @@ impl TabState {
         self.visible = Arc::new(self.compute_rows());
     }
 
+    fn clear_search(&mut self) {
+        self.search.clear();
+        self.content_matches = Arc::new(BTreeSet::new());
+        self.content_loading = false;
+        self.content_error = None;
+    }
+
     fn compute_rows(&self) -> Vec<RowData> {
         let level = self.level();
         let entries = &level.archive.entries;
@@ -223,7 +237,16 @@ impl TabState {
         if !self.search.trim().is_empty() {
             let query = self.search.trim();
             for entry in entries {
-                if glob_or_contains(&entry.path, query) || glob_or_contains(entry.name(), query) {
+                if self.search_files_only && entry.is_dir {
+                    continue;
+                }
+                if self.search_encrypted_only && !entry.encrypted {
+                    continue;
+                }
+                if glob_or_contains(&entry.path, query)
+                    || glob_or_contains(entry.name(), query)
+                    || (self.search_content && self.content_matches.contains(&entry.path))
+                {
                     rows.push(RowData {
                         path: entry.path.clone(),
                         name: entry.name().to_string(),
@@ -463,6 +486,7 @@ impl QuickLookState {
 pub(crate) enum UnlockAfter {
     QuickLook(String),
     OpenNested(String),
+    TestArchive,
 }
 
 pub(crate) enum PasswordPurpose {
@@ -494,6 +518,48 @@ pub(crate) enum ExtractError {
     Destination,
     PasswordRequired,
     WrongPassword,
+    InsufficientSpace { needed: u64, available: u64 },
+}
+
+fn overwrite_from_settings(value: ExtractOverwrite) -> OverwriteMode {
+    match value {
+        ExtractOverwrite::Overwrite => OverwriteMode::Overwrite,
+        ExtractOverwrite::Skip => OverwriteMode::Skip,
+        ExtractOverwrite::Rename => OverwriteMode::Rename,
+    }
+}
+
+fn overwrite_to_settings(value: OverwriteMode) -> ExtractOverwrite {
+    match value {
+        OverwriteMode::Overwrite => ExtractOverwrite::Overwrite,
+        OverwriteMode::Skip => ExtractOverwrite::Skip,
+        OverwriteMode::Rename => ExtractOverwrite::Rename,
+    }
+}
+
+fn selection_unpacked_size(archive: &OpenedArchive, selected: &[String]) -> u64 {
+    archive
+        .entries
+        .iter()
+        .filter(|entry| {
+            !entry.is_dir
+                && selected
+                    .iter()
+                    .any(|path| entry.path == *path || entry.path.starts_with(&format!("{path}/")))
+        })
+        .map(|entry| entry.size)
+        .sum()
+}
+
+fn existing_ancestor(path: &Path) -> &Path {
+    let mut current = path;
+    while !current.exists() {
+        match current.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => current = parent,
+            _ => return Path::new("."),
+        }
+    }
+    current
 }
 
 pub(crate) struct ExtractModal {
@@ -514,6 +580,10 @@ pub(crate) struct RenameModal {
     pub is_dir: bool,
     pub input: Entity<InputState>,
     pub error: Option<String>,
+}
+
+pub(crate) struct PropertiesModal {
+    pub tab_id: u64,
 }
 
 pub(crate) enum ConfirmAction {
@@ -542,6 +612,7 @@ pub(crate) enum Modal {
     Password(PasswordModal),
     Rename(RenameModal),
     Confirm(ConfirmModal),
+    Properties(PropertiesModal),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -602,6 +673,9 @@ pub(crate) struct ZipBoxApp {
     pub(crate) window_menu_generation: u64,
     pub(crate) search_input: Entity<InputState>,
     _search_subscription: Subscription,
+    content_search_task: Option<Task<()>>,
+    content_search_cancel: Arc<AtomicBool>,
+    content_search_generation: u64,
     pub(crate) modal: Option<Modal>,
     pub(crate) menu: Option<MenuState>,
     pub(crate) last_menu: Option<MenuState>,
@@ -615,6 +689,9 @@ pub(crate) struct ZipBoxApp {
     pub(crate) open_queue: VecDeque<PathBuf>,
     pub(crate) hover: Option<HoverPreview>,
     hover_task: Option<Task<()>>,
+    pub(crate) thumbnails: HashMap<(u64, String), Option<PathBuf>>,
+    thumbnail_jobs: HashSet<(u64, String)>,
+    thumbnail_generation: HashMap<u64, u64>,
     pub(crate) preview_sidebar_open: bool,
     pub(crate) sidebar_preview: Option<SidebarPreview>,
     sidebar_task: Option<Task<()>>,
@@ -703,6 +780,9 @@ impl ZipBoxApp {
             window_menu_generation: 0,
             search_input,
             _search_subscription: search_subscription,
+            content_search_task: None,
+            content_search_cancel: Arc::new(AtomicBool::new(false)),
+            content_search_generation: 0,
             modal: None,
             menu: None,
             last_menu: None,
@@ -716,6 +796,9 @@ impl ZipBoxApp {
             open_queue: VecDeque::new(),
             hover: None,
             hover_task: None,
+            thumbnails: HashMap::new(),
+            thumbnail_jobs: HashSet::new(),
+            thumbnail_generation: HashMap::new(),
             preview_sidebar_open,
             sidebar_preview: None,
             sidebar_task: None,
@@ -856,6 +939,7 @@ impl ZipBoxApp {
         if tab.search == value {
             return;
         }
+        let tab_id = tab.id;
         tab.search = value;
         tab.selection = Arc::new(BTreeSet::new());
         tab.preview_path = None;
@@ -863,6 +947,116 @@ impl ZipBoxApp {
         tab.rebuild();
         tab.scroll.set_offset(Default::default());
         self.hover = None;
+        self.schedule_content_search(tab_id, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_search_content(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tab_by_id_mut(tab_id) else {
+            return;
+        };
+        tab.search_content = !tab.search_content;
+        if !tab.search_content {
+            tab.content_matches = Arc::new(BTreeSet::new());
+            tab.content_loading = false;
+            tab.content_error = None;
+            tab.rebuild();
+        }
+        self.schedule_content_search(tab_id, cx);
+        self.focus_search(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_search_filters(
+        &mut self,
+        tab_id: u64,
+        files_only: bool,
+        encrypted_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tab_by_id_mut(tab_id) else {
+            return;
+        };
+        if tab.search_files_only == files_only && tab.search_encrypted_only == encrypted_only {
+            return;
+        }
+        tab.search_files_only = files_only;
+        tab.search_encrypted_only = encrypted_only;
+        tab.rebuild();
+        cx.notify();
+    }
+
+    fn schedule_content_search(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        self.content_search_generation = self.content_search_generation.wrapping_add(1);
+        let generation = self.content_search_generation;
+        self.content_search_cancel.store(true, Ordering::Relaxed);
+        self.content_search_cancel = Arc::new(AtomicBool::new(false));
+        self.content_search_task = None;
+        let Some(tab) = self.tab_by_id_mut(tab_id) else {
+            return;
+        };
+        if !tab.search_content {
+            return;
+        }
+        let query = tab.search.trim().to_string();
+        tab.content_matches = Arc::new(BTreeSet::new());
+        tab.content_error = None;
+        if query.is_empty() {
+            tab.content_loading = false;
+            tab.rebuild();
+            return;
+        }
+        tab.content_loading = true;
+        tab.rebuild();
+        let archive = tab.archive().clone();
+        let password = tab.level().password.clone();
+        let cancel = self.content_search_cancel.clone();
+        let weak = cx.entity().downgrade();
+        let task = cx.spawn(async move |_this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(220))
+                .await;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut progress = |_: ProgressUpdate| {};
+                    engine::search_content(
+                        &archive,
+                        &query,
+                        password.as_deref(),
+                        &mut progress,
+                        &cancel,
+                    )
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.content_search_generation != generation {
+                    return;
+                }
+                let Some(tab) = this.tab_by_id_mut(tab_id) else {
+                    return;
+                };
+                tab.content_loading = false;
+                match result {
+                    Ok(paths) => {
+                        tab.content_matches = Arc::new(paths.into_iter().collect());
+                        tab.rebuild();
+                    }
+                    Err(EngineError::Cancelled) => {}
+                    Err(error) => {
+                        tab.content_error = Some(error.to_string());
+                        this.show_toast(format!("内容搜索失败：{error}"), ToastKind::Error, cx);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.content_search_task = Some(task);
         cx.notify();
     }
 
@@ -1041,7 +1235,7 @@ impl ZipBoxApp {
             state.source_name = archive.display_name.clone();
             window.set_window_title(&state.source_name);
         }
-        let tab = TabState::new(id, archive, password);
+        let tab = TabState::new(id, archive, password, &self.settings);
         self.tabs.push(tab);
         self.active = Some(self.tabs.len() - 1);
         self.hover = None;
@@ -1115,6 +1309,24 @@ impl ZipBoxApp {
         cx.notify();
     }
 
+    pub(crate) fn set_extract_overwrite(
+        &mut self,
+        value: ExtractOverwrite,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings = Settings::load();
+        self.settings.extract_overwrite = value;
+        self.settings.save();
+        cx.notify();
+    }
+
+    pub(crate) fn set_extract_open_after(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings = Settings::load();
+        self.settings.extract_open_after = enabled;
+        self.settings.save();
+        cx.notify();
+    }
+
     pub(crate) fn set_archive_view_mode(
         &mut self,
         mode: ArchiveViewMode,
@@ -1128,6 +1340,9 @@ impl ZipBoxApp {
             return;
         }
         state.view_mode = mode;
+        self.settings = Settings::load();
+        self.settings.archive_view_mode = mode;
+        self.settings.save();
         let columns = self.archive_grid_columns(window);
         if let Some(tab) = self.active_tab_mut() {
             tab.marquee = None;
@@ -1429,7 +1644,7 @@ impl ZipBoxApp {
         tab.back_stack.push(tab.current_dir.clone());
         tab.forward_stack.clear();
         tab.current_dir = dir;
-        tab.search.clear();
+        tab.clear_search();
         tab.selection = Arc::new(BTreeSet::new());
         tab.preview_path = None;
         tab.rebuild();
@@ -1461,7 +1676,7 @@ impl ZipBoxApp {
         };
         tab.forward_stack.push(tab.current_dir.clone());
         tab.current_dir = previous;
-        tab.search.clear();
+        tab.clear_search();
         tab.selection = Arc::new(BTreeSet::new());
         tab.preview_path = None;
         tab.rebuild();
@@ -1480,7 +1695,7 @@ impl ZipBoxApp {
         };
         tab.back_stack.push(tab.current_dir.clone());
         tab.current_dir = next;
-        tab.search.clear();
+        tab.clear_search();
         tab.selection = Arc::new(BTreeSet::new());
         tab.preview_path = None;
         tab.rebuild();
@@ -1500,7 +1715,13 @@ impl ZipBoxApp {
             tab.sort_key = key;
             tab.sort_asc = true;
         }
+        let sort_key = tab.sort_key;
+        let sort_asc = tab.sort_asc;
         tab.rebuild();
+        self.settings = Settings::load();
+        self.settings.sort_key = sort_key;
+        self.settings.sort_asc = sort_asc;
+        self.settings.save();
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
@@ -1750,6 +1971,93 @@ impl ZipBoxApp {
         });
         self.sidebar_task = Some(task);
         cx.notify();
+    }
+
+    pub(crate) fn ensure_thumbnails(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.archive_window.as_ref() else {
+            return;
+        };
+        if state.view_mode != ArchiveViewMode::Icons {
+            return;
+        }
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let tab_id = tab.id;
+        let level = tab.level();
+        let archive = level.archive.clone();
+        let password = level.password.clone();
+        let generation = *self.thumbnail_generation.get(&tab_id).unwrap_or(&0);
+        let rows = tab.visible.clone();
+        let mut jobs = Vec::new();
+        for row in rows.iter() {
+            if row.is_dir || !engine::is_image_path(&row.path) {
+                continue;
+            }
+            let key = (tab_id, row.path.clone());
+            if self.thumbnails.contains_key(&key) || self.thumbnail_jobs.contains(&key) {
+                continue;
+            }
+            let Some(entry) = archive.entry_by_path(&row.path).cloned() else {
+                continue;
+            };
+            if entry.size > THUMBNAIL_MAX_BYTES {
+                self.thumbnails.insert(key, None);
+                continue;
+            }
+            if entry.encrypted && password.is_none() {
+                continue;
+            }
+            jobs.push((key, archive.clone(), entry, password.clone()));
+            if jobs.len() >= THUMBNAIL_BATCH {
+                break;
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        for (key, _, _, _) in &jobs {
+            self.thumbnail_jobs.insert(key.clone());
+        }
+        let cache_dir = self.cache_directory().join("preview");
+        cx.spawn(async move |this, cx| {
+            for (key, archive, entry, password) in jobs {
+                let cache = cache_dir.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        engine::preview_entry(&archive, &entry, &cache, password.as_deref(), 1024)
+                    })
+                    .await;
+                let thumbnail = match result {
+                    Ok(PreviewPayload::Image { path }) => Some(path),
+                    _ => None,
+                };
+                let _ = this.update(cx, |this, cx| {
+                    if *this.thumbnail_generation.get(&key.0).unwrap_or(&0) != generation {
+                        return;
+                    }
+                    this.thumbnail_jobs.remove(&key);
+                    this.thumbnails.insert(key, thumbnail);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn thumbnail_for(&self, tab_id: u64, path: &str) -> Option<PathBuf> {
+        self.thumbnails
+            .get(&(tab_id, path.to_owned()))
+            .cloned()
+            .flatten()
+    }
+
+    pub(crate) fn invalidate_thumbnails(&mut self, tab_id: u64) {
+        let generation = self.thumbnail_generation.entry(tab_id).or_insert(0);
+        *generation = generation.wrapping_add(1);
+        self.thumbnails.retain(|(id, _), _| *id != tab_id);
+        self.thumbnail_jobs.retain(|(id, _)| *id != tab_id);
     }
 
     pub fn on_row_mouse_move(
@@ -2043,7 +2351,10 @@ impl ZipBoxApp {
                 Some(Modal::Password(modal)) if modal.input == input => modal.error = None,
                 Some(Modal::Rename(modal)) if modal.input == input => modal.error = None,
                 Some(Modal::Extract(modal)) if modal.dest == input => {
-                    if modal.error == Some(ExtractError::Destination) {
+                    if matches!(
+                        modal.error,
+                        Some(ExtractError::Destination | ExtractError::InsufficientSpace { .. })
+                    ) {
                         modal.error = None;
                     }
                 }
@@ -2137,6 +2448,7 @@ impl ZipBoxApp {
                 match after {
                     UnlockAfter::QuickLook(path) => self.load_quick_look(tab_id, path, window, cx),
                     UnlockAfter::OpenNested(path) => self.open_nested(tab_id, path, window, cx),
+                    UnlockAfter::TestArchive => self.test_archive(tab_id, window, cx),
                 }
             }
             PasswordPurpose::OpenNestedFile {
@@ -2402,7 +2714,7 @@ impl ZipBoxApp {
             password,
         });
         tab.current_dir = String::new();
-        tab.search.clear();
+        tab.clear_search();
         tab.back_stack.clear();
         tab.forward_stack.clear();
         tab.selection = Arc::new(BTreeSet::new());
@@ -2423,7 +2735,7 @@ impl ZipBoxApp {
         }
         tab.stack.pop();
         tab.current_dir = String::new();
-        tab.search.clear();
+        tab.clear_search();
         tab.back_stack.clear();
         tab.forward_stack.clear();
         tab.selection = Arc::new(BTreeSet::new());
@@ -2838,8 +3150,8 @@ impl ZipBoxApp {
             password,
             scope_selected,
             selected,
-            overwrite: OverwriteMode::Rename,
-            open_after: false,
+            overwrite: overwrite_from_settings(self.settings.extract_overwrite),
+            open_after: self.settings.extract_open_after,
             error: None,
         }));
         self.modal_focus.focus(window, cx);
@@ -2935,7 +3247,28 @@ impl ZipBoxApp {
             cx.notify();
             return;
         }
+        let required = if scope_selected {
+            selection_unpacked_size(&archive, &selected)
+        } else {
+            archive.total_size
+        };
         let selection = if scope_selected { Some(selected) } else { None };
+        if let Ok(available) = fs2::available_space(existing_ancestor(&dest))
+            && available < required
+        {
+            if let Some(Modal::Extract(modal)) = &mut self.modal {
+                modal.error = Some(ExtractError::InsufficientSpace {
+                    needed: required,
+                    available,
+                });
+            }
+            cx.notify();
+            return;
+        }
+        self.settings = Settings::load();
+        self.settings.extract_overwrite = overwrite_to_settings(overwrite);
+        self.settings.extract_open_after = open_after;
+        self.settings.save();
         let extract_form = self.modal.take();
         if self.quicklook.is_some() {
             self.focus_quick_look(window, cx);
@@ -3127,6 +3460,7 @@ impl ZipBoxApp {
                         tab.scroll.set_offset(Default::default());
                     }
                     this.hover = None;
+                    this.invalidate_thumbnails(tab_id);
                     this.sync_search_input(window, cx);
                     let mut message = format!(
                         "已保存到 {}：添加 {} 个，删除 {} 个，重命名 {} 个",
@@ -3383,6 +3717,74 @@ impl ZipBoxApp {
             }
         })
         .detach();
+    }
+
+    pub fn open_archive_properties(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tab_by_id(tab_id).is_none() {
+            return;
+        }
+        self.modal = Some(Modal::Properties(PropertiesModal { tab_id }));
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn test_archive(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.job.is_some() {
+            self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+            return;
+        }
+        let Some(tab) = self.tab_by_id(tab_id) else {
+            return;
+        };
+        let level_index = tab.stack.len() - 1;
+        let archive = tab.archive().clone();
+        let password = tab.level().password.clone();
+        if archive.encrypted && password.is_none() {
+            self.show_password_modal(
+                PasswordPurpose::Unlock {
+                    tab_id,
+                    level_index,
+                    after: UnlockAfter::TestArchive,
+                },
+                "此压缩包已加密，请输入密码后测试",
+                window,
+                cx,
+            );
+            return;
+        }
+        self.modal = None;
+        self.run_job(
+            window,
+            cx,
+            "正在测试压缩包",
+            move |progress, cancel| {
+                let mut report = |update: ProgressUpdate| {
+                    if let Ok(mut slot) = progress.lock() {
+                        *slot = update;
+                    }
+                };
+                engine::test_archive(&archive, password.as_deref(), &mut report, &cancel)
+            },
+            move |this, result, _window, cx| match result {
+                Ok(report) => {
+                    let mut message = format!(
+                        "测试通过：{} 个文件，{} 个文件夹",
+                        report.files, report.dirs
+                    );
+                    if !report.warnings.is_empty() {
+                        message.push_str(&format!("，{} 条提示", report.warnings.len()));
+                    }
+                    this.show_toast(message, ToastKind::Success, cx);
+                }
+                Err(EngineError::Cancelled) => {}
+                Err(error) => this.show_toast(format!("测试失败：{error}"), ToastKind::Error, cx),
+            },
+        );
     }
 
     pub(crate) fn choose_compression_destination(
@@ -3938,6 +4340,44 @@ impl ZipBoxApp {
             _ => Some(tab.selected_paths()),
         };
         self.open_extract_dialog(tab_id, selected, window, cx);
+        cx.notify();
+    }
+
+    pub fn menu_send_to_staging(&mut self, cx: &mut Context<Self>) {
+        let Some(menu) = self.menu.take() else {
+            return;
+        };
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let paths = match menu.kind {
+            MenuKind::Row => {
+                if let Some(path) = menu.target_path {
+                    if tab.selection.contains(&path) {
+                        tab.selected_paths()
+                    } else {
+                        vec![path]
+                    }
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => tab.selected_paths(),
+        };
+        if paths.is_empty() {
+            return;
+        }
+        let level = tab.level();
+        if level.archive.encrypted && level.password.is_none() {
+            self.show_toast("请先输入密码后再发送到暂存区", ToastKind::Warning, cx);
+            return;
+        }
+        let session = crate::staging::DragSession {
+            archive: level.archive.clone(),
+            paths: paths.clone(),
+            password: level.password.clone(),
+        };
+        crate::staging::stage_archive_selection(cx, paths.len(), session);
         cx.notify();
     }
 

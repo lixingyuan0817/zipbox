@@ -607,6 +607,142 @@ fn rar_list_and_extract() {
 }
 
 #[test]
+fn create_tar_and_single_stream_formats_round_trip() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("Folder");
+    write(&directory.join("a.txt"), b"tar contents");
+    write(&directory.join("nested/b.txt"), b"nested contents");
+    for format in [
+        CreateFormat::Tar,
+        CreateFormat::TarBz2,
+        CreateFormat::TarXz,
+        CreateFormat::TarZst,
+    ] {
+        let dest = temp.path().join(format!("archive.{}", format.extension()));
+        let options = CreateOptions {
+            sources: vec![directory.clone()],
+            dest: dest.clone(),
+            format,
+            level: CompressionLevel::Normal,
+            zip_method: ZipMethod::Deflate,
+            password: None,
+            split_bytes: None,
+            include_hidden: true,
+            exclude_junk: false,
+        };
+        create_archive(&options, &mut no_progress, &AtomicBool::new(false)).unwrap();
+        let opened = open_archive(&dest, None, &mut no_progress).unwrap();
+        assert_eq!(opened.entries.iter().filter(|e| !e.is_dir).count(), 2);
+        let out = temp.path().join(format!("out-{}", format.extension()));
+        extract_archive(
+            &opened,
+            &out,
+            None,
+            OverwriteMode::Overwrite,
+            None,
+            &mut no_progress,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(out.join("Folder/a.txt")).unwrap(),
+            b"tar contents"
+        );
+        assert_eq!(
+            std::fs::read(out.join("Folder/nested/b.txt")).unwrap(),
+            b"nested contents"
+        );
+    }
+
+    let source = temp.path().join("note.txt");
+    write(&source, b"single stream contents");
+    for format in [
+        CreateFormat::Gzip,
+        CreateFormat::Bzip2,
+        CreateFormat::Xz,
+        CreateFormat::Zstd,
+    ] {
+        let dest = temp.path().join(format!("note.{}", format.extension()));
+        let options = CreateOptions {
+            sources: vec![source.clone()],
+            dest: dest.clone(),
+            format,
+            level: CompressionLevel::Normal,
+            zip_method: ZipMethod::Deflate,
+            password: None,
+            split_bytes: None,
+            include_hidden: true,
+            exclude_junk: false,
+        };
+        create_archive(&options, &mut no_progress, &AtomicBool::new(false)).unwrap();
+        let opened = open_archive(&dest, None, &mut no_progress).unwrap();
+        assert_eq!(opened.entries.len(), 1);
+        let out = temp.path().join(format!("stream-{}", format.extension()));
+        extract_archive(
+            &opened,
+            &out,
+            None,
+            OverwriteMode::Overwrite,
+            None,
+            &mut no_progress,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(out.join("note")).unwrap(),
+            b"single stream contents"
+        );
+    }
+
+    let invalid = CreateOptions {
+        sources: vec![directory],
+        dest: temp.path().join("invalid.gz"),
+        format: CreateFormat::Gzip,
+        level: CompressionLevel::Normal,
+        zip_method: ZipMethod::Deflate,
+        password: None,
+        split_bytes: None,
+        include_hidden: true,
+        exclude_junk: false,
+    };
+    assert!(create_archive(&invalid, &mut no_progress, &AtomicBool::new(false)).is_err());
+}
+
+#[test]
+fn content_search_finds_text_entries() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("files");
+    write(&source.join("notes.txt"), b"Alpha NEEDLE omega");
+    write(&source.join("binary.bin"), &[0u8, 1, 2, 3, 4]);
+    write(&source.join("empty.txt"), b"");
+    for format in [CreateFormat::Zip, CreateFormat::SevenZ, CreateFormat::TarGz] {
+        let dest = temp.path().join(format!("search.{}", format.extension()));
+        let options = CreateOptions {
+            sources: vec![source.clone()],
+            dest: dest.clone(),
+            format,
+            level: CompressionLevel::Normal,
+            zip_method: ZipMethod::Deflate,
+            password: None,
+            split_bytes: None,
+            include_hidden: true,
+            exclude_junk: false,
+        };
+        create_archive(&options, &mut no_progress, &AtomicBool::new(false)).unwrap();
+        let opened = open_archive(&dest, None, &mut no_progress).unwrap();
+        let matches = search_content(
+            &opened,
+            "needle",
+            None,
+            &mut no_progress,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(matches, vec!["files/notes.txt".to_string()], "{format:?}");
+    }
+}
+
+#[test]
 fn extra_formats_iso_cab_xar() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let paths = [

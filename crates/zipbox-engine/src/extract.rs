@@ -376,6 +376,30 @@ pub fn extract_archive(
     result
 }
 
+pub fn test_archive(
+    archive: &OpenedArchive,
+    password: Option<&str>,
+    progress: ProgressCallback<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<ExtractReport> {
+    if archive.encrypted && password.is_none() {
+        return Err(EngineError::PasswordRequired);
+    }
+    let temp = tempfile::Builder::new()
+        .prefix("zipbox-test-")
+        .tempdir()
+        .map_err(|e| EngineError::message(format!("无法创建测试目录：{e}")))?;
+    extract_archive(
+        archive,
+        temp.path(),
+        None,
+        OverwriteMode::Overwrite,
+        password,
+        progress,
+        cancel,
+    )
+}
+
 fn extract_zip(
     archive: &OpenedArchive,
     dest: &Path,

@@ -52,11 +52,15 @@ jobs:
         include:
           - runner: windows-2022
             platform: windows-x64
+            archive_ext: zip
           - runner: macos-15
             platform: macos-arm64
+            archive_ext: dmg
     env:
       ZIPBOX_VERSION: ${{ needs.version.outputs.version }}
-      ZIPBOX_ARTIFACT: ZipBox-${{ needs.version.outputs.version }}-${{ matrix.platform }}.zip
+      ZIPBOX_ARTIFACT: ZipBox-${{ needs.version.outputs.version }}-${{ matrix.platform }}.${{ matrix.archive_ext }}
+      ZIPBOX_EXE_ARTIFACT: ZipBox-${{ needs.version.outputs.version }}-windows-x64.exe
+      ZIPBOX_MAC_ZIP_ARTIFACT: ZipBox-${{ needs.version.outputs.version }}-macos-arm64.zip
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -70,6 +74,7 @@ jobs:
         run: |
           call package.bat || exit /b 1
           move /Y "target\packages\ZipBox-windows.zip" "target\packages\%ZIPBOX_ARTIFACT%"
+          copy /Y "target\release\zipbox.exe" "target\packages\%ZIPBOX_EXE_ARTIFACT%"
       - name: Package macOS
         if: runner.os == 'macOS'
         shell: bash
@@ -80,11 +85,26 @@ jobs:
             xcodebuild -downloadComponent MetalToolchain
           fi
           ./package.sh
-          ditto -c -k --keepParent target/packages/ZipBox.app "target/packages/$ZIPBOX_ARTIFACT"
+          mv target/packages/ZipBox.dmg "target/packages/$ZIPBOX_ARTIFACT"
+          mv target/packages/ZipBox.zip "target/packages/$ZIPBOX_MAC_ZIP_ARTIFACT"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: ${{ matrix.platform }}
           path: target/packages/${{ env.ZIPBOX_ARTIFACT }}
+          if-no-files-found: error
+          compression-level: 0
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: runner.os == 'Windows'
+        with:
+          name: windows-x64-exe
+          path: target/packages/${{ env.ZIPBOX_EXE_ARTIFACT }}
+          if-no-files-found: error
+          compression-level: 0
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: runner.os == 'macOS'
+        with:
+          name: macos-arm64-zip
+          path: target/packages/${{ env.ZIPBOX_MAC_ZIP_ARTIFACT }}
           if-no-files-found: error
           compression-level: 0
 
@@ -110,4 +130,4 @@ jobs:
               -f ref="refs/tags/$RELEASE_TAG" -f sha="$GITHUB_SHA" --silent
           fi
           gh release create "$RELEASE_TAG" --verify-tag \
-            --title "ZipBox $RELEASE_TAG" --generate-notes packages/*.zip
+            --title "ZipBox $RELEASE_TAG" --generate-notes packages/*

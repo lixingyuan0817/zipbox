@@ -11,6 +11,8 @@ output="$(pwd -P)/target/packages"
 mkdir -p "$output"
 staging=$(mktemp -d "$output/.zipbox-XXXXXX")
 destination="$output/ZipBox.app"
+dmg_destination="$output/ZipBox.dmg"
+zip_destination="$output/ZipBox.zip"
 previous="$staging/previous/ZipBox.app"
 
 cleanup() {
@@ -72,9 +74,24 @@ done
 codesign --force --sign - "$bundle"
 codesign --verify --strict "$bundle"
 
+dmg_root="$staging/dmg"
+dmg="$staging/ZipBox.dmg"
+zip="$staging/ZipBox.zip"
+mkdir -p "$dmg_root"
+ditto "$bundle" "$dmg_root/ZipBox.app"
+ln -s /Applications "$dmg_root/Applications"
+hdiutil create -quiet -volname "ZipBox" -srcfolder "$dmg_root" -ov -format UDZO -fs HFS+ "$dmg"
+codesign --force --sign - "$dmg"
+codesign --verify --strict "$dmg"
+ditto -c -k --keepParent "$bundle" "$zip"
+
 if [ -e "$destination" ]; then
     mkdir "$staging/previous"
     mv "$destination" "$staging/previous/"
 fi
 mv "$bundle" "$output/"
+mv -f "$dmg" "$output/"
+mv -f "$zip" "$output/"
 printf 'Packaged %s\n' "$destination"
+printf 'Packaged %s\n' "$dmg_destination"
+printf 'Packaged %s\n' "$zip_destination"

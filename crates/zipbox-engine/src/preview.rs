@@ -97,6 +97,13 @@ fn image_format(ext: &str) -> Option<&'static str> {
     }
 }
 
+pub fn is_image_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| image_format(extension).is_some())
+}
+
 fn is_text_extension(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),

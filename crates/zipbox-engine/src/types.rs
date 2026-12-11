@@ -233,6 +233,7 @@ pub struct OpenedArchive {
     pub is_split: bool,
     pub physical_size: u64,
     pub total_size: u64,
+    pub comment: Option<String>,
     pub warnings: Vec<String>,
     #[allow(dead_code)]
     pub temp: Option<Arc<TempDir>>,
