@@ -1,0 +1,27 @@
+[package]
+name = "zipbox-engine"
+version = "0.1.0"
+edition = "2024"
+description = "Archive reading, extraction, creation, editing, and preview for ZipBox"
+license = "MIT"
+
+[dependencies]
+thiserror = "2"
+chrono = "0.4"
+zip = { version = "9.9", default-features = false, features = ["aes-crypto", "bzip2", "deflate", "time", "zstd", "lzma", "xz"] }
+sevenz-rust2 = { version = "0.27", features = ["compress", "aes256", "bzip2", "zstd"] }
+tar = "0.4"
+flate2 = "1"
+bzip2 = "0.6"
+xz2 = "0.1"
+zstd = "0.13"
+tempfile = "3"
+walkdir = "2"
+encoding_rs = "0.8"
+chardetng = "0.1"
+unrar = "0.5"
+filetime = "0.2"
+iso9660_simple = "0.3.0"
+cab = "0.6.0"
+apple-xar = { version = "0.20.0", default-features = false }
+base64 = "0.23.1"

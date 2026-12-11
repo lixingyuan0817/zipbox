@@ -1166,8 +1166,9 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
+    use zipbox_engine::ArchiveFormat;
+
     use super::EXTENSIONS;
-    use crate::engine::ArchiveFormat;
 
     #[test]
     fn registered_extensions_are_supported_by_the_engine_and_macos_bundle() {

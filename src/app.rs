@@ -14,14 +14,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 #[cfg(target_os = "windows")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use zipbox_engine::{
+    self as engine, ArchiveFormat, EngineError, EngineResult, OpenedArchive, OverwriteMode,
+    PreviewPayload, ProgressUpdate, ZipEdits,
+};
 
 use crate::associations::{self, AssociationState, ShellExtraction};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::associations::{ShellMenuLocation, ShellMenuState};
-use crate::engine::{
-    self, ArchiveFormat, EngineError, EngineResult, OpenedArchive, OverwriteMode, PreviewPayload,
-    ProgressUpdate, ZipEdits,
-};
 use crate::settings::{AppearanceMode, Settings};
 use crate::theme::{self, Palette};
 use crate::util::*;

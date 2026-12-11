@@ -5,31 +5,19 @@ edition = "2024"
 description = "ZipBox — a beautiful, fast archive manager built with GPUI"
 license = "MIT"
 
+[workspace]
+members = ["crates/zipbox-engine"]
+resolver = "3"
+
 [dependencies]
 gpui-kit = "0.13.0"
-thiserror = "2"
+zipbox-engine = { path = "crates/zipbox-engine" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde", "clock"] }
 dirs = "6"
-zip = { version = "9.9", default-features = false, features = ["aes-crypto", "bzip2", "deflate", "time", "zstd", "lzma", "xz"] }
-sevenz-rust2 = { version = "0.27", features = ["compress", "aes256", "bzip2", "zstd"] }
-tar = "0.4"
-flate2 = "1"
-bzip2 = "0.6"
-xz2 = "0.1"
-zstd = "0.13"
 tempfile = "3"
-walkdir = "2"
-encoding_rs = "0.8"
-chardetng = "0.1"
 open = "5"
-unrar = "0.5"
-filetime = "0.2"
-iso9660_simple = "0.3.0"
-cab = "0.6.0"
-apple-xar = { version = "0.20.0", default-features = false }
-base64 = "0.23.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 url = "2"

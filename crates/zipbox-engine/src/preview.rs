@@ -4,7 +4,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use super::extract::{extract_entry_to, read_entry_bytes};
-use super::types::{ArchiveEntry, ArchiveFormat, EngineError, EngineResult, OpenedArchive};
+use super::types::{ArchiveEntry, ArchiveFormat, EngineResult, OpenedArchive};
 
 pub const QUICK_LOOK_TEXT_LIMIT: usize = 768 * 1024;
 

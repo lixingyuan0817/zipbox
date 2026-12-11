@@ -21,9 +21,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use zipbox_engine::{EngineError, OverwriteMode, PreviewPayload};
 
 use crate::app::*;
-use crate::engine::{EngineError, OverwriteMode, PreviewPayload};
 use crate::settings::AppearanceMode;
 use crate::theme::{
     LEADING_CAPTION, Palette, TEXT_BODY, TEXT_CAPTION, TEXT_TITLE, morph_spring, smooth_spring,

@@ -480,9 +480,6 @@ fn preview_text_markdown_and_image() {
 #[test]
 fn rar_list_and_extract() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/version.rar");
-    if !fixture.exists() {
-        return;
-    }
     let opened = open_archive(&fixture, None, &mut no_progress).unwrap();
     assert_eq!(opened.format, ArchiveFormat::Rar);
     assert!(!opened.entries.is_empty());
@@ -512,9 +509,6 @@ fn extra_formats_iso_cab_xar() {
         (fixtures.join("sample.xar"), ArchiveFormat::Xar),
     ];
     for (path, format) in &paths {
-        if !path.exists() {
-            continue;
-        }
         let opened = open_archive(path, None, &mut no_progress).unwrap();
         assert_eq!(opened.format, *format);
         assert!(!opened.entries.is_empty(), "{format:?} has no entries");
