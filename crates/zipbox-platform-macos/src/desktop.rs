@@ -13,13 +13,16 @@ use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
     NSControlStateValueOff, NSControlStateValueOn, NSImage, NSMenu, NSMenuItem, NSStatusBar,
     NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_foundation::{
-    NSAppleEventDescriptor, NSAppleEventManager, NSBundle, NSError, NSObject, NSString,
+    NSAppleEventDescriptor, NSAppleEventManager, NSBundle, NSData, NSError, NSObject, NSSize,
+    NSString,
 };
 use zipbox_platform::{INSTANCE_MAX_REQUEST, InstanceClaim, TrayAction};
 
@@ -75,6 +78,17 @@ impl Drop for TrayHandle {
     }
 }
 
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/tray-template.png");
+
+fn tray_icon() -> Option<Retained<NSImage>> {
+    let data =
+        unsafe { NSData::dataWithBytes_length(TRAY_ICON_PNG.as_ptr().cast(), TRAY_ICON_PNG.len()) };
+    let image = NSImage::initWithData(NSImage::alloc(), &data)?;
+    image.setTemplate(true);
+    image.setSize(NSSize::new(18.0, 18.0));
+    Some(image)
+}
+
 pub fn start_tray(
     staging_enabled: bool,
     callback: Box<dyn Fn(TrayAction) + Send + Sync>,
@@ -116,7 +130,9 @@ pub fn start_tray(
         return Err("无法创建 ZipBox 菜单栏图标。".to_string());
     };
     let title = NSString::from_str("ZipBox");
-    if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+    if let Some(image) = tray_icon() {
+        button.setImage(Some(&image));
+    } else if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &NSString::from_str("archivebox"),
         Some(&title),
     ) {
