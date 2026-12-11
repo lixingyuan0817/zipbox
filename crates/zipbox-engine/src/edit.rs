@@ -18,6 +18,8 @@ pub struct ZipEdits {
     pub renames: Vec<(String, String)>,
     pub add_sources: Vec<PathBuf>,
     pub add_prefix: String,
+    pub new_dirs: Vec<String>,
+    pub copies: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -26,6 +28,8 @@ pub struct EditResult {
     pub added: usize,
     pub removed: usize,
     pub renamed: usize,
+    pub created: usize,
+    pub copied: usize,
     pub warnings: Vec<String>,
     pub path: PathBuf,
 }
@@ -97,6 +101,39 @@ fn zip_datetime(meta: Option<&std::fs::Metadata>) -> zip::DateTime {
         return zip::DateTime::default_for_write();
     };
     let dt = chrono::DateTime::<Local>::from(modified);
+    zip::DateTime::from_date_and_time(
+        dt.year().clamp(1980, 2107) as u16,
+        dt.month() as u8,
+        dt.day() as u8,
+        dt.hour() as u8,
+        dt.minute() as u8,
+        dt.second().min(58) as u8,
+    )
+    .unwrap_or_else(|_| zip::DateTime::default_for_write())
+}
+
+fn zip_datetime_unix(timestamp: Option<i64>) -> zip::DateTime {
+    use chrono::{Datelike, Local, TimeZone, Timelike};
+    let Some(timestamp) = timestamp else {
+        return zip::DateTime::default_for_write();
+    };
+    let Some(dt) = Local.timestamp_opt(timestamp, 0).single() else {
+        return zip::DateTime::default_for_write();
+    };
+    zip::DateTime::from_date_and_time(
+        dt.year().clamp(1980, 2107) as u16,
+        dt.month() as u8,
+        dt.day() as u8,
+        dt.hour() as u8,
+        dt.minute() as u8,
+        dt.second().min(58) as u8,
+    )
+    .unwrap_or_else(|_| zip::DateTime::default_for_write())
+}
+
+fn zip_datetime_now() -> zip::DateTime {
+    use chrono::{Datelike, Local, Timelike};
+    let dt = Local::now();
     zip::DateTime::from_date_and_time(
         dt.year().clamp(1980, 2107) as u16,
         dt.month() as u8,
@@ -210,8 +247,27 @@ pub fn save_zip_edits(
     let additions = add_plan(&edits.add_sources, &edits.add_prefix, &mut warnings);
     let added_names: HashSet<String> = additions.iter().map(|(n, _, _, _)| n.clone()).collect();
     let total_added: u64 = additions.iter().map(|(_, _, _, s)| *s).sum();
-    let files_total = additions.iter().filter(|(_, _, dir, _)| !dir).count();
-    let mut tracker = Tracker::new(progress, total_added, files_total);
+    let copy_entries = edits
+        .copies
+        .iter()
+        .filter_map(|(source, target)| {
+            archive
+                .entry_by_path(source)
+                .map(|entry| (source.clone(), target.clone(), entry))
+        })
+        .collect::<Vec<_>>();
+    let total_copied: u64 = copy_entries
+        .iter()
+        .filter(|(_, _, entry)| !entry.is_dir)
+        .map(|(_, _, entry)| entry.size)
+        .sum();
+    let copy_files = copy_entries
+        .iter()
+        .filter(|(_, _, entry)| !entry.is_dir)
+        .count();
+    let total = total_added.saturating_add(total_copied);
+    let files_total = additions.iter().filter(|(_, _, dir, _)| !dir).count() + copy_files;
+    let mut tracker = Tracker::new(progress, total, files_total);
     let mut temp = tempfile::Builder::new()
         .prefix(".zipbox-editing-")
         .tempfile_in(&parent)
@@ -219,6 +275,8 @@ pub fn save_zip_edits(
     let mut added = 0usize;
     let mut removed = 0usize;
     let mut renamed = 0usize;
+    let mut created = 0usize;
+    let mut copied = 0usize;
     let mut files = 0usize;
 
     {
@@ -252,6 +310,14 @@ pub fn save_zip_edits(
             if new_name != path {
                 renamed += 1;
             }
+            let mut new_name = new_name.to_string();
+            let is_dir = raw.is_dir()
+                || archive
+                    .entry_by_path(&path)
+                    .is_some_and(|entry| entry.is_dir);
+            if is_dir && !new_name.ends_with('/') {
+                new_name.push('/');
+            }
             if let Some(entry) = archive.entry_by_path(&path)
                 && !entry.is_dir
                 && !entry.is_symlink
@@ -259,7 +325,7 @@ pub fn save_zip_edits(
                 files += 1;
             }
             writer
-                .raw_copy_file_rename(raw, new_name)
+                .raw_copy_file_rename(raw, &new_name)
                 .map_err(|e| EngineError::message(format!("复制条目失败：{e}")))?;
         }
         for (name, source_path, is_dir, _) in &additions {
@@ -306,6 +372,66 @@ pub fn save_zip_edits(
             tracker.finish();
             added += 1;
         }
+        for dir in &edits.new_dirs {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(EngineError::Cancelled);
+            }
+            let Some(dir) = normalize_entry_path(dir) else {
+                warnings.push("已跳过不安全的目录名".to_string());
+                continue;
+            };
+            if archive.entry_by_path(&dir).is_some() {
+                warnings.push(format!("目录已存在：{dir}"));
+                continue;
+            }
+            let options = zip::write::SimpleFileOptions::default()
+                .last_modified_time(zip_datetime_now())
+                .unix_permissions(0o755);
+            writer
+                .add_directory(&dir, options)
+                .map_err(|e| EngineError::message(format!("创建目录失败：{e}")))?;
+            created += 1;
+        }
+        let mut copy_targets = HashSet::new();
+        for (source_path, target, entry) in &copy_entries {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(EngineError::Cancelled);
+            }
+            let Some(target) = normalize_entry_path(target) else {
+                warnings.push(format!("已跳过不安全的复制目标：{target}"));
+                continue;
+            };
+            if !copy_targets.insert(target.clone()) {
+                return Err(EngineError::message(format!("复制目标重复：{target}")));
+            }
+            if archive.entry_by_path(&target).is_some()
+                && !removal_matches(&edits.removals, &target)
+            {
+                return Err(EngineError::message(format!("目标已存在：{target}")));
+            }
+            if entry.is_dir {
+                let options = zip::write::SimpleFileOptions::default()
+                    .last_modified_time(zip_datetime_unix(entry.modified))
+                    .unix_permissions(entry.mode.unwrap_or(0o755));
+                writer
+                    .add_directory(&target, options)
+                    .map_err(|e| EngineError::message(format!("复制目录失败：{e}")))?;
+                copied += 1;
+                continue;
+            }
+            let raw = source
+                .by_index_raw(entry.index)
+                .map_err(|e| EngineError::message(format!("读取复制条目失败：{e}")))?;
+            writer
+                .raw_copy_file_rename(raw, &target)
+                .map_err(|e| EngineError::message(format!("复制条目失败：{e}")))?;
+            tracker.set_current(&target);
+            tracker.add(entry.size);
+            tracker.finish();
+            copied += 1;
+            files += 1;
+            let _ = source_path;
+        }
         writer
             .finish()
             .map_err(|e| EngineError::message(format!("完成 ZIP 失败：{e}")))?;
@@ -327,6 +453,8 @@ pub fn save_zip_edits(
         added,
         removed,
         renamed,
+        created,
+        copied,
         warnings,
         path: dest.to_path_buf(),
     })

@@ -55,6 +55,7 @@ const COL_SIZE: f32 = 84.0;
 const COL_PACKED: f32 = 84.0;
 const COL_MODIFIED: f32 = 120.0;
 const COL_RATIO: f32 = 48.0;
+const PICKER_ROW_HEIGHT: f32 = 30.0;
 
 fn archive_crumbs(directory: &str) -> Vec<(&str, &str)> {
     let mut crumbs = vec![("根目录", "")];
@@ -90,6 +91,9 @@ impl Render for ZipBoxApp {
             if self.toast.is_some() {
                 view = view.child(self.render_toast(window, cx));
             }
+            if self.file_picker.is_some() {
+                view = view.child(self.render_file_picker(window, cx));
+            }
             return view
                 .on_action(|_: &QuitZipBox, _window, cx| cx.quit())
                 .into_any_element();
@@ -98,6 +102,9 @@ impl Render for ZipBoxApp {
             view = view.child(self.render_configuration_workspace(window, cx));
             if self.toast.is_some() {
                 view = view.child(self.render_toast(window, cx));
+            }
+            if self.file_picker.is_some() {
+                view = view.child(self.render_file_picker(window, cx));
             }
             return view
                 .on_action(|_: &QuitZipBox, _window, cx| cx.quit())
@@ -154,6 +161,9 @@ impl Render for ZipBoxApp {
         }
         if self.modal.is_some() {
             view = view.child(self.render_modal(window, cx));
+        }
+        if self.file_picker.is_some() {
+            view = view.child(self.render_file_picker(window, cx));
         }
 
         view.on_action(cx.listener(|this, _: &ExtractAction, window, cx| {
@@ -1039,7 +1049,7 @@ impl ZipBoxApp {
                                 this.set_hover_preview(!this.hover_preview_enabled(), cx)
                             })),
                     )
-                    .child(self.render_archive_view_controls(cx))
+                    .child(self.render_archive_view_controls(window, cx))
                     .child(
                         kit_button("archive-preview-sidebar")
                             .ghost()
@@ -1326,6 +1336,88 @@ impl ZipBoxApp {
     }
 }
 
+fn render_file_picker_row(
+    entry: &FilePickerEntry,
+    selected: bool,
+    weak: WeakEntity<ZipBoxApp>,
+    palette: Palette,
+) -> AnyElement {
+    let visual = file_visual_for(
+        &entry.path.to_string_lossy(),
+        entry.is_dir,
+        palette.accent,
+        palette.dark,
+    );
+    let row = entry.clone();
+    h_flex()
+        .id(ElementId::Name(SharedString::from(format!(
+            "file-picker-row-{}",
+            entry.path.display()
+        ))))
+        .role(Role::ListItem)
+        .aria_selected(selected)
+        .aria_label(format!(
+            "{}{}",
+            entry.name,
+            if entry.is_dir { "，文件夹" } else { "" }
+        ))
+        .h(px(PICKER_ROW_HEIGHT))
+        .w_full()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(14.0))
+        .cursor_pointer()
+        .when(selected, |this| {
+            this.bg(palette.selected).text_color(palette.text)
+        })
+        .when(!selected, |this| {
+            this.hover(move |style| style.bg(palette.hover))
+        })
+        .on_click(move |event, window, cx| {
+            let row = row.clone();
+            let _ = weak.update(cx, |this, cx| {
+                this.on_picker_row_click(row, event.modifiers(), event.click_count(), window, cx);
+            });
+        })
+        .child(
+            Icon::new(visual.icon)
+                .size(px(15.0))
+                .flex_shrink_0()
+                .text_color(visual.color),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(TEXT_BODY))
+                .child(entry.name.clone()),
+        )
+        .child(
+            div()
+                .w(px(140.0))
+                .flex_shrink_0()
+                .text_size(px(TEXT_CAPTION))
+                .text_color(palette.secondary)
+                .child(format_date(entry.modified)),
+        )
+        .child(
+            div()
+                .w(px(84.0))
+                .flex_shrink_0()
+                .text_align(TextAlign::Right)
+                .text_size(px(TEXT_CAPTION))
+                .text_color(palette.secondary)
+                .child(if entry.is_dir {
+                    String::new()
+                } else {
+                    format_size(entry.size)
+                }),
+        )
+        .into_any_element()
+}
+
 fn compression_format_item(
     weak: WeakEntity<ZipBoxApp>,
     format: zipbox_engine::CreateFormat,
@@ -1587,7 +1679,6 @@ impl ZipBoxApp {
                                         kit_button("compression-folder")
                                             .ghost()
                                             .label("选择…")
-                                            .disabled(draft.choosing_folder)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.choose_compression_destination(window, cx)
                                             })),
@@ -1668,7 +1759,6 @@ impl ZipBoxApp {
                         kit_button("compression-submit")
                             .primary()
                             .label("开始压缩")
-                            .disabled(draft.choosing_folder)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit_compression(window, cx)
                             })),
@@ -1759,7 +1849,7 @@ impl ZipBoxApp {
             )
     }
 
-    fn render_toast(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toast(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
         let Some(toast) = &self.toast else {
             return div().into_any_element();
@@ -1771,6 +1861,22 @@ impl ZipBoxApp {
             ToastKind::Error => (AppIcon::CircleAlert, palette.danger),
         };
         let generation = toast.generation;
+        let progress = if cx.reduce_motion() {
+            if toast.closing { 0.0 } else { 1.0 }
+        } else {
+            spring(
+                SharedString::from(format!("toast-progress-{generation}")),
+                if toast.closing { 0.0 } else { 1.0 },
+                Spring::new(if toast.closing {
+                    MOTION_FADE
+                } else {
+                    MOTION_FAST
+                }),
+                window,
+                cx,
+            )
+            .clamp(0.0, 1.0)
+        };
         let pill = popover_surface(palette)
             .h_flex()
             .id("toast-pill")
@@ -1798,13 +1904,7 @@ impl ZipBoxApp {
             .right(px(0.0))
             .bottom(px(39.0))
             .justify_center()
-            .child(animate_element(
-                !cx.reduce_motion(),
-                ElementId::Name(SharedString::from(format!("toast-{}", generation))),
-                Animation::new(MOTION_FAST).with_easing(ease_enter()),
-                pill,
-                |this, t| this.opacity(t).mt(px(8.0) * (1.0 - t)),
-            ))
+            .child(pill.opacity(progress).mt(px(8.0) * (1.0 - progress)))
             .into_any_element()
     }
 
@@ -2030,6 +2130,16 @@ impl ZipBoxApp {
                 };
                 let is_archive = row.is_archive;
                 let can_edit = self.active_tab().map(|tab| tab.editable()).unwrap_or(false);
+                let selected_count = self
+                    .active_tab()
+                    .map(|tab| tab.selection.len())
+                    .unwrap_or(0);
+                let row_selected = self
+                    .active_tab()
+                    .is_some_and(|tab| tab.selection.contains(&row.path));
+                let can_undo = self
+                    .active_tab()
+                    .is_some_and(|tab| tab.undo_backup.is_some());
                 if !row.is_dir {
                     items.push(context_item(
                         "ctx-quicklook",
@@ -2089,6 +2199,47 @@ impl ZipBoxApp {
                     Some("Del"),
                     MenuItemState::danger(can_edit),
                     cx.listener(|this, _, window, cx| this.menu_delete(window, cx)),
+                ));
+                items.push(menu_separator(palette));
+                items.push(context_item(
+                    "ctx-copy-to",
+                    "复制到当前文件夹",
+                    AppIcon::Copy,
+                    None,
+                    MenuItemState::enabled(can_edit),
+                    cx.listener(|this, _, window, cx| this.menu_copy_to_current_dir(window, cx)),
+                ));
+                items.push(context_item(
+                    "ctx-move-to",
+                    "移动到当前文件夹",
+                    AppIcon::FolderInput,
+                    None,
+                    MenuItemState::enabled(can_edit),
+                    cx.listener(|this, _, window, cx| this.menu_move_to_current_dir(window, cx)),
+                ));
+                items.push(context_item(
+                    "ctx-batch-rename",
+                    "批量重命名…",
+                    AppIcon::Pencil,
+                    None,
+                    MenuItemState::enabled(can_edit && row_selected && selected_count > 1),
+                    cx.listener(|this, _, window, cx| this.menu_batch_rename(window, cx)),
+                ));
+                items.push(context_item(
+                    "ctx-new-folder",
+                    "新建文件夹…",
+                    AppIcon::FolderPlus,
+                    None,
+                    MenuItemState::enabled(can_edit),
+                    cx.listener(|this, _, window, cx| this.menu_new_folder(window, cx)),
+                ));
+                items.push(context_item(
+                    "ctx-undo-edit",
+                    "撤销上次编辑",
+                    AppIcon::Undo2,
+                    None,
+                    MenuItemState::enabled(can_edit && can_undo),
+                    cx.listener(|this, _, window, cx| this.menu_undo_edit(window, cx)),
                 ));
                 items.push(menu_separator(palette));
                 items.push(context_item(
@@ -2691,6 +2842,322 @@ impl ZipBoxApp {
             .into_any_element()
     }
 
+    fn render_file_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let palette = self.palette;
+        let Some(picker) = self.file_picker.as_ref() else {
+            return div().into_any_element();
+        };
+        let purpose = picker.purpose;
+        let entries = picker.entries.clone();
+        let selected = picker.selected.clone();
+        let current_dir = picker.current_dir.clone();
+        let show_hidden = picker.show_hidden;
+        let new_folder_open = picker.new_folder_open;
+        let error = picker.error.clone();
+        let selected_count = selected.len();
+        let name_empty = picker.name_input.read(cx).value().trim().is_empty();
+        let can_go_up = current_dir.parent().is_some();
+        let confirm_disabled = match purpose {
+            FilePickerPurpose::OpenArchives | FilePickerPurpose::AddFiles { .. } => {
+                selected_count == 0
+            }
+            FilePickerPurpose::SaveArchiveAs { .. } => name_empty,
+            FilePickerPurpose::ExtractDestination | FilePickerPurpose::CompressionDestination => {
+                false
+            }
+        };
+        let weak = cx.entity().downgrade();
+        let list = if entries.is_empty() {
+            v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .child(
+                    Icon::new(AppIcon::FolderOpen)
+                        .size(px(28.0))
+                        .text_color(palette.tertiary),
+                )
+                .child(
+                    div()
+                        .text_size(px(TEXT_CAPTION))
+                        .text_color(palette.secondary)
+                        .child("此文件夹为空"),
+                )
+                .into_any_element()
+        } else {
+            let rows = entries.clone();
+            let selection = selected.clone();
+            let row_weak = weak.clone();
+            uniform_list("file-picker-rows", rows.len(), move |range, _, _| {
+                range
+                    .map(|index| {
+                        render_file_picker_row(
+                            &rows[index],
+                            selection.contains(&rows[index].path),
+                            row_weak.clone(),
+                            palette,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .flex_1()
+            .h_full()
+            .track_scroll(&picker.scroll)
+            .into_any_element()
+        };
+        let footer_hint = match purpose {
+            FilePickerPurpose::OpenArchives | FilePickerPurpose::AddFiles { .. } => {
+                if selected_count == 0 {
+                    "未选择项目".to_string()
+                } else {
+                    format!("已选择 {selected_count} 项")
+                }
+            }
+            FilePickerPurpose::SaveArchiveAs { .. } => current_dir.display().to_string(),
+            FilePickerPurpose::ExtractDestination | FilePickerPurpose::CompressionDestination => {
+                current_dir.display().to_string()
+            }
+        };
+        let dialog = dialog_surface(palette)
+            .v_flex()
+            .w(px(720.0))
+            .h(px(540.0))
+            .max_h(px(f32::from(window.viewport_size().height) - 48.0))
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .h(px(52.0))
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(18.0))
+                    .border_b_1()
+                    .border_color(palette.separator)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(16.0))
+                            .font_medium()
+                            .child(purpose.title()),
+                    )
+                    .child(
+                        icon_button("file-picker-close", AppIcon::X, "关闭选择器").on_click(
+                            cx.listener(|this, _, window, cx| this.close_file_picker(window, cx)),
+                        ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .h(px(44.0))
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(16.0))
+                    .border_b_1()
+                    .border_color(palette.separator)
+                    .child(
+                        icon_button("file-picker-up", AppIcon::ArrowUp, "上一级")
+                            .disabled(!can_go_up)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.picker_up(window, cx)),
+                            ),
+                    )
+                    .child(
+                        icon_button("file-picker-home", AppIcon::Folder, "主目录").on_click(
+                            cx.listener(|this, _, window, cx| this.picker_home(window, cx)),
+                        ),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&picker.path_input)
+                                .h(px(28.0))
+                                .rounded_full()
+                                .bg(palette.background)
+                                .border_color(palette.border)
+                                .aria_label("当前路径"),
+                        ),
+                    )
+                    .child(kit_button("file-picker-go").small().label("前往").on_click(
+                        cx.listener(|this, _, window, cx| this.navigate_picker_path(window, cx)),
+                    ))
+                    .child(
+                        kit_button("file-picker-hidden")
+                            .ghost()
+                            .compact()
+                            .size(px(26.0))
+                            .rounded_full()
+                            .toggled(show_hidden)
+                            .icon(if show_hidden {
+                                Icon::new(AppIcon::Eye)
+                                    .size(px(16.0))
+                                    .text_color(palette.control)
+                            } else {
+                                Icon::new(AppIcon::EyeOff).size(px(16.0))
+                            })
+                            .tooltip(if show_hidden {
+                                "隐藏隐藏文件"
+                            } else {
+                                "显示隐藏文件"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_picker_hidden(window, cx)
+                            })),
+                    )
+                    .child(
+                        icon_button("file-picker-new-folder", AppIcon::FolderPlus, "新建文件夹")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.picker_open_new_folder(window, cx)
+                            })),
+                    ),
+            )
+            .when(new_folder_open, |this| {
+                this.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(px(16.0))
+                        .py(px(8.0))
+                        .border_b_1()
+                        .border_color(palette.separator)
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&picker.new_folder_input)
+                                    .h(px(28.0))
+                                    .rounded_full()
+                                    .bg(palette.background)
+                                    .border_color(palette.border)
+                                    .aria_label("新建文件夹名称"),
+                            ),
+                        )
+                        .child(
+                            kit_button("file-picker-create-folder")
+                                .primary()
+                                .small()
+                                .label("创建")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.create_picker_folder(window, cx)
+                                })),
+                        )
+                        .child(
+                            kit_button("file-picker-cancel-folder")
+                                .small()
+                                .label("取消")
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.picker_cancel_new_folder(cx)),
+                                ),
+                        ),
+                )
+            })
+            .when_some(error, |this, error| {
+                this.child(div().px(px(16.0)).pt(px(8.0)).child(field_error(
+                    "file-picker-error",
+                    &error,
+                    palette,
+                )))
+            })
+            .child(list)
+            .when(purpose.needs_filename(), |this| {
+                this.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .border_t_1()
+                        .border_color(palette.separator)
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(TEXT_CAPTION))
+                                .text_color(palette.secondary)
+                                .child("文件名"),
+                        )
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&picker.name_input)
+                                    .h(px(30.0))
+                                    .rounded_full()
+                                    .bg(palette.background)
+                                    .border_color(palette.border)
+                                    .aria_label("文件名"),
+                            ),
+                        ),
+                )
+            })
+            .child(
+                h_flex()
+                    .h(px(56.0))
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(16.0))
+                    .border_t_1()
+                    .border_color(palette.separator)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(palette.secondary)
+                            .child(footer_hint),
+                    )
+                    .child(
+                        kit_button("file-picker-cancel")
+                            .small()
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_file_picker(window, cx)
+                            })),
+                    )
+                    .child(
+                        kit_button("file-picker-confirm")
+                            .primary()
+                            .small()
+                            .label(purpose.confirm_label())
+                            .disabled(confirm_disabled)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_file_picker(window, cx)
+                            })),
+                    ),
+            );
+        modal_backdrop()
+            .id("file-picker-backdrop")
+            .track_focus(&self.file_picker_focus)
+            .tab_group()
+            .key_context("FilePicker")
+            .role(Role::Dialog)
+            .aria_label(purpose.title())
+            .bg(palette.overlay)
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_action(
+                cx.listener(|this, _: &EscapeAction, window, cx| {
+                    this.close_file_picker(window, cx)
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_file_picker(window, cx)),
+            )
+            .child(animate_element(
+                !cx.reduce_motion(),
+                "file-picker-dialog",
+                Animation::new(MOTION_FAST).with_easing(ease_enter()),
+                dialog,
+                |this, progress| this.opacity(progress).mt(px(8.0) * (1.0 - progress)),
+            ))
+            .focus_trap("file-picker-focus-trap", &self.file_picker_focus)
+            .into_any_element()
+    }
+
     fn render_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
         let Some(modal) = &self.modal else {
@@ -2707,6 +3174,12 @@ impl ZipBoxApp {
             Modal::Properties(modal) => {
                 self.render_properties_modal(modal, viewport.height, window, cx)
             }
+            Modal::NewFolder(modal) => {
+                self.render_new_folder_modal(modal, viewport.height, window, cx)
+            }
+            Modal::BatchRename(modal) => {
+                self.render_batch_rename_modal(modal, viewport.height, window, cx)
+            }
         };
         let title = match modal {
             Modal::Extract(_) => "解压",
@@ -2714,6 +3187,8 @@ impl ZipBoxApp {
             Modal::Rename(_) => "重命名",
             Modal::Confirm(modal) => modal.title.as_str(),
             Modal::Properties(_) => "压缩包信息",
+            Modal::NewFolder(_) => "新建文件夹",
+            Modal::BatchRename(_) => "批量重命名",
         };
         modal_backdrop()
             .id("modal-backdrop")
@@ -3114,6 +3589,123 @@ impl ZipBoxApp {
         .into_any_element()
     }
 
+    fn render_new_folder_modal(
+        &self,
+        modal: &NewFolderModal,
+        viewport_h: Pixels,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = self.palette;
+        let body = v_flex()
+            .gap(px(8.0))
+            .pt(px(2.0))
+            .child(section_title("文件夹名称", palette))
+            .child(form_input(
+                &modal.input,
+                "文件夹名称",
+                modal.error.as_deref(),
+                palette,
+            ))
+            .when_some(modal.error.as_deref(), |this, error| {
+                this.child(field_error("new-folder-error", error, palette))
+            })
+            .child(form_message(
+                "文件夹会创建在当前压缩包目录中。",
+                palette.secondary,
+            ));
+        let footer = h_flex()
+            .w_full()
+            .justify_end()
+            .gap(px(7.0))
+            .child(
+                kit_button("new-folder-cancel")
+                    .label("取消")
+                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+            )
+            .child(
+                kit_button("new-folder-run")
+                    .primary()
+                    .label("创建")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.submit_new_folder(window, cx)),
+                    ),
+            );
+        modal_shell(
+            palette,
+            !cx.reduce_motion(),
+            viewport_h,
+            DialogSpec {
+                width: 420.0,
+                title: "新建文件夹",
+                subtitle: None,
+            },
+            body,
+            footer,
+            cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
+        )
+        .into_any_element()
+    }
+
+    fn render_batch_rename_modal(
+        &self,
+        modal: &BatchRenameModal,
+        viewport_h: Pixels,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = self.palette;
+        let body = v_flex()
+            .gap(px(8.0))
+            .pt(px(2.0))
+            .child(form_message(
+                &format!("将修改 {} 个条目的最后一级名称。", modal.paths.len()),
+                palette.secondary,
+            ))
+            .child(section_title("查找", palette))
+            .child(form_input(&modal.find, "查找", None, palette))
+            .child(section_title("替换为", palette))
+            .child(form_input(&modal.replace, "替换为", None, palette))
+            .when_some(modal.error.as_deref(), |this, error| {
+                this.child(field_error("batch-rename-error", error, palette))
+            })
+            .child(form_message(
+                "文件夹内的所有条目会按相同规则一起重命名。",
+                palette.secondary,
+            ));
+        let footer = h_flex()
+            .w_full()
+            .justify_end()
+            .gap(px(7.0))
+            .child(
+                kit_button("batch-rename-cancel")
+                    .label("取消")
+                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+            )
+            .child(
+                kit_button("batch-rename-run")
+                    .primary()
+                    .label("重命名")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.submit_batch_rename(window, cx)),
+                    ),
+            );
+        modal_shell(
+            palette,
+            !cx.reduce_motion(),
+            viewport_h,
+            DialogSpec {
+                width: 460.0,
+                title: "批量重命名",
+                subtitle: None,
+            },
+            body,
+            footer,
+            cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
+        )
+        .into_any_element()
+    }
+
     fn render_confirm_modal(
         &self,
         modal: &ConfirmModal,
@@ -3337,6 +3929,16 @@ impl ZipBoxApp {
 
     fn render_settings_content(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = self.palette;
+        let quick_start = h_flex().gap(px(8.0)).child(
+            kit_button("settings-open-archive")
+                .primary()
+                .label("打开压缩包…")
+                .icon(Icon::new(AppIcon::FolderOpen).size(px(14.0)))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let start = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+                    this.open_file_picker(FilePickerPurpose::OpenArchives, start, None, window, cx);
+                })),
+        );
         let appearance = choice_group(
             ChoiceGroupSpec {
                 id: "appearance",
@@ -3484,6 +4086,7 @@ impl ZipBoxApp {
         v_flex()
             .gap(px(20.0))
             .pt(px(4.0))
+            .child(settings_section("快速开始", quick_start, palette))
             .child(settings_section("外观", appearance, palette))
             .child(settings_section("后台运行", background, palette))
             .child(settings_section("预览", preview, palette))

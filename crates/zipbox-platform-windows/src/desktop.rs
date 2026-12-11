@@ -343,7 +343,7 @@ impl TrayState {
                     (MENU_STAGING, MF_STRING, "打开暂存区"),
                     (MENU_SETTINGS, MF_STRING, "打开 ZipBox 设置"),
                     (MENU_TOGGLE, MF_STRING | check, "启用拖拽监听"),
-                    (MENU_QUIT, MF_STRING, "退出 ZipBox"),
+                    (MENU_QUIT, MF_STRING, "完全退出 ZipBox"),
                 ];
                 let complete = items.into_iter().all(|(id, flags, title)| {
                     AppendMenuW(menu, flags, id, wide(title).as_ptr()) != 0

@@ -150,6 +150,7 @@ pub(crate) struct TabState {
     pub search_files_only: bool,
     pub search_encrypted_only: bool,
     pub preview_path: Option<String>,
+    pub undo_backup: Option<PathBuf>,
 }
 
 impl TabState {
@@ -184,6 +185,7 @@ impl TabState {
             search_files_only: false,
             search_encrypted_only: false,
             preview_path: None,
+            undo_backup: None,
         };
         tab.rebuild();
         tab
@@ -383,6 +385,7 @@ pub(crate) struct ToastState {
     pub message: String,
     pub kind: ToastKind,
     pub generation: u64,
+    pub closing: bool,
 }
 
 pub(crate) struct JobState {
@@ -562,6 +565,82 @@ fn existing_ancestor(path: &Path) -> &Path {
     current
 }
 
+fn picker_directory(path: PathBuf) -> PathBuf {
+    if path.is_dir() {
+        return path;
+    }
+    if path.is_file() {
+        if let Some(parent) = path.parent() {
+            return parent.to_path_buf();
+        }
+    }
+    existing_ancestor(&path).to_path_buf()
+}
+
+fn top_level_archive_paths(paths: &[String]) -> Vec<String> {
+    let mut paths = paths.to_vec();
+    paths.sort();
+    paths.dedup();
+    let mut top_level: Vec<String> = Vec::new();
+    for path in paths {
+        if top_level
+            .iter()
+            .any(|parent| path == *parent || path.starts_with(&format!("{parent}/")))
+        {
+            continue;
+        }
+        top_level.push(path);
+    }
+    top_level
+}
+
+fn join_archive_path(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+fn archive_path_taken(archive: &OpenedArchive, path: &str) -> bool {
+    archive
+        .entries
+        .iter()
+        .any(|entry| entry.path == path || entry.path.starts_with(&format!("{path}/")))
+}
+
+fn unique_archive_root(
+    archive: &OpenedArchive,
+    dir: &str,
+    name: &str,
+    is_dir: bool,
+    reserved: &BTreeSet<String>,
+) -> String {
+    let (stem, extension) = if is_dir {
+        (name.to_string(), None)
+    } else if let Some((stem, extension)) = name.rsplit_once('.')
+        && !stem.is_empty()
+    {
+        (stem.to_string(), Some(extension.to_string()))
+    } else {
+        (name.to_string(), None)
+    };
+    for index in 1..10_000 {
+        let candidate = if index == 1 {
+            name.to_string()
+        } else if let Some(extension) = &extension {
+            format!("{stem} ({index}).{extension}")
+        } else {
+            format!("{name} ({index})")
+        };
+        let target = join_archive_path(dir, &candidate);
+        if !reserved.contains(&target) && !archive_path_taken(archive, &target) {
+            return candidate;
+        }
+    }
+    format!("{name} (copy)")
+}
+
 pub(crate) struct ExtractModal {
     pub tab_id: u64,
     pub level_index: usize,
@@ -582,8 +661,88 @@ pub(crate) struct RenameModal {
     pub error: Option<String>,
 }
 
+pub(crate) struct NewFolderModal {
+    pub tab_id: u64,
+    pub input: Entity<InputState>,
+    pub error: Option<String>,
+}
+
+pub(crate) struct BatchRenameModal {
+    pub tab_id: u64,
+    pub paths: Vec<String>,
+    pub find: Entity<InputState>,
+    pub replace: Entity<InputState>,
+    pub error: Option<String>,
+}
+
 pub(crate) struct PropertiesModal {
     pub tab_id: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FilePickerPurpose {
+    OpenArchives,
+    AddFiles { tab_id: u64 },
+    ExtractDestination,
+    CompressionDestination,
+    SaveArchiveAs { tab_id: u64 },
+}
+
+impl FilePickerPurpose {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::OpenArchives => "打开压缩包",
+            Self::AddFiles { .. } => "添加文件或文件夹",
+            Self::ExtractDestination => "选择解压位置",
+            Self::CompressionDestination => "选择压缩包存储位置",
+            Self::SaveArchiveAs { .. } => "另存为",
+        }
+    }
+
+    pub fn confirm_label(self) -> &'static str {
+        match self {
+            Self::OpenArchives => "打开",
+            Self::AddFiles { .. } => "添加",
+            Self::ExtractDestination | Self::CompressionDestination => "选择文件夹",
+            Self::SaveArchiveAs { .. } => "保存",
+        }
+    }
+
+    pub fn allows_files(self) -> bool {
+        matches!(self, Self::OpenArchives | Self::AddFiles { .. })
+    }
+
+    pub fn multiple(self) -> bool {
+        matches!(self, Self::AddFiles { .. })
+    }
+
+    pub fn needs_filename(self) -> bool {
+        matches!(self, Self::SaveArchiveAs { .. })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct FilePickerEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: Option<i64>,
+}
+
+pub(crate) struct FilePickerState {
+    pub purpose: FilePickerPurpose,
+    pub current_dir: PathBuf,
+    pub entries: Vec<FilePickerEntry>,
+    pub selected: BTreeSet<PathBuf>,
+    pub anchor: Option<PathBuf>,
+    pub path_input: Entity<InputState>,
+    pub name_input: Entity<InputState>,
+    pub new_folder_input: Entity<InputState>,
+    pub new_folder_open: bool,
+    pub show_hidden: bool,
+    pub error: Option<String>,
+    pub scroll: UniformListScrollHandle,
 }
 
 pub(crate) enum ConfirmAction {
@@ -613,6 +772,8 @@ pub(crate) enum Modal {
     Rename(RenameModal),
     Confirm(ConfirmModal),
     Properties(PropertiesModal),
+    NewFolder(NewFolderModal),
+    BatchRename(BatchRenameModal),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -644,7 +805,6 @@ pub(crate) struct CompressionDraft {
     pub(crate) folder: PathBuf,
     pub(crate) format: engine::CreateFormat,
     pub(crate) level: engine::CompressionLevel,
-    pub(crate) choosing_folder: bool,
     pub(crate) error: Option<String>,
 }
 
@@ -665,6 +825,7 @@ pub(crate) struct ZipBoxApp {
     pub(crate) quicklook_focus: FocusHandle,
     pub(crate) modal_focus: FocusHandle,
     pub(crate) menu_focus: FocusHandle,
+    pub(crate) file_picker_focus: FocusHandle,
     pub(crate) window_control_focus: [FocusHandle; 3],
     pub(crate) titlebar_drag_armed: bool,
     pub(crate) window_menu_open: bool,
@@ -677,6 +838,7 @@ pub(crate) struct ZipBoxApp {
     content_search_cancel: Arc<AtomicBool>,
     content_search_generation: u64,
     pub(crate) modal: Option<Modal>,
+    pub(crate) file_picker: Option<FilePickerState>,
     pub(crate) menu: Option<MenuState>,
     pub(crate) last_menu: Option<MenuState>,
     pub(crate) toast: Option<ToastState>,
@@ -723,6 +885,7 @@ impl ZipBoxApp {
         let quicklook_focus = cx.focus_handle().tab_stop(false);
         let modal_focus = cx.focus_handle().tab_stop(false);
         let menu_focus = cx.focus_handle().tab_stop(false);
+        let file_picker_focus = cx.focus_handle().tab_stop(false);
         let appearance_weak = cx.entity().downgrade();
         let appearance_subscription = window.observe_window_appearance(move |window, cx| {
             let system_dark = is_dark_appearance(window.appearance());
@@ -772,6 +935,7 @@ impl ZipBoxApp {
             quicklook_focus,
             modal_focus,
             menu_focus,
+            file_picker_focus,
             window_control_focus: std::array::from_fn(|_| cx.focus_handle()),
             titlebar_drag_armed: false,
             window_menu_open: false,
@@ -784,6 +948,7 @@ impl ZipBoxApp {
             content_search_cancel: Arc::new(AtomicBool::new(false)),
             content_search_generation: 0,
             modal: None,
+            file_picker: None,
             menu: None,
             last_menu: None,
             toast: None,
@@ -848,7 +1013,6 @@ impl ZipBoxApp {
                 folder,
                 format: engine::CreateFormat::Zip,
                 level: engine::CompressionLevel::Normal,
-                choosing_folder: false,
                 error: None,
             }
         });
@@ -1124,21 +1288,478 @@ impl ZipBoxApp {
         }
     }
 
-    pub(crate) fn choose_archive(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("选择要打开的压缩包".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await {
-                let _ = cx.update(|window, cx| {
-                    let _ = this.update(cx, |this, cx| this.queue_open_paths(paths, window, cx));
-                });
+    pub(crate) fn choose_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let start = self
+            .archive_window
+            .as_ref()
+            .and_then(|state| state.source_path.parent())
+            .map(Path::to_path_buf)
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        self.open_file_picker(FilePickerPurpose::OpenArchives, start, None, window, cx);
+    }
+
+    pub(crate) fn open_file_picker(
+        &mut self,
+        purpose: FilePickerPurpose,
+        initial_dir: PathBuf,
+        suggested_name: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_picker.is_some() {
+            return;
+        }
+        let current_dir = picker_directory(initial_dir);
+        let path_input = new_input(cx, window, "路径", &current_dir.to_string_lossy(), false);
+        let name_input = new_input(cx, window, "文件名", suggested_name.unwrap_or(""), false);
+        let new_folder_input = new_input(cx, window, "新建文件夹名称", "", false);
+        cx.subscribe_in(&path_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.navigate_picker_path(window, cx);
             }
         })
         .detach();
+        cx.subscribe_in(&name_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. })
+                && this
+                    .file_picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.purpose.needs_filename())
+            {
+                this.confirm_file_picker(window, cx);
+            }
+        })
+        .detach();
+        cx.subscribe_in(&new_folder_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.create_picker_folder(window, cx);
+            }
+        })
+        .detach();
+        let path_focus = path_input.read(cx).focus_handle(cx);
+        self.file_picker = Some(FilePickerState {
+            purpose,
+            current_dir,
+            entries: Vec::new(),
+            selected: BTreeSet::new(),
+            anchor: None,
+            path_input,
+            name_input,
+            new_folder_input,
+            new_folder_open: false,
+            show_hidden: false,
+            error: None,
+            scroll: UniformListScrollHandle::new(),
+        });
+        self.reload_picker_entries(window, cx, true);
+        window.focus(&path_focus, cx);
+        cx.notify();
+    }
+
+    fn reload_picker_entries(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        clear_selection: bool,
+    ) {
+        let Some(picker) = &mut self.file_picker else {
+            return;
+        };
+        let dir = picker.current_dir.clone();
+        let purpose = picker.purpose;
+        let show_hidden = picker.show_hidden;
+        let path_input = picker.path_input.clone();
+        let mut entries = Vec::new();
+        let mut error = None;
+        match std::fs::read_dir(&dir) {
+            Ok(read_dir) => {
+                for item in read_dir.flatten() {
+                    let name = item.file_name().to_string_lossy().to_string();
+                    if !show_hidden && name.starts_with('.') {
+                        continue;
+                    }
+                    let path = item.path();
+                    let Ok(meta) = item.metadata() else {
+                        continue;
+                    };
+                    let is_dir = meta.is_dir();
+                    if !is_dir && !purpose.allows_files() {
+                        continue;
+                    }
+                    entries.push(FilePickerEntry {
+                        path,
+                        name,
+                        is_dir,
+                        size: if is_dir { 0 } else { meta.len() },
+                        modified: meta.modified().ok().and_then(engine::system_time_to_unix),
+                    });
+                }
+            }
+            Err(io_error) => error = Some(format!("无法读取文件夹：{io_error}")),
+        }
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        if let Some(picker) = &mut self.file_picker {
+            if clear_selection {
+                picker.selected.clear();
+                picker.anchor = None;
+                picker.scroll.set_offset(Default::default());
+            } else {
+                let available = entries
+                    .iter()
+                    .map(|entry| entry.path.clone())
+                    .collect::<BTreeSet<_>>();
+                picker.selected.retain(|path| available.contains(path));
+            }
+            picker.entries = entries;
+            picker.error = error;
+        }
+        path_input.update(cx, |state, cx| {
+            state.set_value(dir.to_string_lossy().to_string(), window, cx);
+        });
+        cx.notify();
+    }
+
+    fn load_picker_dir(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = &mut self.file_picker else {
+            return;
+        };
+        if !path.is_dir() {
+            picker.error = Some(format!("不是有效的文件夹：{}", path.display()));
+            cx.notify();
+            return;
+        }
+        picker.current_dir = path;
+        picker.error = None;
+        self.reload_picker_entries(window, cx, true);
+    }
+
+    pub(crate) fn navigate_picker_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = &self.file_picker else {
+            return;
+        };
+        let current_dir = picker.current_dir.clone();
+        let mut path = PathBuf::from(picker.path_input.read(cx).value().trim());
+        if let Ok(stripped) = path.strip_prefix("~") {
+            if let Some(home) = dirs::home_dir() {
+                path = home.join(stripped);
+            }
+        }
+        if !path.is_absolute() {
+            path = current_dir.join(path);
+        }
+        if path.is_dir() {
+            self.load_picker_dir(path, window, cx);
+        } else if path.is_file() {
+            let file = path.clone();
+            if let Some(parent) = file.parent() {
+                let parent = parent.to_path_buf();
+                self.load_picker_dir(parent, window, cx);
+                if let Some(picker) = &mut self.file_picker {
+                    picker.selected.clear();
+                    picker.selected.insert(file.clone());
+                    picker.anchor = Some(file);
+                }
+                cx.notify();
+            }
+        } else if let Some(picker) = &mut self.file_picker {
+            picker.error = Some(format!("路径不存在：{}", path.display()));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn picker_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = &self.file_picker else {
+            return;
+        };
+        let parent = picker
+            .current_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .filter(|parent| parent != &picker.current_dir);
+        if let Some(parent) = parent {
+            self.load_picker_dir(parent, window, cx);
+        }
+    }
+
+    pub(crate) fn picker_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(home) = dirs::home_dir() {
+            self.load_picker_dir(home, window, cx);
+        }
+    }
+
+    pub(crate) fn toggle_picker_hidden(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = &mut self.file_picker else {
+            return;
+        };
+        picker.show_hidden = !picker.show_hidden;
+        self.reload_picker_entries(window, cx, false);
+    }
+
+    pub(crate) fn on_picker_row_click(
+        &mut self,
+        row: FilePickerEntry,
+        modifiers: Modifiers,
+        click_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(picker) = &self.file_picker else {
+            return;
+        };
+        let purpose = picker.purpose;
+        if click_count >= 2 {
+            if row.is_dir {
+                self.load_picker_dir(row.path, window, cx);
+            } else if purpose.allows_files() {
+                if let Some(picker) = &mut self.file_picker {
+                    picker.selected.clear();
+                    picker.selected.insert(row.path.clone());
+                    picker.anchor = Some(row.path);
+                }
+                self.confirm_file_picker(window, cx);
+            }
+            return;
+        }
+        let entries = picker.entries.clone();
+        let anchor = picker.anchor.clone();
+        let Some(picker) = &mut self.file_picker else {
+            return;
+        };
+        picker.error = None;
+        if modifiers.secondary(cx) && purpose.multiple() {
+            if !picker.selected.remove(&row.path) {
+                picker.selected.insert(row.path.clone());
+            }
+            picker.anchor = Some(row.path);
+        } else if modifiers.shift
+            && purpose.multiple()
+            && let Some(anchor) = anchor
+            && let Some(from) = entries.iter().position(|entry| entry.path == anchor)
+            && let Some(to) = entries.iter().position(|entry| entry.path == row.path)
+        {
+            let (start, end) = if from <= to { (from, to) } else { (to, from) };
+            picker.selected = entries[start..=end]
+                .iter()
+                .map(|entry| entry.path.clone())
+                .collect();
+        } else {
+            picker.selected.clear();
+            picker.selected.insert(row.path.clone());
+            picker.anchor = Some(row.path);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn picker_open_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = &mut self.file_picker else {
+            return;
+        };
+        picker.new_folder_open = true;
+        picker.error = None;
+        let input = picker.new_folder_input.clone();
+        input.update(cx, |state, cx| state.set_value("", window, cx));
+        let focus = input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn picker_cancel_new_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(picker) = &mut self.file_picker else {
+            return;
+        };
+        picker.new_folder_open = false;
+        picker.error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn create_picker_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = &self.file_picker else {
+            return;
+        };
+        let name = picker.new_folder_input.read(cx).value().trim().to_string();
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name == "."
+            || name == ".."
+        {
+            if let Some(picker) = &mut self.file_picker {
+                picker.error = Some("请输入有效的文件夹名称".to_string());
+            }
+            cx.notify();
+            return;
+        }
+        let target = picker.current_dir.join(&name);
+        if target.exists() {
+            if let Some(picker) = &mut self.file_picker {
+                picker.error = Some("同名文件或文件夹已存在".to_string());
+            }
+            cx.notify();
+            return;
+        }
+        match std::fs::create_dir(&target) {
+            Ok(()) => {
+                if let Some(picker) = &mut self.file_picker {
+                    picker.new_folder_open = false;
+                    picker.error = None;
+                }
+                self.reload_picker_entries(window, cx, false);
+                if let Some(picker) = &mut self.file_picker {
+                    picker.selected.clear();
+                    picker.selected.insert(target.clone());
+                    picker.anchor = Some(target);
+                }
+                if let Some(picker) = &self.file_picker {
+                    let focus = picker.path_input.read(cx).focus_handle(cx);
+                    window.focus(&focus, cx);
+                }
+                cx.notify();
+            }
+            Err(io_error) => {
+                if let Some(picker) = &mut self.file_picker {
+                    picker.error = Some(format!("无法创建文件夹：{io_error}"));
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn set_picker_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        if let Some(picker) = &mut self.file_picker {
+            picker.error = Some(message.into());
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn close_file_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_picker.take().is_some() {
+            if self.modal.is_some() {
+                self.modal_focus.focus(window, cx);
+            } else {
+                self.list_focus.focus(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_file_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((purpose, current_dir, selected, name)) =
+            self.file_picker.as_ref().map(|picker| {
+                (
+                    picker.purpose,
+                    picker.current_dir.clone(),
+                    picker.selected.iter().cloned().collect::<Vec<_>>(),
+                    picker.name_input.read(cx).value().trim().to_string(),
+                )
+            })
+        else {
+            return;
+        };
+        match purpose {
+            FilePickerPurpose::OpenArchives => {
+                let Some(file) = selected.into_iter().find(|path| path.is_file()) else {
+                    self.set_picker_error("请选择一个压缩包", cx);
+                    return;
+                };
+                if ArchiveFormat::detect_file(&file).is_none() {
+                    self.set_picker_error("所选文件不是支持的压缩格式", cx);
+                    return;
+                }
+                self.file_picker = None;
+                if self.archive_window.is_some() {
+                    self.queue_open_paths(vec![file], window, cx);
+                } else {
+                    crate::open_archive_window(vec![file], cx);
+                }
+            }
+            FilePickerPurpose::AddFiles { tab_id } => {
+                if selected.is_empty() {
+                    self.set_picker_error("请选择要添加的文件或文件夹", cx);
+                    return;
+                }
+                self.file_picker = None;
+                self.add_files_with_paths(tab_id, selected, window, cx);
+                self.list_focus.focus(window, cx);
+            }
+            FilePickerPurpose::ExtractDestination | FilePickerPurpose::CompressionDestination => {
+                let dirs = selected
+                    .into_iter()
+                    .filter(|path| path.is_dir())
+                    .collect::<Vec<_>>();
+                if dirs.len() > 1 {
+                    self.set_picker_error("一次只能选择一个文件夹", cx);
+                    return;
+                }
+                let target = dirs.into_iter().next().unwrap_or(current_dir);
+                if !target.is_dir() {
+                    self.set_picker_error("请选择有效的文件夹", cx);
+                    return;
+                }
+                if purpose == FilePickerPurpose::ExtractDestination {
+                    self.file_picker = None;
+                    if let Some(Modal::Extract(modal)) = &mut self.modal {
+                        modal.dest.update(cx, |state, cx| {
+                            state.set_value(target.to_string_lossy().to_string(), window, cx);
+                        });
+                        modal.error = None;
+                    }
+                    self.modal_focus.focus(window, cx);
+                    cx.notify();
+                } else {
+                    self.file_picker = None;
+                    if let Some(draft) = self
+                        .compression
+                        .as_mut()
+                        .and_then(|state| state.draft.as_mut())
+                    {
+                        draft.folder = target;
+                        draft.error = None;
+                    }
+                    cx.notify();
+                }
+            }
+            FilePickerPurpose::SaveArchiveAs { tab_id } => {
+                if name.is_empty() || name.contains('/') || name.contains('\\') {
+                    self.set_picker_error("请输入有效的文件名", cx);
+                    return;
+                }
+                let file_name = if name.to_ascii_lowercase().ends_with(".zip") {
+                    name
+                } else {
+                    format!("{name}.zip")
+                };
+                let target_dir = if selected.len() == 1 {
+                    selected
+                        .iter()
+                        .find(|path| path.is_dir())
+                        .cloned()
+                        .unwrap_or(current_dir)
+                } else {
+                    current_dir
+                };
+                let target = target_dir.join(file_name);
+                if target.exists() {
+                    self.set_picker_error("同名文件已存在", cx);
+                    return;
+                }
+                self.file_picker = None;
+                self.start_edit_job(
+                    tab_id,
+                    ZipEdits::default(),
+                    target,
+                    "正在另存为",
+                    window,
+                    cx,
+                );
+                self.list_focus.focus(window, cx);
+            }
+        }
+        cx.notify();
     }
 
     fn start_next_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1374,13 +1995,37 @@ impl ZipBoxApp {
             message: message.into(),
             kind,
             generation,
+            closing: false,
         });
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(3400))
                 .await;
+            let closing = this
+                .update(cx, |this, cx| {
+                    let Some(toast) = this.toast.as_mut() else {
+                        return false;
+                    };
+                    if toast.generation != generation || toast.closing {
+                        return false;
+                    }
+                    toast.closing = true;
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !closing {
+                return;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
             let _ = this.update(cx, |this, cx| {
-                if this.toast.as_ref().map(|toast| toast.generation) == Some(generation) {
+                if this
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| toast.generation == generation && toast.closing)
+                {
                     this.toast = None;
                     cx.notify();
                 }
@@ -1866,11 +2511,26 @@ impl ZipBoxApp {
 
     pub(crate) fn toggle_preview_sidebar(&mut self, cx: &mut Context<Self>) {
         self.preview_sidebar_open = !self.preview_sidebar_open;
-        if !self.preview_sidebar_open {
-            self.sidebar_preview = None;
-            self.sidebar_task = None;
-        }
+        let open = self.preview_sidebar_open;
         cx.notify();
+        if open {
+            return;
+        }
+        let this = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(450))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.preview_sidebar_open {
+                    return;
+                }
+                this.sidebar_preview = None;
+                this.sidebar_task = None;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Keeps the right preview pane in sync with the single selected row.
@@ -2350,6 +3010,12 @@ impl ZipBoxApp {
             match &mut this.modal {
                 Some(Modal::Password(modal)) if modal.input == input => modal.error = None,
                 Some(Modal::Rename(modal)) if modal.input == input => modal.error = None,
+                Some(Modal::NewFolder(modal)) if modal.input == input => modal.error = None,
+                Some(Modal::BatchRename(modal))
+                    if modal.find == input || modal.replace == input =>
+                {
+                    modal.error = None;
+                }
                 Some(Modal::Extract(modal)) if modal.dest == input => {
                     if matches!(
                         modal.error,
@@ -2906,6 +3572,10 @@ impl ZipBoxApp {
     }
 
     pub fn close_top_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_picker.is_some() {
+            self.close_file_picker(window, cx);
+            return;
+        }
         if let Some(tab) = self.active_tab_mut()
             && let Some(marquee) = tab.marquee.take()
         {
@@ -3158,41 +3828,28 @@ impl ZipBoxApp {
         cx.notify();
     }
 
-    pub fn pick_extract_dest(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub fn pick_extract_dest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Modal::Extract(modal)) = &self.modal else {
             return;
         };
         let current = modal.dest.read(cx).value().to_string();
         let directory = Path::new(&current)
             .parent()
-            .map(|p| p.to_path_buf())
+            .map(|path| path.to_path_buf())
+            .filter(|path| path.is_dir())
+            .or_else(|| {
+                let path = PathBuf::from(current.trim());
+                path.is_dir().then_some(path)
+            })
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("."));
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("选择解压位置".into()),
-        });
-        let _ = directory;
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await
-                && let Some(path) = paths.first().cloned()
-            {
-                let _ = cx.update(|window, app| {
-                    let _ = this.update(app, |this, cx| {
-                        if let Some(Modal::Extract(modal)) = &mut this.modal {
-                            modal.dest.update(cx, |state, cx| {
-                                state.set_value(path.to_string_lossy().to_string(), window, cx);
-                            });
-                            modal.error = None;
-                            cx.notify();
-                        }
-                    });
-                });
-            }
-        })
-        .detach();
+        self.open_file_picker(
+            FilePickerPurpose::ExtractDestination,
+            directory,
+            None,
+            window,
+            cx,
+        );
     }
 
     pub fn submit_extract(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3341,7 +3998,7 @@ impl ZipBoxApp {
         );
     }
 
-    pub fn add_files_to_archive(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub fn add_files_to_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab() else {
             return;
         };
@@ -3350,25 +4007,23 @@ impl ZipBoxApp {
             return;
         }
         let tab_id = tab.id;
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: true,
-            multiple: true,
-            prompt: Some("选择要添加的文件或文件夹".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await {
-                let _ = cx.update(|window, app| {
-                    let _ = this.update(app, |this, cx| {
-                        this.add_files_with_paths(tab_id, paths, window, cx);
-                    });
-                });
-            }
-        })
-        .detach();
+        let start = tab
+            .archive()
+            .display_path
+            .parent()
+            .map(Path::to_path_buf)
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        self.open_file_picker(
+            FilePickerPurpose::AddFiles { tab_id },
+            start,
+            None,
+            window,
+            cx,
+        );
     }
 
-    fn add_files_with_paths(
+    pub(crate) fn add_files_with_paths(
         &mut self,
         tab_id: u64,
         paths: Vec<PathBuf>,
@@ -3408,6 +4063,14 @@ impl ZipBoxApp {
             return;
         }
         let archive = tab.archive().clone();
+        self.next_cache_id += 1;
+        let backup_path = (archive.physical_path == dest).then(|| {
+            self.cache_directory()
+                .join("undo")
+                .join(format!("{tab_id}-{}.zip", self.next_cache_id))
+        });
+        let backup_for_job = backup_path.clone();
+        let backup_for_done = backup_path;
         self.run_job(
             window,
             cx,
@@ -3418,6 +4081,12 @@ impl ZipBoxApp {
                         *slot = update;
                     }
                 };
+                if let Some(backup) = &backup_for_job {
+                    if let Some(parent) = backup.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::copy(&archive.physical_path, backup)?;
+                }
                 let result = engine::save_zip_edits(&archive, &edits, &dest, &mut report, &cancel)?;
                 let mut reopen = |update: ProgressUpdate| {
                     if let Ok(mut slot) = progress.lock() {
@@ -3429,6 +4098,15 @@ impl ZipBoxApp {
             },
             move |this, result, window, cx| match result {
                 Ok((edit, opened)) => {
+                    if let Some(tab) = this.tab_by_id_mut(tab_id) {
+                        if let Some(backup) = backup_for_done {
+                            if let Some(previous) = tab.undo_backup.replace(backup) {
+                                let _ = std::fs::remove_file(previous);
+                            }
+                        } else if let Some(previous) = tab.undo_backup.take() {
+                            let _ = std::fs::remove_file(previous);
+                        }
+                    }
                     let preferred_dir = this
                         .tab_by_id(tab_id)
                         .map(|tab| tab.current_dir.clone())
@@ -3472,6 +4150,12 @@ impl ZipBoxApp {
                         edit.removed,
                         edit.renamed
                     );
+                    if edit.created > 0 {
+                        message.push_str(&format!("，新建文件夹 {} 个", edit.created));
+                    }
+                    if edit.copied > 0 {
+                        message.push_str(&format!("，复制 {} 项", edit.copied));
+                    }
                     if !edit.warnings.is_empty() {
                         message.push_str(&format!("，{} 条提示", edit.warnings.len()));
                     }
@@ -3479,8 +4163,15 @@ impl ZipBoxApp {
                     this.show_toast(message, ToastKind::Success, cx);
                     cx.notify();
                 }
-                Err(EngineError::Cancelled) => {}
+                Err(EngineError::Cancelled) => {
+                    if let Some(backup) = &backup_for_done {
+                        let _ = std::fs::remove_file(backup);
+                    }
+                }
                 Err(error) => {
+                    if let Some(backup) = &backup_for_done {
+                        let _ = std::fs::remove_file(backup);
+                    }
                     this.show_toast(format!("保存压缩包失败：{error}"), ToastKind::Error, cx)
                 }
             },
@@ -3680,7 +4371,534 @@ impl ZipBoxApp {
         self.start_edit_job(tab_id, edits, dest, "正在重命名", window, cx);
     }
 
-    pub fn save_archive_as(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub fn open_new_folder_dialog(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tab_by_id(tab_id) else {
+            return;
+        };
+        if !tab.editable() {
+            self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
+            return;
+        }
+        let input = new_input(cx, window, "新建文件夹名称", "", false);
+        Self::watch_modal_input(&input, cx);
+        self.modal = Some(Modal::NewFolder(NewFolderModal {
+            tab_id,
+            input,
+            error: None,
+        }));
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn submit_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.job.is_some() {
+            self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+            return;
+        }
+        let Some(Modal::NewFolder(modal)) = &self.modal else {
+            return;
+        };
+        let name = modal.input.read(cx).value().trim().to_string();
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+        {
+            if let Some(Modal::NewFolder(modal)) = &mut self.modal {
+                modal.error = Some("请输入有效的文件夹名称".to_string());
+            }
+            cx.notify();
+            return;
+        }
+        let tab_id = modal.tab_id;
+        let Some(tab) = self.tab_by_id(tab_id) else {
+            return;
+        };
+        let current_dir = tab.current_dir.clone();
+        let path = join_archive_path(&current_dir, &name);
+        if archive_path_taken(tab.archive(), &path) {
+            if let Some(Modal::NewFolder(modal)) = &mut self.modal {
+                modal.error = Some("同名文件夹已存在".to_string());
+            }
+            cx.notify();
+            return;
+        }
+        let dest = tab.archive().display_path.clone();
+        self.modal = None;
+        self.start_edit_job(
+            tab_id,
+            ZipEdits {
+                new_dirs: vec![path],
+                ..Default::default()
+            },
+            dest,
+            "正在新建文件夹",
+            window,
+            cx,
+        );
+    }
+
+    pub fn open_batch_rename_dialog(
+        &mut self,
+        tab_id: u64,
+        paths: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tab_by_id(tab_id) else {
+            return;
+        };
+        if !tab.editable() {
+            self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
+            return;
+        }
+        let paths = top_level_archive_paths(&paths);
+        if paths.len() < 2 {
+            self.show_toast("请选择至少两个条目后再批量重命名", ToastKind::Info, cx);
+            return;
+        }
+        let find = new_input(cx, window, "查找", "", false);
+        let replace = new_input(cx, window, "替换为（留空则删除）", "", false);
+        Self::watch_modal_input(&find, cx);
+        Self::watch_modal_input(&replace, cx);
+        self.modal = Some(Modal::BatchRename(BatchRenameModal {
+            tab_id,
+            paths,
+            find,
+            replace,
+            error: None,
+        }));
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn submit_batch_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.job.is_some() {
+            self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+            return;
+        }
+        let Some(Modal::BatchRename(modal)) = &self.modal else {
+            return;
+        };
+        let find = modal.find.read(cx).value().to_string();
+        let replace = modal.replace.read(cx).value().to_string();
+        if find.is_empty() {
+            if let Some(Modal::BatchRename(modal)) = &mut self.modal {
+                modal.error = Some("请输入要查找的文字".to_string());
+            }
+            cx.notify();
+            return;
+        }
+        if find == replace {
+            if let Some(Modal::BatchRename(modal)) = &mut self.modal {
+                modal.error = Some("查找和替换内容相同".to_string());
+            }
+            cx.notify();
+            return;
+        }
+        let tab_id = modal.tab_id;
+        let paths = top_level_archive_paths(&modal.paths);
+        let Some(tab) = self.tab_by_id(tab_id) else {
+            return;
+        };
+        let entries = tab.archive().entries.clone();
+        let is_affected = |path: &str| {
+            paths
+                .iter()
+                .any(|root| path == root || path.starts_with(&format!("{root}/")))
+        };
+        let mut taken = entries
+            .iter()
+            .filter(|entry| !is_affected(&entry.path))
+            .map(|entry| entry.path.clone())
+            .collect::<BTreeSet<_>>();
+        let mut renames = Vec::new();
+        for root in &paths {
+            let old_name = root.rsplit('/').next().unwrap_or(root);
+            let new_name = old_name.replace(&find, &replace);
+            if new_name == old_name {
+                continue;
+            }
+            if new_name.is_empty()
+                || new_name == "."
+                || new_name == ".."
+                || new_name.contains('/')
+                || new_name.contains('\\')
+            {
+                if let Some(Modal::BatchRename(modal)) = &mut self.modal {
+                    modal.error = Some(format!("“{old_name}”替换后的名称无效"));
+                }
+                cx.notify();
+                return;
+            }
+            let parent = root.rsplit_once('/').map_or("", |(parent, _)| parent);
+            let new_root = join_archive_path(parent, &new_name);
+            let mut root_renames = Vec::new();
+            for entry in &entries {
+                let target = if entry.path == *root {
+                    new_root.clone()
+                } else if let Some(rest) = entry.path.strip_prefix(&format!("{root}/")) {
+                    format!("{new_root}/{rest}")
+                } else {
+                    continue;
+                };
+                if taken.contains(&target) {
+                    if let Some(Modal::BatchRename(modal)) = &mut self.modal {
+                        modal.error = Some(format!("目标名称已存在：{target}"));
+                    }
+                    cx.notify();
+                    return;
+                }
+                taken.insert(target.clone());
+                root_renames.push((entry.path.clone(), target));
+            }
+            renames.extend(root_renames);
+        }
+        if renames.is_empty() {
+            if let Some(Modal::BatchRename(modal)) = &mut self.modal {
+                modal.error = Some("没有条目匹配查找内容".to_string());
+            }
+            cx.notify();
+            return;
+        }
+        let dest = tab.archive().display_path.clone();
+        self.modal = None;
+        self.start_edit_job(
+            tab_id,
+            ZipEdits {
+                renames,
+                ..Default::default()
+            },
+            dest,
+            "正在批量重命名",
+            window,
+            cx,
+        );
+    }
+
+    fn take_menu_paths(&mut self) -> Option<(u64, Vec<String>)> {
+        let menu = self.menu.take()?;
+        let tab = self.active_tab()?;
+        let tab_id = tab.id;
+        let paths = match menu.kind {
+            MenuKind::Row => {
+                if let Some(path) = menu.target_path {
+                    if tab.selection.contains(&path) {
+                        tab.selected_paths()
+                    } else {
+                        vec![path]
+                    }
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => tab.selected_paths(),
+        };
+        (!paths.is_empty()).then_some((tab_id, paths))
+    }
+
+    pub fn menu_copy_to_current_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((tab_id, paths)) = self.take_menu_paths() else {
+            return;
+        };
+        self.copy_paths_to_current_dir(tab_id, paths, window, cx);
+    }
+
+    pub fn menu_move_to_current_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((tab_id, paths)) = self.take_menu_paths() else {
+            return;
+        };
+        self.move_paths_to_current_dir(tab_id, paths, window, cx);
+    }
+
+    pub fn menu_batch_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((tab_id, paths)) = self.take_menu_paths() else {
+            return;
+        };
+        self.open_batch_rename_dialog(tab_id, paths, window, cx);
+    }
+
+    pub fn menu_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let Some(tab_id) = self.active_tab().map(|tab| tab.id) else {
+            return;
+        };
+        self.open_new_folder_dialog(tab_id, window, cx);
+    }
+
+    pub fn menu_undo_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let Some(tab_id) = self.active_tab().map(|tab| tab.id) else {
+            return;
+        };
+        self.undo_last_edit(tab_id, window, cx);
+    }
+
+    fn undo_last_edit(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.job.is_some() {
+            self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+            return;
+        }
+        let Some(tab) = self.tab_by_id(tab_id) else {
+            return;
+        };
+        if !tab.editable() {
+            self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
+            return;
+        }
+        let Some(backup) = tab.undo_backup.clone() else {
+            self.show_toast("没有可撤销的编辑", ToastKind::Info, cx);
+            return;
+        };
+        if !backup.is_file() {
+            if let Some(tab) = self.tab_by_id_mut(tab_id) {
+                tab.undo_backup = None;
+            }
+            self.show_toast("编辑备份已失效", ToastKind::Warning, cx);
+            return;
+        }
+        let dest = tab.archive().display_path.clone();
+        let backup_for_job = backup.clone();
+        let backup_for_done = backup.clone();
+        self.run_job(
+            window,
+            cx,
+            "正在撤销编辑",
+            move |progress, cancel| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(EngineError::Cancelled);
+                }
+                let parent = dest
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let permissions = dest.metadata().ok().map(|meta| meta.permissions());
+                let temp = tempfile::Builder::new()
+                    .prefix(".zipbox-undo-")
+                    .tempfile_in(parent)
+                    .map_err(|error| EngineError::message(format!("无法创建撤销文件：{error}")))?;
+                std::fs::copy(&backup_for_job, temp.path())?;
+                temp.as_file().sync_all().ok();
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(EngineError::Cancelled);
+                }
+                temp.persist(&dest)
+                    .map_err(|error| EngineError::Io(error.error))?;
+                if let Some(permissions) = permissions {
+                    let _ = std::fs::set_permissions(&dest, permissions);
+                }
+                let mut report = |update: ProgressUpdate| {
+                    if let Ok(mut slot) = progress.lock() {
+                        *slot = update;
+                    }
+                };
+                engine::open_archive(&dest, None, &mut report)
+            },
+            move |this, result, window, cx| match result {
+                Ok(opened) => {
+                    let preferred_dir = this
+                        .tab_by_id(tab_id)
+                        .map(|tab| tab.current_dir.clone())
+                        .unwrap_or_default();
+                    let new_dir = if preferred_dir.is_empty()
+                        || opened
+                            .entries
+                            .iter()
+                            .any(|entry| entry.path.starts_with(&format!("{preferred_dir}/")))
+                    {
+                        preferred_dir
+                    } else {
+                        initial_dir(&opened)
+                    };
+                    if let Some(state) = &mut this.archive_window {
+                        state.source_name = opened.display_name.clone();
+                        window.set_window_title(&state.source_name);
+                    }
+                    if let Some(tab) = this.tab_by_id_mut(tab_id) {
+                        tab.stack = vec![ArchiveLevel {
+                            archive: Arc::new(opened),
+                            password: None,
+                        }];
+                        tab.current_dir = new_dir;
+                        tab.selection = Arc::new(BTreeSet::new());
+                        tab.last_clicked = None;
+                        tab.preview_path = None;
+                        tab.undo_backup = None;
+                        tab.rebuild();
+                        tab.scroll.set_offset(Default::default());
+                    }
+                    let _ = std::fs::remove_file(&backup_for_done);
+                    this.hover = None;
+                    this.invalidate_thumbnails(tab_id);
+                    this.sync_search_input(window, cx);
+                    this.show_toast("已撤销上次编辑", ToastKind::Success, cx);
+                    cx.notify();
+                }
+                Err(EngineError::Cancelled) => {}
+                Err(error) => {
+                    this.show_toast(format!("撤销失败：{error}"), ToastKind::Error, cx);
+                }
+            },
+        );
+    }
+
+    fn copy_paths_to_current_dir(
+        &mut self,
+        tab_id: u64,
+        paths: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tab_by_id(tab_id) else {
+            return;
+        };
+        if !tab.editable() {
+            self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
+            return;
+        }
+        let archive = tab.archive().clone();
+        let target_dir = tab.current_dir.clone();
+        let roots = top_level_archive_paths(&paths);
+        let mut copies = Vec::new();
+        let mut reserved = BTreeSet::new();
+        for root in roots {
+            if target_dir == root || target_dir.starts_with(&format!("{root}/")) {
+                self.show_toast("不能把文件夹复制到自身内部", ToastKind::Warning, cx);
+                return;
+            }
+            let Some(entry) = archive.entry_by_path(&root) else {
+                continue;
+            };
+            let name = root.rsplit('/').next().unwrap_or(&root).to_string();
+            let unique = unique_archive_root(&archive, &target_dir, &name, entry.is_dir, &reserved);
+            let new_root = join_archive_path(&target_dir, &unique);
+            reserved.insert(new_root.clone());
+            for entry in &archive.entries {
+                let target = if entry.path == root {
+                    Some(new_root.clone())
+                } else {
+                    entry
+                        .path
+                        .strip_prefix(&format!("{root}/"))
+                        .map(|rest| format!("{new_root}/{rest}"))
+                };
+                if let Some(target) = target {
+                    copies.push((entry.path.clone(), target));
+                }
+            }
+        }
+        if copies.is_empty() {
+            self.show_toast("没有可复制的条目", ToastKind::Info, cx);
+            return;
+        }
+        let dest = archive.display_path.clone();
+        self.start_edit_job(
+            tab_id,
+            ZipEdits {
+                copies,
+                ..Default::default()
+            },
+            dest,
+            "正在复制条目",
+            window,
+            cx,
+        );
+    }
+
+    fn move_paths_to_current_dir(
+        &mut self,
+        tab_id: u64,
+        paths: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tab_by_id(tab_id) else {
+            return;
+        };
+        if !tab.editable() {
+            self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
+            return;
+        }
+        let archive = tab.archive().clone();
+        let target_dir = tab.current_dir.clone();
+        let roots = top_level_archive_paths(&paths);
+        let moving = roots
+            .into_iter()
+            .filter(|root| root.rsplit_once('/').map_or("", |(parent, _)| parent) != target_dir)
+            .collect::<Vec<_>>();
+        if moving.is_empty() {
+            self.show_toast("选中条目已在当前文件夹", ToastKind::Info, cx);
+            return;
+        }
+        let is_affected = |path: &str| {
+            moving
+                .iter()
+                .any(|root| path == root || path.starts_with(&format!("{root}/")))
+        };
+        let taken = archive
+            .entries
+            .iter()
+            .filter(|entry| !is_affected(&entry.path))
+            .map(|entry| entry.path.clone())
+            .collect::<BTreeSet<_>>();
+        let mut targets = BTreeSet::new();
+        let mut renames = Vec::new();
+        for root in &moving {
+            if target_dir == *root || target_dir.starts_with(&format!("{root}/")) {
+                self.show_toast("不能把文件夹移动到自身内部", ToastKind::Warning, cx);
+                return;
+            }
+            let name = root.rsplit('/').next().unwrap_or(root);
+            let new_root = join_archive_path(&target_dir, name);
+            if targets.contains(&new_root)
+                || taken.contains(&new_root)
+                || taken
+                    .iter()
+                    .any(|path| path.starts_with(&format!("{new_root}/")))
+            {
+                self.show_toast(format!("目标已存在：{new_root}"), ToastKind::Warning, cx);
+                return;
+            }
+            targets.insert(new_root.clone());
+            for entry in &archive.entries {
+                let target = if entry.path == *root {
+                    Some(new_root.clone())
+                } else {
+                    entry
+                        .path
+                        .strip_prefix(&format!("{root}/"))
+                        .map(|rest| format!("{new_root}/{rest}"))
+                };
+                if let Some(target) = target {
+                    renames.push((entry.path.clone(), target));
+                }
+            }
+        }
+        if renames.is_empty() {
+            self.show_toast("没有可移动的条目", ToastKind::Info, cx);
+            return;
+        }
+        let dest = archive.display_path.clone();
+        self.start_edit_job(
+            tab_id,
+            ZipEdits {
+                renames,
+                ..Default::default()
+            },
+            dest,
+            "正在移动条目",
+            window,
+            cx,
+        );
+    }
+
+    pub fn save_archive_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab() else {
             return;
         };
@@ -3692,31 +4910,16 @@ impl ZipBoxApp {
         let source = tab.archive().display_path.clone();
         let parent = source
             .parent()
-            .map(|p| p.to_path_buf())
+            .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
         let suggested = format!("{}-copy.zip", archive_stem(&source));
-        let receiver = cx.prompt_for_new_path(&parent, Some(&suggested));
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(path))) = receiver.await {
-                let _ = cx.update(|window, app| {
-                    let _ = this.update(app, |this, cx| {
-                        if let Some(tab) = this.tab_by_id(tab_id)
-                            && tab.editable()
-                        {
-                            this.start_edit_job(
-                                tab_id,
-                                ZipEdits::default(),
-                                path,
-                                "正在另存为",
-                                window,
-                                cx,
-                            );
-                        }
-                    });
-                });
-            }
-        })
-        .detach();
+        self.open_file_picker(
+            FilePickerPurpose::SaveArchiveAs { tab_id },
+            parent,
+            Some(&suggested),
+            window,
+            cx,
+        );
     }
 
     pub fn open_archive_properties(
@@ -3789,53 +4992,24 @@ impl ZipBoxApp {
 
     pub(crate) fn choose_compression_destination(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(draft) = self
+        let Some(folder) = self
             .compression
-            .as_mut()
-            .and_then(|state| state.draft.as_mut())
+            .as_ref()
+            .and_then(|state| state.draft.as_ref())
+            .map(|draft| draft.folder.clone())
         else {
             return;
         };
-        if draft.choosing_folder {
-            return;
-        }
-        draft.choosing_folder = true;
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("选择压缩包存储位置".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = receiver.await;
-            let _ = cx.update(|_, app| {
-                let _ = this.update(app, |this, cx| {
-                    if let Some(draft) = this
-                        .compression
-                        .as_mut()
-                        .and_then(|state| state.draft.as_mut())
-                    {
-                        draft.choosing_folder = false;
-                        match result {
-                            Ok(Ok(Some(paths))) => {
-                                if let Some(folder) = paths.into_iter().next() {
-                                    draft.folder = folder;
-                                    draft.error = None;
-                                }
-                            }
-                            Ok(Err(error)) => draft.error = Some(error.to_string()),
-                            _ => {}
-                        }
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
-        cx.notify();
+        self.open_file_picker(
+            FilePickerPurpose::CompressionDestination,
+            folder,
+            None,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn submit_compression(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -3845,7 +5019,7 @@ impl ZipBoxApp {
         let Some(draft) = &mut state.draft else {
             return;
         };
-        if draft.choosing_folder || self.job.is_some() || state.output.is_some() {
+        if self.job.is_some() || state.output.is_some() {
             return;
         }
         let name = draft.name.read(cx).value();
@@ -4520,5 +5694,21 @@ mod archive_window_tests {
         let third = ArchiveWindowState::new(Path::new("third.zip"), &settings);
         assert!(!third.hover_preview);
         assert!(second.hover_preview);
+    }
+}
+
+#[cfg(test)]
+mod file_picker_tests {
+    use super::picker_directory;
+
+    #[test]
+    fn picker_directory_uses_parent_for_files_and_existing_ancestor_for_missing_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("archive.zip");
+        std::fs::write(&file, b"zip").unwrap();
+        assert_eq!(picker_directory(file), temp.path());
+        let missing = temp.path().join("missing").join("nested.zip");
+        assert_eq!(picker_directory(missing), temp.path());
+        assert_eq!(picker_directory(temp.path().to_path_buf()), temp.path());
     }
 }

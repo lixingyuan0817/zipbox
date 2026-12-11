@@ -12,6 +12,7 @@ const GRID_ROW_PADDING: f32 = 6.0;
 const GRID_GLYPH_WELL: f32 = 72.0;
 const MARQUEE_THRESHOLD: f64 = 3.0;
 const MARQUEE_SCROLL_EDGE: f32 = 24.0;
+const PREVIEW_SIDEBAR_WIDTH: f32 = 300.0;
 
 pub(super) fn archive_list_row_height(search_active: bool) -> f32 {
     if search_active { 36.0 } else { 26.0 }
@@ -448,14 +449,6 @@ impl ZipBoxApp {
             } else {
                 palette.secondary
             })
-            .when(active, move |this| {
-                this.bg(if palette.dark {
-                    color(0x4A4A4C, 1.0)
-                } else {
-                    color(0xFFFFFF, 1.0)
-                })
-                .shadow_xs()
-            })
             .when(!active, move |this| {
                 this.hover(move |style| style.bg(palette.accent_soft_strong))
                     .active(move |style| style.bg(palette.selected))
@@ -471,22 +464,52 @@ impl ZipBoxApp {
         segment
     }
 
-    pub(super) fn render_archive_view_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_archive_view_controls(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let mode = self
             .archive_window
             .as_ref()
             .map_or(ArchiveViewMode::List, |state| state.view_mode);
         let palette = self.palette;
+        let target = if mode == ArchiveViewMode::List {
+            0.0
+        } else {
+            1.0
+        };
+        let offset = if cx.reduce_motion() {
+            target
+        } else {
+            spring("archive-view-highlight", target, morph_spring(), window, cx).clamp(0.0, 1.0)
+        };
+        let thumb = if palette.dark {
+            color(0x4A4A4C, 1.0)
+        } else {
+            color(0xFFFFFF, 1.0)
+        };
         h_flex()
             .flex_shrink_0()
             .items_center()
             .gap(px(4.0))
             .child(
                 h_flex()
+                    .relative()
                     .items_center()
                     .p(px(2.0))
                     .rounded_full()
                     .bg(palette.hover)
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(2.0))
+                            .left(px(2.0 + 26.0 * offset))
+                            .size(px(26.0))
+                            .rounded_full()
+                            .bg(thumb)
+                            .shadow_xs(),
+                    )
                     .child(Self::archive_view_segment(
                         "archive-view-list",
                         AppIcon::List,
@@ -519,6 +542,27 @@ impl ZipBoxApp {
                     .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                         this.open_archive_sort_menu(event.position(), window, cx)
                     })),
+            )
+            .when(
+                self.active_tab().is_some_and(|tab| tab.editable()),
+                |this| {
+                    this.child(
+                        icon_button("archive-new-folder", AppIcon::FolderPlus, "新建文件夹")
+                            .size(px(26.0))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(tab_id) = this.active_tab().map(|tab| tab.id) {
+                                    this.open_new_folder_dialog(tab_id, window, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        icon_button("archive-add-files", AppIcon::FilePlus, "添加文件…")
+                            .size(px(26.0))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_files_to_archive(window, cx)
+                            })),
+                    )
+                },
             )
     }
 
@@ -631,6 +675,22 @@ impl ZipBoxApp {
                 })
                 .into_any_element()
         };
+        let sidebar_progress = if cx.reduce_motion() {
+            if self.preview_sidebar_open { 1.0 } else { 0.0 }
+        } else {
+            spring(
+                "preview-sidebar-reveal",
+                if self.preview_sidebar_open { 1.0 } else { 0.0 },
+                if self.preview_sidebar_open {
+                    smooth_spring()
+                } else {
+                    Spring::new(MOTION_EXIT)
+                },
+                window,
+                cx,
+            )
+            .clamp(0.0, 1.0)
+        };
         v_flex()
             .size_full()
             .min_h_0()
@@ -651,8 +711,20 @@ impl ZipBoxApp {
                             .bg(palette.panel)
                             .child(content),
                     )
-                    .when(self.preview_sidebar_open, |this| {
-                        this.child(self.render_preview_sidebar(cx))
+                    .when(sidebar_progress > 0.001, |this| {
+                        this.child(
+                            div()
+                                .id("preview-sidebar-clip")
+                                .h_full()
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .flex()
+                                .justify_end()
+                                .w(px(PREVIEW_SIDEBAR_WIDTH * sidebar_progress))
+                                .border_l_1()
+                                .border_color(palette.separator)
+                                .child(self.render_preview_sidebar(cx)),
+                        )
                     }),
             )
     }
@@ -704,6 +776,15 @@ impl ZipBoxApp {
             },
         );
         let (selected_count, _) = self.selection_summary();
+        let body_key = match preview {
+            Some(preview) => format!(
+                "preview-body-{}-{}-{}",
+                preview.generation,
+                preview.loading,
+                preview.payload.is_some()
+            ),
+            None => format!("preview-body-empty-{selected_count}"),
+        };
         let body: AnyElement = match preview {
             Some(preview) => sidebar_preview_body(preview, palette, cx),
             None if selected_count > 1 => v_flex()
@@ -785,11 +866,9 @@ impl ZipBoxApp {
             });
         v_flex()
             .id("preview-sidebar")
-            .w(px(300.0))
+            .w(px(PREVIEW_SIDEBAR_WIDTH))
             .h_full()
             .flex_shrink_0()
-            .border_l_1()
-            .border_color(palette.separator)
             .bg(palette.panel)
             .child(
                 h_flex()
@@ -839,7 +918,13 @@ impl ZipBoxApp {
                     .min_h_0()
                     .overflow_hidden()
                     .p(px(12.0))
-                    .child(body),
+                    .child(animate_element(
+                        !cx.reduce_motion(),
+                        SharedString::from(body_key),
+                        Animation::new(MOTION_FADE).with_easing(ease_standard()),
+                        div().size_full().child(body),
+                        |this, t| this.opacity(t),
+                    )),
             )
             .children(footer)
             .into_any_element()

@@ -165,7 +165,7 @@ impl IslandView {
     fn start_compression(
         &mut self,
         format: CreateFormat,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let store = staging::store(cx);
@@ -174,18 +174,18 @@ impl IslandView {
             cx.notify();
         });
         let (parent, name) = staging::suggested_destination(cx);
-        let suggested = format!("{name}.{}", format.extension());
-        let receiver = cx.prompt_for_new_path(&parent, Some(&suggested));
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(path))) = receiver.await {
-                let _ = this.update(cx, |_this, cx| {
-                    let store = staging::store(cx);
-                    store.update(cx, |store, cx| store.start_compression(format, path, cx));
-                    staging::sync_island(cx, false);
-                });
+        let extension = format.extension();
+        let mut destination = parent.join(format!("{name}.{extension}"));
+        for index in 2.. {
+            if !destination.exists() {
+                break;
             }
-        })
-        .detach();
+            destination = parent.join(format!("{name} ({index}).{extension}"));
+        }
+        store.update(cx, |store, cx| {
+            store.start_compression(format, destination, cx);
+            staging::sync_island(cx, false);
+        });
     }
 
     fn reveal_result(&mut self, path: &std::path::Path) {

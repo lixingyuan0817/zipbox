@@ -391,6 +391,7 @@ fn register_keys(cx: &mut App) {
         KeyBinding::new("ctrl-s", SaveQuickLook, Some("QuickLook")),
         KeyBinding::new("escape", EscapeAction, Some("QuickLook")),
         KeyBinding::new("escape", EscapeAction, Some("ArchiveDialog")),
+        KeyBinding::new("escape", EscapeAction, Some("FilePicker")),
     ]);
     #[cfg(target_os = "macos")]
     bindings.push(KeyBinding::new("cmd-s", SaveQuickLook, Some("QuickLook")));

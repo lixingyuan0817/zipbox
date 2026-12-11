@@ -27,7 +27,6 @@ fn configuration_nav_item(
         } else {
             palette.text
         })
-        .when(selected, |this| this.bg(palette.control))
         .when(!selected, |this| {
             this.hover(move |style| style.bg(palette.hover))
                 .active(move |style| style.bg(palette.selected))
@@ -75,7 +74,25 @@ impl ZipBoxApp {
         };
         let general = matches!(page, ConfigurationPage::General);
         let associations = matches!(page, ConfigurationPage::Associations(_));
+        let selected_index = match page {
+            ConfigurationPage::General => 0.0,
+            ConfigurationPage::Associations(_) => 1.0,
+            ConfigurationPage::ShellMenu(_) => 2.0,
+        };
+        let selected_offset = if cx.reduce_motion() {
+            selected_index
+        } else {
+            spring(
+                "configuration-nav-highlight",
+                selected_index,
+                morph_spring(),
+                window,
+                cx,
+            )
+            .clamp(0.0, 2.0)
+        };
         let navigation = v_flex()
+            .relative()
             .w(px(148.0))
             .h_full()
             .flex_shrink_0()
@@ -85,6 +102,16 @@ impl ZipBoxApp {
             .bg(palette.sidebar)
             .border_r_1()
             .border_color(palette.separator)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(8.0))
+                    .right(px(8.0))
+                    .top(px(12.0 + 32.0 * selected_offset))
+                    .h(px(30.0))
+                    .rounded_full()
+                    .bg(palette.control),
+            )
             .child(configuration_nav_item(
                 "configuration-general",
                 "通用",

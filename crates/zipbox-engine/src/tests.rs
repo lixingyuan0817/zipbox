@@ -349,6 +349,7 @@ fn edit_zip_rename_remove_add() {
             renames: vec![("pkg/keep.txt".into(), "pkg/renamed.txt".into())],
             add_sources: vec![new_file],
             add_prefix: "pkg".into(),
+            ..Default::default()
         },
         &save,
         &mut no_progress,
@@ -359,6 +360,7 @@ fn edit_zip_rename_remove_add() {
     assert!(opened.entry_by_path("pkg/old.txt").is_none());
     assert!(opened.entry_by_path("pkg/renamed.txt").is_some());
     assert!(opened.entry_by_path("pkg/new.txt").is_some());
+    assert!(opened.entry_by_path("pkg").unwrap().is_dir);
     let (bytes, _) = read_entry_bytes(
         &opened,
         opened.entry_by_path("pkg/new.txt").unwrap(),
@@ -367,6 +369,75 @@ fn edit_zip_rename_remove_add() {
     )
     .unwrap();
     assert_eq!(bytes, b"new content");
+}
+
+#[test]
+fn zip_edit_creates_directories_and_copies_entries() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    write(&source.join("a.txt"), b"alpha");
+    write(&source.join("folder/b.txt"), b"beta");
+    let original = temp.path().join("original.zip");
+    create_archive(
+        &CreateOptions {
+            sources: vec![source],
+            dest: original.clone(),
+            format: CreateFormat::Zip,
+            level: CompressionLevel::Normal,
+            zip_method: ZipMethod::Deflate,
+            password: None,
+            split_bytes: None,
+            include_hidden: true,
+            exclude_junk: false,
+        },
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let opened = open_archive(&original, None, &mut no_progress).unwrap();
+    let edited = temp.path().join("edited.zip");
+    let result = save_zip_edits(
+        &opened,
+        &ZipEdits {
+            new_dirs: vec!["empty".into()],
+            copies: vec![
+                ("source".into(), "copied/source".into()),
+                ("source/a.txt".into(), "copied/source/a.txt".into()),
+                ("source/folder".into(), "copied/source/folder".into()),
+                (
+                    "source/folder/b.txt".into(),
+                    "copied/source/folder/b.txt".into(),
+                ),
+            ],
+            ..Default::default()
+        },
+        &edited,
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(result.created, 1);
+    assert_eq!(result.copied, 4);
+    let opened = open_archive(&edited, None, &mut no_progress).unwrap();
+    assert!(opened.entry_by_path("empty").unwrap().is_dir);
+    assert!(opened.entry_by_path("source").unwrap().is_dir);
+    assert!(opened.entry_by_path("copied/source/folder/b.txt").is_some());
+    let (bytes, _) = read_entry_bytes(
+        &opened,
+        opened.entry_by_path("copied/source/a.txt").unwrap(),
+        1024,
+        None,
+    )
+    .unwrap();
+    assert_eq!(bytes, b"alpha");
+    let (bytes, _) = read_entry_bytes(
+        &opened,
+        opened.entry_by_path("copied/source/folder/b.txt").unwrap(),
+        1024,
+        None,
+    )
+    .unwrap();
+    assert_eq!(bytes, b"beta");
 }
 
 #[test]

@@ -107,7 +107,7 @@ pub fn start_tray(
     add_item("打开 ZipBox 设置", 2);
     let staging_item = add_item("启用拖拽监听", 3);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add_item("退出 ZipBox", 4);
+    add_item("完全退出 ZipBox", 4);
 
     let status_bar = NSStatusBar::systemStatusBar();
     let item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
