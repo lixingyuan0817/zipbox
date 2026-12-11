@@ -28,6 +28,7 @@ impl AppearanceMode {
 pub struct Settings {
     pub appearance: AppearanceMode,
     pub archive_hover_preview: bool,
+    pub preview_sidebar: bool,
 }
 
 impl Default for Settings {
@@ -35,6 +36,7 @@ impl Default for Settings {
         Self {
             appearance: AppearanceMode::System,
             archive_hover_preview: false,
+            preview_sidebar: false,
         }
     }
 }
@@ -64,6 +66,10 @@ impl Settings {
                 .get("archive_hover_preview")
                 .and_then(Value::as_bool)
                 .unwrap_or(defaults.archive_hover_preview),
+            preview_sidebar: value
+                .get("preview_sidebar")
+                .and_then(Value::as_bool)
+                .unwrap_or(defaults.preview_sidebar),
         }
     }
 
@@ -161,9 +167,11 @@ mod tests {
         let settings = Settings::initialize_at(&path).unwrap();
         assert_eq!(settings.appearance, AppearanceMode::Dark);
         assert!(!settings.archive_hover_preview);
+        assert!(!settings.preview_sidebar);
         let value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(value["appearance"], "dark");
         assert_eq!(value["archive_hover_preview"], false);
+        assert_eq!(value["preview_sidebar"], false);
         assert_eq!(value["custom"], 42);
     }
 

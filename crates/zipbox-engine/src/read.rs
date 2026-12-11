@@ -11,36 +11,48 @@ use tempfile::TempDir;
 
 use super::types::{
     ArchiveEntry, ArchiveFormat, EngineError, EngineResult, OpenedArchive, ProgressCallback,
-    ProgressUpdate, normalize_entry_path,
+    ProgressUpdate, first_volume_path, normalize_entry_path, split_volume_name,
 };
 
 pub struct PreparedSource {
     pub physical_path: PathBuf,
+    pub display_path: PathBuf,
     pub is_split: bool,
     pub temp: Option<Arc<TempDir>>,
 }
 
 pub fn prepare_source(path: &Path) -> EngineResult<PreparedSource> {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    if name.to_ascii_lowercase().ends_with(".001") {
-        let base_name = name[..name.len() - 4].to_string();
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if let Some(first) = first_volume_path(path) {
+        let name = first.file_name().unwrap().to_str().unwrap();
+        let (base_name, _) = split_volume_name(name).unwrap();
+        let parent = first
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let mut parts = Vec::new();
-        let mut index = 1usize;
-        loop {
-            let part = parent.join(format!("{base_name}.{index:03}"));
-            if part.exists() {
-                parts.push(part);
-                index += 1;
-            } else {
-                break;
+        for entry in std::fs::read_dir(parent)? {
+            let entry = entry?;
+            let file_name = entry.file_name();
+            let Some((candidate, index)) = file_name.to_str().and_then(split_volume_name) else {
+                continue;
+            };
+            let same_archive = candidate == base_name
+                || (cfg!(windows) && candidate.eq_ignore_ascii_case(base_name));
+            if same_archive && entry.file_type()?.is_file() {
+                parts.push((index, entry.path()));
             }
         }
+        parts.sort_unstable_by_key(|(index, _)| *index);
         if parts.is_empty() {
-            return Err(EngineError::message("找不到分卷文件"));
+            return Err(EngineError::message(format!("找不到首卷文件：{name}")));
+        }
+        for (offset, (index, _)) in parts.iter().enumerate() {
+            if *index != offset + 1 {
+                return Err(EngineError::message(format!(
+                    "缺少分卷文件：{base_name}.{:03}",
+                    offset + 1
+                )));
+            }
         }
         let temp = Arc::new(
             tempfile::Builder::new()
@@ -49,19 +61,21 @@ pub fn prepare_source(path: &Path) -> EngineResult<PreparedSource> {
         );
         let target = temp.path().join(&base_name);
         let mut out = std::fs::File::create(&target)?;
-        for part in &parts {
+        for (_, part) in &parts {
             let mut input = std::fs::File::open(part)?;
             std::io::copy(&mut input, &mut out)?;
         }
         out.sync_all()?;
         return Ok(PreparedSource {
             physical_path: target,
+            display_path: parts[0].1.clone(),
             is_split: true,
             temp: Some(temp),
         });
     }
     Ok(PreparedSource {
         physical_path: path.to_path_buf(),
+        display_path: path.to_path_buf(),
         is_split: false,
         temp: None,
     })
@@ -79,10 +93,11 @@ pub fn open_archive(
     let physical_size = std::fs::metadata(&prepared.physical_path)
         .map(|m| m.len())
         .unwrap_or(0);
-    let display_name = path
+    let display_name = prepared
+        .display_path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| path.display().to_string());
+        .unwrap_or_else(|| prepared.display_path.display().to_string());
 
     let listed = match format {
         ArchiveFormat::Zip => list_zip(&prepared.physical_path)?,
@@ -105,7 +120,7 @@ pub fn open_archive(
     Ok(OpenedArchive {
         format,
         physical_path: prepared.physical_path,
-        display_path: path.to_path_buf(),
+        display_path: prepared.display_path,
         display_name,
         entries: listed.entries,
         encrypted: listed.encrypted,

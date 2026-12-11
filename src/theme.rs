@@ -5,13 +5,12 @@ use std::time::Duration;
 
 use crate::util::color;
 
-pub(crate) const RADIUS_CONTROL: f32 = 10.0;
-pub(crate) const RADIUS_INNER: f32 = 8.0;
-pub(crate) const RADIUS_POPOVER: f32 = 14.0;
-pub(crate) const RADIUS_SURFACE: f32 = 18.0;
-pub(crate) const RADIUS_GROUP: f32 = 12.0;
-pub(crate) const TEXT_CAPTION: f32 = 12.0;
-pub(crate) const LEADING_CAPTION: f32 = 17.0;
+pub(crate) const RADIUS_CONTROL: f32 = 7.0;
+pub(crate) const RADIUS_INNER: f32 = 5.0;
+pub(crate) const RADIUS_POPOVER: f32 = 12.0;
+pub(crate) const RADIUS_SURFACE: f32 = 16.0;
+pub(crate) const TEXT_CAPTION: f32 = 11.0;
+pub(crate) const LEADING_CAPTION: f32 = 15.0;
 pub(crate) const TEXT_BODY: f32 = 13.0;
 pub(crate) const TEXT_TITLE: f32 = 20.0;
 
@@ -67,6 +66,7 @@ pub struct Palette {
     pub overlay: Hsla,
     pub preview_scrim: Hsla,
     pub skeleton: Hsla,
+    pub search_highlight: Hsla,
 }
 
 #[derive(Clone, Copy)]
@@ -80,10 +80,10 @@ pub(crate) struct SystemColors {
 impl SystemColors {
     pub fn new(dark: bool) -> Self {
         Self {
-            red: color(if dark { 0xFF4245 } else { 0xFF383C }, 1.0),
+            red: color(if dark { 0xFF453A } else { 0xFF3B30 }, 1.0),
             green: color(if dark { 0x30D158 } else { 0x34C759 }, 1.0),
-            blue: color(if dark { 0x0091FF } else { 0x0088FF }, 1.0),
-            yellow: color(if dark { 0xFFD600 } else { 0xFFCC00 }, 1.0),
+            blue: color(if dark { 0x0A84FF } else { 0x007AFF }, 1.0),
+            yellow: color(if dark { 0xFFD60A } else { 0xFFCC00 }, 1.0),
         }
     }
 }
@@ -94,58 +94,59 @@ impl Palette {
         let background = color(if dark { 0x1E1E1E } else { 0xFFFFFF }, 1.0);
         let ink = color(if dark { 0xFFFFFF } else { 0x000000 }, 1.0);
         let foreground = ink.alpha(0.85);
-        let fill = ink.alpha(0.05);
+        let fill = ink.alpha(if dark { 0.07 } else { 0.05 });
         let floating = if dark {
-            background.blend(ink.alpha(0.08))
+            color(0x2C2C2E, 1.0)
         } else {
             background
         };
-        let control = color(if dark { 0x0158D2 } else { 0x0165E2 }, 1.0);
-        let selection_indicator = if dark {
-            system.blue.blend(color(0xFFFFFF, 0.14))
-        } else {
-            control
-        };
+        let control = system.blue;
         Self {
             dark,
             text: foreground,
-            secondary: ink.alpha(if dark { 0.61 } else { 0.62 }),
-            tertiary: ink.alpha(if dark { 0.55 } else { 0.57 }),
+            secondary: ink.alpha(if dark { 0.55 } else { 0.50 }),
+            tertiary: ink.alpha(if dark { 0.30 } else { 0.26 }),
             accent: foreground,
-            accent_soft_strong: ink.alpha(0.10),
+            accent_soft_strong: ink.alpha(if dark { 0.09 } else { 0.08 }),
             control,
-            control_hover: control.blend(color(0xFFFFFF, 0.04)),
-            control_active: control.blend(color(0x000000, 0.12)),
+            control_hover: control.blend(color(0xFFFFFF, 0.06)),
+            control_active: control.blend(color(0x000000, 0.10)),
             control_foreground: color(0xFFFFFF, 1.0),
-            control_track: ink.alpha(if dark { 0.46 } else { 0.47 }),
-            selection_indicator,
-            table_selection_inactive: ink.alpha(if dark { 0.18 } else { 0.14 }),
-            inactive_label: ink.alpha(0.25),
+            control_track: ink.alpha(if dark { 0.16 } else { 0.10 }),
+            selection_indicator: control,
+            table_selection_inactive: ink.alpha(if dark { 0.16 } else { 0.12 }),
+            inactive_label: ink.alpha(0.30),
             background,
-            sidebar: background.blend(ink.alpha(0.05)),
+            sidebar: background.blend(ink.alpha(if dark { 0.06 } else { 0.075 })),
             panel: background,
-            card: background.blend(ink.alpha(0.02)),
+            card: if dark {
+                color(0x2C2C2E, 1.0)
+            } else {
+                background
+            },
             popover: floating,
             dialog: floating,
-            toolbar: background.blend(ink.alpha(0.03)),
-            input: ink.alpha(if dark { 0.24 } else { 0.16 }),
-            border: ink.alpha(if dark { 0.18 } else { 0.10 }),
-            separator: ink.alpha(0.10),
+            toolbar: background.blend(ink.alpha(if dark { 0.05 } else { 0.03 })),
+            input: ink.alpha(if dark { 0.14 } else { 0.10 }),
+            border: ink.alpha(if dark { 0.12 } else { 0.10 }),
+            separator: ink.alpha(if dark { 0.10 } else { 0.08 }),
             hover: fill,
-            selected: control.alpha(if dark { 0.23 } else { 0.12 }),
-            selected_hover: control.alpha(if dark { 0.30 } else { 0.17 }),
+            selected: control.alpha(if dark { 0.22 } else { 0.12 }),
+            selected_hover: control.alpha(if dark { 0.30 } else { 0.18 }),
             danger: system.red,
-            error_text: color(if dark { 0xFF8A89 } else { 0xAB242C }, 1.0),
+            error_text: color(if dark { 0xFF6961 } else { 0xD70015 }, 1.0),
             success: system.green,
             warning: system.yellow,
-            warning_text: color(if dark { 0xFFD60A } else { 0x825D00 }, 1.0),
+            warning_text: color(if dark { 0xFFD60A } else { 0xB25000 }, 1.0),
             info: system.blue,
-            overlay: color(
-                if dark { 0x171717 } else { 0xABABAB },
-                if dark { 0.62 } else { 0.60 },
-            ),
-            preview_scrim: color(0x000000, if dark { 0.48 } else { 0.14 }),
+            overlay: color(0x000000, if dark { 0.50 } else { 0.18 }),
+            preview_scrim: color(0x000000, if dark { 0.45 } else { 0.16 }),
             skeleton: fill,
+            search_highlight: if dark {
+                system.yellow.alpha(0.30)
+            } else {
+                color(0xFFF1A8, 1.0)
+            },
         }
     }
 
@@ -174,7 +175,7 @@ pub fn apply(cx: &mut App, dark: bool) {
         theme.radius = px(RADIUS_CONTROL);
         theme.radius_lg = px(RADIUS_SURFACE);
         theme.window_radius = px(RADIUS_INNER);
-        theme.shadow = false;
+        theme.shadow = true;
         theme.motion.spring_control = snappy_spring();
         theme.motion.spring_move = smooth_spring().with_epsilon(0.1);
         theme.colors.background = palette.background;
@@ -194,7 +195,7 @@ pub fn apply(cx: &mut App, dark: bool) {
         theme.colors.accent = palette.hover;
         theme.colors.accent_foreground = palette.text;
         theme.colors.selection = palette.selected_hover;
-        theme.colors.ring = palette.selection_indicator.opacity(0.82);
+        theme.colors.ring = palette.control;
         theme.colors.danger = palette.danger;
         theme.colors.success = palette.success;
         theme.colors.warning = palette.warning;
@@ -224,17 +225,29 @@ pub fn apply(cx: &mut App, dark: bool) {
         theme.colors.tab_foreground = palette.secondary;
         theme.colors.table = palette.panel;
         theme.colors.table_head = palette.toolbar;
-        theme.colors.scrollbar_thumb = palette.text.alpha(if dark { 0.55 } else { 0.50 });
-        theme.colors.scrollbar_thumb_hover = palette.secondary;
+        theme.colors.scrollbar_thumb = palette.text.alpha(if dark { 0.45 } else { 0.35 });
+        theme.colors.scrollbar_thumb_hover = palette.text.alpha(if dark { 0.60 } else { 0.50 });
         theme.colors.skeleton = palette.skeleton;
         theme.colors.switch = palette.control_track;
         theme.colors.switch_thumb = palette.control_foreground;
         theme.colors.progress_bar = palette.control;
         theme.colors.drop_target = palette.selected;
         theme.colors.drag_border = palette.accent;
-        theme.colors.button = palette.panel.blend(palette.hover);
-        theme.colors.button_hover = palette.panel.blend(palette.accent_soft_strong);
-        theme.colors.button_active = palette.accent_soft_strong;
+        theme.colors.button = if dark {
+            color(0x3A3A3C, 1.0)
+        } else {
+            color(0xE9E9E9, 1.0)
+        };
+        theme.colors.button_hover = if dark {
+            color(0x464648, 1.0)
+        } else {
+            color(0xE0E0E0, 1.0)
+        };
+        theme.colors.button_active = if dark {
+            color(0x303032, 1.0)
+        } else {
+            color(0xD5D5D5, 1.0)
+        };
         theme.colors.button_foreground = palette.text;
         theme.colors.button_primary = palette.control;
         theme.colors.button_primary_hover = palette.control_hover;
@@ -245,13 +258,13 @@ pub fn apply(cx: &mut App, dark: bool) {
         theme.colors.button_secondary_active = palette.accent_soft_strong;
         theme.colors.button_secondary_foreground = palette.text;
         let semantic_foreground = color(0x0A0A0A, 1.0);
-        theme.colors.danger_foreground = semantic_foreground;
+        theme.colors.danger_foreground = palette.control_foreground;
         theme.colors.danger_hover = palette.danger.opacity(0.90);
         theme.colors.danger_active = palette.danger.opacity(0.80);
         theme.colors.button_danger = palette.danger;
         theme.colors.button_danger_hover = theme.colors.danger_hover;
         theme.colors.button_danger_active = theme.colors.danger_active;
-        theme.colors.button_danger_foreground = semantic_foreground;
+        theme.colors.button_danger_foreground = palette.control_foreground;
         theme.colors.info_foreground = palette.control_foreground;
         theme.colors.info_hover = palette.info.opacity(0.90);
         theme.colors.info_active = palette.info.opacity(0.80);
@@ -259,13 +272,13 @@ pub fn apply(cx: &mut App, dark: bool) {
         theme.colors.button_info_hover = theme.colors.info_hover;
         theme.colors.button_info_active = theme.colors.info_active;
         theme.colors.button_info_foreground = palette.control_foreground;
-        theme.colors.success_foreground = semantic_foreground;
+        theme.colors.success_foreground = palette.control_foreground;
         theme.colors.success_hover = palette.success.opacity(0.90);
         theme.colors.success_active = palette.success.opacity(0.80);
         theme.colors.button_success = palette.success;
         theme.colors.button_success_hover = theme.colors.success_hover;
         theme.colors.button_success_active = theme.colors.success_active;
-        theme.colors.button_success_foreground = semantic_foreground;
+        theme.colors.button_success_foreground = palette.control_foreground;
         theme.colors.warning_foreground = semantic_foreground;
         theme.colors.warning_hover = palette.warning.opacity(0.90);
         theme.colors.warning_active = palette.warning.opacity(0.80);
@@ -296,16 +309,16 @@ pub fn apply(cx: &mut App, dark: bool) {
         theme.colors.table_foot_foreground = palette.secondary;
         theme.colors.table_row_border = palette.separator;
         theme.colors.tab_bar_segmented = palette.hover;
-        theme.colors.status_bar = palette.toolbar;
+        theme.colors.status_bar = palette.background;
         theme.colors.status_bar_border = palette.separator;
         theme.colors.overlay = palette.overlay;
         theme.colors.window_border = palette.border;
         theme.colors.scrollbar = palette.background;
         theme.colors.slider_bar = palette.control_track;
         theme.colors.slider_thumb = palette.control;
-        theme.colors.link = palette.selection_indicator;
-        theme.colors.link_hover = palette.selection_indicator;
-        theme.colors.link_active = palette.selection_indicator;
+        theme.colors.link = palette.control;
+        theme.colors.link_hover = palette.control_hover;
+        theme.colors.link_active = palette.control_active;
         theme.mono_font_family = crate::platform::MONO_FONT_FAMILY.into();
     });
 }

@@ -1,5 +1,49 @@
 use super::*;
-use crate::platform::{ShellExtraction, ShellMenuLocation, ShellMenuState};
+use crate::platform::{ShellExtraction, ShellMenuAction, ShellMenuLocation, ShellMenuState};
+
+fn configuration_nav_item(
+    id: &'static str,
+    label: &str,
+    icon: AppIcon,
+    selected: bool,
+    palette: Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    h_flex()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label.to_owned())
+        .aria_selected(selected)
+        .h(px(30.0))
+        .w_full()
+        .flex_shrink_0()
+        .px(px(8.0))
+        .gap(px(8.0))
+        .items_center()
+        .rounded_full()
+        .text_size(px(TEXT_BODY))
+        .text_color(if selected {
+            palette.control_foreground
+        } else {
+            palette.text
+        })
+        .when(selected, |this| this.bg(palette.control))
+        .when(!selected, |this| {
+            this.hover(move |style| style.bg(palette.hover))
+                .active(move |style| style.bg(palette.selected))
+        })
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(move |style| style.bg(palette.selected))
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(Icon::new(icon).size(px(16.0)).text_color(if selected {
+            palette.control_foreground
+        } else {
+            palette.secondary
+        }))
+        .child(label.to_string())
+}
 
 impl ZipBoxApp {
     pub(super) fn render_configuration_workspace(
@@ -32,54 +76,40 @@ impl ZipBoxApp {
         let general = matches!(page, ConfigurationPage::General);
         let associations = matches!(page, ConfigurationPage::Associations(_));
         let navigation = v_flex()
-            .w(px(144.0))
+            .w(px(148.0))
             .h_full()
             .flex_shrink_0()
-            .px(px(12.0))
-            .py(px(16.0))
-            .gap(px(4.0))
+            .px(px(8.0))
+            .py(px(12.0))
+            .gap(px(2.0))
             .bg(palette.sidebar)
             .border_r_1()
             .border_color(palette.separator)
-            .child(
-                kit_button("configuration-general")
-                    .ghost()
-                    .w_full()
-                    .h(px(36.0))
-                    .justify_start()
-                    .label("通用")
-                    .icon(Icon::new(AppIcon::Settings).size(px(16.0)))
-                    .selected(general)
-                    .toggled(general)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
-            )
-            .child(
-                kit_button("configuration-associations")
-                    .ghost()
-                    .w_full()
-                    .h(px(36.0))
-                    .justify_start()
-                    .label("文件关联")
-                    .icon(Icon::new(AppIcon::FileArchive).size(px(16.0)))
-                    .selected(associations)
-                    .toggled(associations)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.open_associations(window, cx)),
-                    ),
-            );
+            .child(configuration_nav_item(
+                "configuration-general",
+                "通用",
+                AppIcon::Settings,
+                general,
+                palette,
+                cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
+            ))
+            .child(configuration_nav_item(
+                "configuration-associations",
+                "文件关联",
+                AppIcon::FileArchive,
+                associations,
+                palette,
+                cx.listener(|this, _, window, cx| this.open_associations(window, cx)),
+            ));
         let navigation = navigation.when(!ShellMenuLocation::ALL.is_empty(), |navigation| {
-            navigation.child(
-                kit_button("configuration-shell-menu")
-                    .ghost()
-                    .w_full()
-                    .h(px(36.0))
-                    .justify_start()
-                    .label("右键菜单")
-                    .icon(Icon::new(AppIcon::Ellipsis).size(px(16.0)))
-                    .selected(matches!(page, ConfigurationPage::ShellMenu(_)))
-                    .toggled(matches!(page, ConfigurationPage::ShellMenu(_)))
-                    .on_click(cx.listener(|this, _, _, cx| this.open_shell_menu(cx))),
-            )
+            navigation.child(configuration_nav_item(
+                "configuration-shell-menu",
+                "右键菜单",
+                AppIcon::Ellipsis,
+                matches!(page, ConfigurationPage::ShellMenu(_)),
+                palette,
+                cx.listener(|this, _, _, cx| this.open_shell_menu(cx)),
+            ))
         });
         h_flex()
             .flex_1()
@@ -91,7 +121,11 @@ impl ZipBoxApp {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .bg(palette.background)
+                    .bg(if palette.dark {
+                        palette.background
+                    } else {
+                        palette.toolbar
+                    })
                     .child(
                         div()
                             .flex_shrink_0()
@@ -130,12 +164,21 @@ impl ZipBoxApp {
         for &location in ShellMenuLocation::ALL {
             let (id, title, help) = location.section();
             let mut rows = v_flex().id(id);
-            for action in ShellExtraction::ALL {
+            for action in ShellMenuAction::ALL {
                 let (id, description) = match action {
-                    ShellExtraction::Here => ("extract-here", "将内容解压到压缩包所在的目录。"),
-                    ShellExtraction::InFolder => {
+                    ShellMenuAction::Extract(ShellExtraction::Here) => {
+                        ("extract-here", "将内容解压到压缩包所在的目录。")
+                    }
+                    ShellMenuAction::Extract(ShellExtraction::InFolder) => {
                         ("extract-to-folder", "在压缩包旁创建同名文件夹。")
                     }
+                    ShellMenuAction::CompressZip => {
+                        ("compress-zip", "在首个选中项目所在的目录创建 ZIP 压缩包。")
+                    }
+                    ShellMenuAction::Compress7z => {
+                        ("compress-7z", "在首个选中项目所在的目录创建 7z 压缩包。")
+                    }
+                    ShellMenuAction::Compress => ("compress", "选择压缩格式、保存位置和其他选项。"),
                 };
                 rows = rows.child(toggle_row(
                     id,
@@ -145,7 +188,7 @@ impl ZipBoxApp {
                     self.shell_menu_busy,
                     palette,
                     cx.listener(move |this, enabled, _, cx| {
-                        this.set_shell_extraction(location, action, *enabled, cx)
+                        this.set_shell_menu_action(location, action, *enabled, cx)
                     }),
                 ));
             }

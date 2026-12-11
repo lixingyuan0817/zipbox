@@ -8,6 +8,8 @@
 - [src/engine/types.rs](file://src/engine/types.rs)
 - [src/engine/mod.rs](file://src/engine/mod.rs)
 - [src/app.rs](file://src/app.rs)
+- [src/ui.rs](file://src/ui.rs)
+- [src/main.rs](file://src/main.rs)
 </cite>
 
 ## 目录
@@ -32,7 +34,7 @@
 - `preview.rs`：根据扩展名、二进制特征与元数据决定文本、Markdown、图片、二进制或嵌套归档预览，并通过 `QUICK_LOOK_TEXT_LIMIT` 与 `TextEncoding` 支持文件盒内文本编辑回写场景。
 - `edit.rs`：通过 `replace_zip_entry` 支持对 ZIP 条目进行原地替换，用于“在文件盒内保存已编辑的文本”。
 
-两者共同服务于应用界面中的“快速查看”“加入文件盒”“快捷预览”等行为，`app.rs` 中通过回车与空格键触发 `TogglePreview` 动作，再由引擎完成预览或按条件调用解压接口。
+两者共同服务于应用界面中的悬浮预览、QuickLook、加入文件盒等交互行为。`app.rs` 中把 `HoverPreview` 模型改为可见性标记模型——只有鼠标仍在窗口且路径与代际匹配才置 `visible = true`；计时器改由 `spawn_in(window)` 派发，并在异步阶段先校验 `window.is_window_hovered()`；失败时不再显式关闭加载态，而由 UI 侧按需隐藏卡片。此外 `Escape` 快捷键在 `QuickLook` 与 `ArchiveDialog` 两种上下文下都能关闭弹窗或退出 QuickLook。
 
 本篇覆盖：
 
@@ -41,12 +43,13 @@
 - `extract_entry_to` 的逐条目写入语义。
 - `read_entry_bytes` 的字节直读与截断标志。
 - `ExtractReport` 的报告结构。
-- `PreviewPayload` 的所有变体以及新增 `encoding: Option<TextEncoding>`。
+- `HoverPreview` 新增 `visible` 字段以及生成期 `generation` 防重入。
+- `Tracker` 与 `ProgressUpdate` 在长耗时操作中的贯穿方式。
+- `PreviewPayload` 的所有变体以及 `encoding: Option<TextEncoding>`。
 - `QUICK_LOOK_TEXT_LIMIT` 与 `TextEncoding::{Utf8, Utf8Bom, Utf16Le, Utf16Be}` 的用途。
-- `preserver_line_endings` 如何把 CRLF 恢复为 `\r\n`。
-- `progress_callback` 与 `ProgressUpdate` 在长耗时操作中的贯穿方式。
+- `preserve_line_endings` 如何把 CRLF 恢复为 `\r\n`。
 - `replace_zip_entry` 的原地保留语义与前置校验。
-- 与 `app.rs` 中 Enter/space 快捷键预览的联动。
+- 与 `app.rs` 中悬浮预览和 Enter/space 快捷预览的联动。
 - 大文件解压的内存与安全注意事项。
 
 ## 项目结构
@@ -66,6 +69,7 @@
 ```mermaid
 graph TB
     App["应用层 app.rs"] --> Engine["engine 模块接口"]
+    App --> PreviewOverlay["ui.rs 悬浮预览卡片"]
     Engine --> Extract["extract.rs<br/>批量解压与读取"]
     Engine --> Preview["preview.rs<br/>预览格式决策与编码"]
     Engine --> Edit["edit.rs<br/>ZIP 条目原地替换"]
@@ -120,6 +124,35 @@ graph TB
 **章节来源**
 - [src/engine/extract.rs:19-27](file://src/engine/extract.rs#L19-L27)
 - [src/engine/extract.rs:158-218](file://src/engine/extract.rs#L158-L218)
+
+### 悬浮预览可见性标记模型 HoverPreview
+
+悬停时的内容预览不再使用独立的浮动任务状态，而是用 `app.rs` 中的 `HoverPreview` 携带 `visible` 字段表示是否应绘制悬浮卡片。其完整状态如下：
+
+| 字段 | 含义 |
+|---|---|
+| `path` | 当前正在预览的归档内路径 |
+| `pos` | 鼠标指针位置，用来定位悬浮卡片坐标 |
+| `payload` | 引擎返回的 `PreviewPayload`，可能为空 |
+| `visible` | 仅当该悬浮对象仍有效时才为 `true`，UI 用它决定是否绘制悬浮卡片 |
+| `loading` | 是否需要显示加载指示器 |
+| `password_needed` | 预览是否需要密码，需要时走解锁流程而不直接展示 |
+| `generation` | 每次重新进入同一行的预览都递增，用于丢弃过期结果 |
+
+新的可见性判定分为两层：
+
+1. `on_row_hover` 首次悬停或切换到不同行时创建 `HoverPreview { visible: false, generation, ... }`。
+2. 后台延迟 320 毫秒后，`cx.update` 取锁前先检查 `hover.path == hover_path && hover.generation == generation`；随后立即调用 `window.is_window_hovered()`，只要此时窗口已离开就不再置 `visible`，而是直接清空整个 `hover`，避免后续刷新渲染出残留卡片。
+3. 命中时才设置 `hover.pos = window.mouse_position()`、`hover.visible = true` 并通知视图更新。
+4. `render_archive_workspace` 在绘制工作区之前判断 `hover.visible && !quicklook && !modal && !menu` 再附加悬浮卡片，因此 QuickLook 开启时会优先显示全屏预览，不会重叠出悬浮小窗。
+5. 当后台 `preview_entry` 完成但结果是密码错误、普通错误时，并不清除 `hover`，只更新 `payload` 或 `password_needed`；真正的隐藏仍然依赖可见性条件以及 `load_quick_look` 开头设置的 `self.hover = None; self.hover_task = None;`。
+
+这种“标记而非显式关闭”的方式消除了过去“失败后必须显式 close loading”的状态同步分支，也让代际号成为取消陈旧请求的统一手段。
+
+**章节来源**
+- [src/app.rs:373-383](file://src/app.rs#L373-L383)
+- [src/app.rs:1353-1488](file://src/app.rs#L1353-L1488)
+- [src/ui.rs:80-96](file://src/ui.rs#L80-L96)
 
 ### 解压总入口 extract_archive
 
@@ -268,22 +301,6 @@ flowchart TD
 **章节来源**
 - [src/engine/edit.rs:335-449](file://src/engine/edit.rs#L335-L449)
 
-### 预览载荷 PreviewPayload 与 TextEncoding
-
-`PreviewPayload` 是预览结果的联合体，表示界面可以如何渲染一条非目录条目。相比旧版本，文本分支现在携带 `encoding: Option<TextEncoding>`，方便在编辑完成后以原编码回写：
-
-| 变体 | 关键用途 |
-|---|---|
-| `Text { content, truncated, bytes, encoding }` | 普通文本预览，携带可能推断出的原始编码 |
-| `Markdown { content, truncated, bytes, encoding }` | Markdown 源内容预览，同样携带编码 |
-| `Image { path }` | 图片走本地缓存路径预览 |
-| `Binary { hex, bytes, truncated }` | 二进制数据以十六进制转储预览 |
-| `Archive { format, size }` | 条目本身是嵌套归档 |
-| `Unsupported { reason }` | 无法预览，并附带原因 |
-
-**章节来源**
-- [src/engine/preview.rs:10-31](file://src/engine/preview.rs#L10-L31)
-
 ### QUICK_LOOK_TEXT_LIMIT 常量
 
 `QUICK_LOOK_TEXT_LIMIT = 768 * 1024` 是当前快速查看文本的最大字节上限。`preview_entry` 会把用户传入的 `max_text` 与其取较大值，并且下限为 `1024`，因此即使调用方传入 `0`，也至少采样 1 KiB，以保证 `has_binary_content` 与编码探测可用。
@@ -294,6 +311,17 @@ UI 在点击“快速查看”时可优先使用该常量，而不是硬编码�
 - [src/engine/preview.rs:6-8](file://src/engine/preview.rs#L6-L8)
 - [src/engine/preview.rs:289-291](file://src/engine/preview.rs#L289-L291)
 
+### Escape 快捷预览与 QuickLook、ArchiveDialog 的联动
+
+`main.rs` 把 `escape` 按键绑定到 `EscapeAction`，并使用 `Some("QuickLook")` 作为上下文标签，使其在 QuickLook 模式下生效。`ui.rs` 同时在 `QuickLook` 上下文中注册了 `leave_quick_look(true, window, cx)`，也在归档对话框相关流程中注册了 `close_top_overlay(window, cx)`，从而让同一个 Escape 键既可以退出全屏 QuickLook，也可以关闭弹窗。
+
+这一改动意味着页面不再需要针对“悬浮预览”维护额外的 `Escape` 行为：悬浮卡片是否消失完全由 `visible` 和 `quicklook.is_some()` 组合控制，而 `Escape` 的职责退回到顶层对话框与 QuickLook 的全屏切换。
+
+**章节来源**
+- [src/main.rs:245-266](file://src/main.rs#L245-L266)
+- [src/ui.rs:150-165](file://src/ui.rs#L150-L165)
+- [src/ui.rs:2000-2083](file://src/ui.rs#L2000-L2083)
+
 ## 体系结构概览
 
 ```mermaid
@@ -301,6 +329,8 @@ graph LR
     AppUI["app.rs 界面层"] --> CallExtract["调用 extract_archive 或 extract_entry_to"]
     AppUI --> CallPreview["调用 preview_entry"]
     AppUI --> Replace["调用 replace_zip_entry（ZIP 原地保存）"]
+    AppUI --> HoverPreview["HoverPreview.visible<br/>generation 判活"]
+    HoverPreview --> PreviewOverlay["ui.rs 悬浮预览卡片"]
     CallExtract --> Tracker["Tracker + ProgressUpdate"]
     CallExtract --> Disk["写入目标目录"]
     CallPreview --> Decision["扩展名与二进制探测"]
@@ -316,7 +346,8 @@ graph LR
 - [src/engine/extract.rs:301-396](file://src/engine/extract.rs#L301-L396)
 - [src/engine/preview.rs:221-310](file://src/engine/preview.rs#L221-L310)
 - [src/engine/edit.rs:335-449](file://src/engine/edit.rs#L335-L449)
-- [src/app.rs:1990-2020](file://src/app.rs#L1990-L2020)
+- [src/app.rs:1353-1488](file://src/app.rs#L1353-L1488)
+- [src/ui.rs:80-96](file://src/ui.rs#L80-L96)
 
 **章节来源**
 - [src/engine/extract.rs:301-396](file://src/engine/extract.rs#L301-L396)
@@ -430,11 +461,56 @@ flowchart TD
 **章节来源**
 - [src/engine/preview.rs:221-310](file://src/engine/preview.rs#L221-L310)
 
+### 与 app.rs 中悬浮预览的联动
+
+悬浮预览从悬停开始，到卡片渲染结束，共经历以下几个关键点：
+
+1. `on_row_hover` 收到栅格行悬停事件，若处于已展开行且不在菜单/模态框中，才继续处理。
+2. 若当前行与已有 `hover.path` 相同，只更新 `pos` 而不重启任务。
+3. 否则递增 `generation`，创建 `HoverPreview { visible: false, generation, ... }`。
+4. 调用 `cx.spawn_in(window, ...)` 启动异步任务，这样任务生命周期绑在 `Window` 上，窗口销毁时可随之清理。
+5. 先用 `timer(320ms)` 抑制过快滚动带来的抖动。
+6. 取得窗口更新上下文后，用 `filter(|hover| hover.path == hover_path && hover.generation == generation)` 过滤过期请求。
+7. 如果 `!window.is_window_hovered()`，直接 `this.hover = None`，不再置 `visible`。
+8. 命中时把鼠标位置刷新到最新坐标、`visible = true`，并请求界面重绘。
+9. 真正调用 `engine::preview_entry(&archive, &entry, &cache_dir, password.as_deref(), 48 * 1024)` 时使用固定的 48 KiB 限制，避免单次预览占用过多内存。
+10. 无论成功还是失败，都只写 `loading = false` 和 `payload` / `password_needed`，不做显式的 `hover = None` 分支。
+11. UI 侧 `render_archive_workspace` 只在 `hover.visible && quicklook.is_none() && modal.is_none() && menu.is_none()` 时为 `view.child(render_hover_preview(...))` 附加悬浮卡片。
+
+由于 QuickLook 会设置 `self.quicklook = Some(...)` 并清空 `self.hover = None; self.hover_task = None;`，全屏预览和悬浮预览不会同时出现。
+
+```mermaid
+sequenceDiagram
+    participant User as "鼠标移入归档行"
+    participant App as "app.rs on_row_hover"
+    participant Window as "Window"
+    participant Engine as "engine::preview_entry"
+    participant UI as "ui.rs render_archive_workspace"
+
+    User->>App: "on_row_hover(hovered=true, path)"
+    App->>App: "creation of HoverPreview, generation++"
+    App->>Window: "spawn_in(task)"
+    Window->>Window: "timer(320ms)"
+    Window->>App: "update window.is_window_hovered()"
+    App->>App: "visible = true if path+generation still matches"
+    App->>Engine: "preview_entry(limit=48KiB)"
+    Engine-->>App: "Text/Markdown/Image/Binary/Archive/Unsupported"
+    App->>App: "set payload / password_needed / loading=false"
+    UI->>UI: "visible ? child(render_hover_preview) : skip"
+```
+
+**图示来源**
+- [src/app.rs:1353-1488](file://src/app.rs#L1353-L1488)
+- [src/ui.rs:80-96](file://src/ui.rs#L80-L96)
+- [src/engine/preview.rs:221-310](file://src/engine/preview.rs#L221-L310)
+
 ### 与 app.rs 中 Enter 与 Space 快捷预览的联动
 
 `app.rs` 定义了 `TogglePreview` 动作，并在 `TabState` 中使用 `preview_path` 保存当前预览条目路径。调用处会从当前标签页获取当前归档、密码和选中条目，然后交由引擎执行预览。界面侧通常会将 `PreviewPayload` 分别渲染为代码或 Markdown 编辑器视图、图片控件、十六进制视图或嵌套归档提示。
 
 此外，`app.rs` 中还展示了 `OverwriteMode::Overwrite` 的典型用法：当把归档内容加到“文件盒”时，使用覆盖策略把临时目录中的已解压项注册为新的 shelf 条目，并根据密码错误分派解锁对话框。
+
+Space 与 Enter 均通过 `QuickLookAction` 进入全屏快速查看；而 `Escape` 在 `QuickLook` 上下文下对应 `leave_quick_look(true, window, cx)`，在归档对话框上下文中对应 `close_top_overlay(window, cx)`。
 
 ```mermaid
 sequenceDiagram
@@ -567,6 +643,20 @@ classDiagram
         +replace_zip_entry(archive, entry, expected, replacement, progress, cancel)
     }
 
+    class HoverPreview {
+        +String path
+        +Point pos
+        +Option~PreviewPayload~ payload
+        +bool visible
+        +bool loading
+        +bool password_needed
+        +u64 generation
+    }
+
+    class Extractor {
+        <<interface>>
+    }
+
     PreviewAPI --> ExtractAPI : "使用 extract_entry_to 与 read_entry_bytes"
     EditAPI --> ArchiveEntry : "按 index 定位条目"
     ExtractAPI --> ArchiveEntry : "遍历和筛选"
@@ -574,6 +664,7 @@ classDiagram
     ExtractAPI --> ExtractReport : "产出报告"
     EditAPI --> EditResult : "产出编辑结果"
     PreviewAPI --> TextEncoding : "返回原始编码"
+    HoverPreview --> PreviewPayload : "可选缓存"
 ```
 
 **图示来源**
@@ -582,6 +673,7 @@ classDiagram
 - [src/engine/preview.rs:10-31](file://src/engine/preview.rs#L10-L31)
 - [src/engine/edit.rs:20-35](file://src/engine/edit.rs#L20-L35)
 - [src/engine/edit.rs:335-449](file://src/engine/edit.rs#L335-L449)
+- [src/app.rs:373-383](file://src/app.rs#L373-L383)
 
 **章节来源**
 - [src/engine/types.rs:180-250](file://src/engine/types.rs#L180-L250)
@@ -593,7 +685,7 @@ classDiagram
 
 ### 大文件解压
 
-`extract_archive` 会根据所选条目的 `size` 累加得到 `total`。因此如果归档中存在超大文件，`target_sizes` 会把解压后的逻辑大小计入进度计算，但这不意味着整个归档会被一次性加载进内存。真正的文件写入通过 `write_stream` 使用固定大小的缓冲区循环完成，从而控制瞬时内存。
+`extract_archive` 会根据所选条目的 `size` 累加得到 `total`。因此如果归档中存在超大文件，`target_sizes` 会把解压后的逻辑大小计入进度计算，但这不意味着整个归档会被一次性加载进内存。真正的文件写入通过 `write_stream` 使用 128 KiB 缓冲区循环完成，从而控制瞬时内存。
 
 需要注意：
 
@@ -608,7 +700,8 @@ classDiagram
 
 建议：
 
-- 预览文本时使用较小的 `max_text`，例如参考 `QUICK_LOOK_TEXT_LIMIT`（768 KiB），或者更保守的 1 MiB 左右，以限制 UI 进程内存。
+- 悬浮预览使用引擎默认的 48 KiB 读取限制，不要盲目放大，以避免滚动列表时瞬间产生大量堆分配。
+- 用户主动点击“快速查看”时建议使用 `QUICK_LOOK_TEXT_LIMIT`（768 KiB）作为起点，再根据需要提升上限。
 - 对已知纯文本小文件可进一步降低限制；对二进制预览可限制十六进制输出的显示行数。
 - 若用户连续切换大条目预览，应复用 `cache_dir` 并注意清理旧缓存，防止磁盘持续增长。
 - `binary_content` 采样窗口固定为 8192 字节；含控制符的比例超过样本五分之一即视为二进制，但 UTF-16 BOM 会提前短路，避免误判。
@@ -622,6 +715,17 @@ classDiagram
 `replace_zip_entry` 会创建一个同名 `.zipbox-editing-*` 临时文件，因此源 ZIP 附近必须有足够剩余空间容纳一份完整的归档副本。虽然多数条目通过 `raw_copy_file` 直接透传，但仍需要临时文件的完整副本。调用前应评估磁盘剩余量，尤其是体积接近分区容量的大 ZIP。
 
 [无具体文件引用]
+
+### 悬浮预览的生成期与窗口悬停判定
+
+把预览任务交给 `spawn_in(window)` 后，窗口销毁会连带放弃任务，不需要手动 `Task` 消隐。但真正进入预览阶段的代价较高，所以代码在计时等待之后增加了两道守卫：
+
+1. `filter(|hover| hover.path == hover_path && hover.generation == generation)`：只有当前行和最近一次生成的预览任务才会改写状态。用户在 320 毫秒内连续悬停多行只会保留最后一项。
+2. `window.is_window_hovered()`：只要此时窗口焦点/悬停已被解除，就整体清空 `hover`，而不是只置 `visible = false`。因为 UI 侧的 `hover.visible` 判断还受到 `quicklook`、`modal`、`menu` 的联合约束，提前 `None` 能让这套表达式尽快短路。
+
+由于失败分支不再设 `hover = None`，不可见的旧任务可能在窗口再次进入悬停时重新被激活，但 `generation` 会把它正确排开。
+
+[基于 `src/app.rs:1353-1488` 的实现分析]
 
 ## 故障排查指南
 
@@ -642,6 +746,10 @@ classDiagram
 | 原地保存失败并提示原文件已变更 | `expected` 长度或内容不符，或归档在此过程中被修改 | `replace_zip_entry` 的两段校验 |
 | 原地保存报“不支持原位编辑” | 非 ZIP、已加密、分卷、含重复条目名、含前导数据 | `replace_zip_entry` 前置检查 |
 | 解压中途取消 | 取消信号被读取 | `write_stream`、7Z 等迭代回调 |
+| 悬浮预览不显示 | 窗口已失去悬停、`quicklook`/`modal`/`menu` 打开，或 `generation` 不匹配 | `on_row_hover` 的 `is_window_hovered` 守卫与 UI 绘制条件 |
+| 悬浮预览一直显示旧内容 | 过期的 `generation` 或 `path` 仍有任务在完成 | `generation` 过滤器会忽略它们，最新一次请求会接管 |
+| 按 Escape 没反应 | 当前 KeyContext 不是 `QuickLook`，也未打开归档对话框 | `main.rs` 的 KeyBinding 上下文标签与 `ui.rs` 的 EscapeAction 分发 |
+| QuickLook 与悬浮预览同时出现 | `quicklook.is_none()` 检查失效 | 进入 `load_quick_look` 时统一清空 `self.hover` |
 
 `App` 层会把 `PasswordRequired` 与 `WrongPassword` 转换为密码弹窗或提示信息，其它错误则转为 toast 通知。`replace_zip_entry` 返回的 `EditResult` 包含最终的 `path`，便于 UI 刷新同一个标签页的归档视图。
 
@@ -651,11 +759,17 @@ classDiagram
 - [src/engine/extract.rs:993-1190](file://src/engine/extract.rs#L993-L1190)
 - [src/engine/preview.rs:221-310](file://src/engine/preview.rs#L221-L310)
 - [src/engine/edit.rs:335-449](file://src/engine/edit.rs#L335-L449)
-- [src/app.rs:1990-2020](file://src/app.rs#L1990-L2020)
+- [src/app.rs:1353-1488](file://src/app.rs#L1353-L1488)
+- [src/main.rs:245-266](file://src/main.rs#L245-L266)
+- [src/ui.rs:80-96](file://src/ui.rs#L80-L96)
 
 ## 结论
 
-`extract.rs` 与 `preview.rs` 分别承担归档写盘和内容预览两个紧密协作的职责。前者强调安全性、选择范围、覆盖策略和可观测进度；后者强调扩展名、二进制探测、内存上限以及通过 `TextEncoding` 保留原始编码。`edit.rs` 在此基础上补充了 ZIP 条目的就地替换能力，使“查看后原地保存”无需移动文件路径即可生效。二者共享 `ArchiveEntry` 模型并通过 `extract_entry_to` 与 `read_entry_bytes` 形成“先判断、后按需读取”的高效链路。应用在 Enter 与 Space 快捷预览、文件盒加入流程，以及文件盒内的原地保存场景中直接使用这些接口，从而保持一致的行为和安全边界。
+`extract.rs` 与 `preview.rs` 分别承担归档写盘和内容预览两个紧密协作的职责。前者强调安全性、选择范围、覆盖策略和可观测进度；后者强调扩展名、二进制探测、内存上限以及通过 `TextEncoding` 保留原始编码。`edit.rs` 在此基础上补充了 ZIP 条目的就地替换能力，使“查看后原地保存”无需移动文件路径即可生效。
+
+当前版本的悬浮预览已从“独立任务持有可见状态”演化为 `HoverPreview { visible, generation, ... }` 标记模型：异步任务负责解码归档内容，而在 `spawn_in(window)` 等待结束后，只有 `path` 和 `generation` 匹配且 `window.is_window_hovered()` 的预览才会把 `visible` 置为 `true`。这一变化消除了旧的“预览失败时显式关闭 loading/close”分支，并把状态简化为“是否有效”的二值开关。同时，`Escape` 快捷键通过 `QuickLook` 与归档对话框两类 KeyContext 覆盖更完整，既可以在全屏模式下退出，也可以在弹窗状态下关闭顶层遮罩。
+
+应用在 Enter 与 Space 快捷预览、文件盒加入流程，以及文件盒内的原地保存场景中直接使用这些接口，从而保持一致的行为和安全边界。
 
 ## 附录：调用示例
 
@@ -807,7 +921,68 @@ if truncated {
 
 - 限制读取入口：[src/engine/extract.rs:993-1190](file://src/engine/extract.rs#L993-L1190)
 
-### 示例六：在文件盒内原地保存 ZIP 中的文本条目
+### 示例六：悬浮预览中安全地使用可见性标记
+
+适用场景：自己实现类似“鼠标悬停 n 秒后弹出预览卡片”的功能，并确保用户移开鼠标或窗口失焦后不再绘制。
+
+```rust
+use std::time::Duration;
+
+let generation = generate_id();   // 每次新请求都应递增
+let hover_path = row.clone();
+
+// 用 spawn_in 把任务生命周期绑定到 Window。
+let task = cx.spawn_in(window, async move |this, cx| {
+    let timer = cx.background_executor().timer(Duration::from_millis(320));
+    timer.await;
+
+    // 取得 UI 上下文后再做两件事：
+    //   1）确认请求没有被更新的 generation 覆盖；
+    //   2）确认窗口仍处于悬停状态。
+    let now_visible = cx
+        .update(|_, cx| {
+            // 用闭包读取并写入 this.hover，只放行 path 与 generation 都相同的项。
+            cx.update_global::<AppGlobal>(|app, cx| {
+                if let Some(hover) = app.hover.as_mut().filter(|h| {
+                    h.path == hover_path && h.generation == generation
+                }) {
+                    if !cx.window().is_window_hovered() {
+                        app.hover = None;
+                        return false;
+                    }
+                    hover.pos = cx.window().mouse_position();
+                    hover.visible = true;
+                    return true;
+                }
+                false
+            }).unwrap_or(false)
+        })
+        .is_ok();
+
+    if !now_visible {
+        return;   // 过早返回，不发起昂贵的预览 IO。
+    }
+
+    // 只有在满足条件时才真正预览。
+    let result = cx.background_executor().spawn(async move {
+        engine::preview_entry(&archive, &entry, &cache_dir, password, limit)
+    }).await;
+    // 结果写回 same-generation 的 hover，失败时只改 payload/password_needed。
+});
+```
+
+要点回顾：
+
+- 不要依赖“预览失败就清空 `hover`”，应当始终依靠 `visible` 字段与 UI 条件组合决定绘制。
+- 务必在 `spawn_in` 之后用 `generation` 过滤，否则早期任务的后续 UI 更新会污染较新请求。
+- `is_window_hovered()` 放在 UI 更新闭包内调用，才能保证拿到最新的窗口状态，而不是任务排队那一刻的快照。
+
+相关实现参考：
+
+- 可见性判定与代际过滤：[src/app.rs:1390-1488](file://src/app.rs#L1390-L1488)
+- 悬浮卡片仅在 `visible && !quicklook && !modal && !menu` 时绘制：[src/ui.rs:80-96](file://src/ui.rs#L80-L96)
+
+### 示例七：在文件盒内原地保存 ZIP 中的文本条目
 
 目标是把经过编辑器修改后的字节替换回原 ZIP 中指定索引的条目，并保持外层文件路径不变：
 
@@ -841,7 +1016,7 @@ assert_eq!(opened.entries.iter().find(|e| e.index == entry.index), Some(&entry))
 
 - `replace_zip_entry` 定义：[src/engine/edit.rs:335-449](file://src/engine/edit.rs#L335-L449)
 
-### 示例七：预览后以原编码回写文本
+### 示例八：预览后以原编码回写文本
 
 由于 `PreviewPayload::Text` 和 `Markdown` 携带 `encoding: Option<TextEncoding>`，可先把编辑结果编码成字节，再通过 `preview_line_endings` 与 `TextEncoding::encode` 写出，使最终文档既保持原有行尾风格又使用正确的 BOM 与字节序：
 

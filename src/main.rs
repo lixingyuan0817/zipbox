@@ -38,30 +38,49 @@ use app::{
     OpenSelection, QuickLookAction, QuitZipBox, SaveQuickLook, SelectAllFiles, SettingsAction,
     ZipBoxApp,
 };
-use platform::ShellExtraction;
+use platform::{ShellExtraction, ShellMenuAction};
 use settings::AppearanceMode;
 
 struct ConfigurationWindowHandle(AnyWindowHandle);
 impl Global for ConfigurationWindowHandle {}
 
 fn main() {
-    let mut arguments = std::env::args_os().skip(1).peekable();
-    let extraction = arguments
+    let arguments = std::env::args_os().skip(1).peekable();
+    #[cfg(target_os = "windows")]
+    let arguments = {
+        let mut arguments = arguments;
+        match platform::compression_command_paths(arguments.peek().map(|flag| flag.as_os_str())) {
+            Some(Ok((action, paths))) => std::iter::once(action.flag().into())
+                .chain(paths.into_iter().map(PathBuf::into_os_string))
+                .collect::<Vec<_>>(),
+            Some(Err(error)) => {
+                eprintln!("无法接收资源管理器的选中项：{error}");
+                return;
+            }
+            None => arguments.collect(),
+        }
+        .into_iter()
+        .peekable()
+    };
+    let mut arguments = arguments;
+    let action = arguments
         .peek()
         .and_then(|arg| arg.to_str())
-        .and_then(ShellExtraction::from_flag);
-    if extraction.is_some() {
+        .and_then(ShellMenuAction::from_flag);
+    if action.is_some() {
         arguments.next();
     }
     let initial_paths: Vec<PathBuf> = arguments
         .map(PathBuf::from)
-        .filter(|path| match extraction {
-            Some(_) => ShellExtraction::supports(path),
+        .filter(|path| match action {
+            Some(action) => action.supports(path),
             None => path.is_file(),
         })
         .collect();
-    if extraction.is_some() && initial_paths.is_empty() {
-        eprintln!("请选择一个支持的压缩包。");
+    if let Some(action) = action
+        && initial_paths.is_empty()
+    {
+        eprintln!("{}：没有有效的选中项。", action.label());
         return;
     }
     let settings = settings::Settings::initialize();
@@ -123,10 +142,61 @@ fn main() {
         if initial_paths.is_empty() {
             open_configuration_window(cx);
         } else {
-            open_archive_windows(initial_paths, extraction, cx);
+            match action {
+                Some(ShellMenuAction::CompressZip) => {
+                    open_compression_window(
+                        initial_paths,
+                        Some(zipbox_engine::CreateFormat::Zip),
+                        cx,
+                    );
+                }
+                Some(ShellMenuAction::Compress7z) => {
+                    open_compression_window(
+                        initial_paths,
+                        Some(zipbox_engine::CreateFormat::SevenZ),
+                        cx,
+                    );
+                }
+                Some(ShellMenuAction::Compress) => open_compression_window(initial_paths, None, cx),
+                Some(ShellMenuAction::Extract(extraction)) => {
+                    open_archive_windows(initial_paths, Some(extraction), cx);
+                }
+                None => open_archive_windows(initial_paths, None, cx),
+            }
         }
         cx.activate(true);
     });
+}
+
+fn open_compression_window(
+    paths: Vec<PathBuf>,
+    quick_format: Option<zipbox_engine::CreateFormat>,
+    cx: &mut App,
+) {
+    let height = if quick_format.is_none() { 490.0 } else { 240.0 };
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::centered(
+            None,
+            size(px(640.0), px(height)),
+            cx,
+        )),
+        window_min_size: Some(size(px(540.0), px(220.0))),
+        window_background: WindowBackgroundAppearance::Opaque,
+        app_id: Some("zipbox".to_string()),
+        ..TitleBar::window_options()
+    };
+    gpui_kit::open_window(options, cx, move |window, cx| {
+        window.set_window_title("添加到压缩包");
+        let view = cx
+            .new(|cx| ZipBoxApp::new_compression_window(paths, quick_format.is_none(), window, cx));
+        if let Some(format) = quick_format {
+            view.update(cx, |view, cx| {
+                view.start_quick_compression(format, window, cx)
+            });
+        }
+        view
+    })
+    .detach_and_log_err(cx);
 }
 
 pub(crate) fn open_configuration_window(cx: &mut App) {
@@ -165,7 +235,12 @@ pub(crate) fn open_archive_window(paths: Vec<PathBuf>, cx: &mut App) {
 }
 
 fn open_archive_windows(paths: Vec<PathBuf>, extraction: Option<ShellExtraction>, cx: &mut App) {
+    let mut opened = std::collections::HashSet::new();
     for path in paths {
+        let path = zipbox_engine::first_volume_path(&path).unwrap_or(path);
+        if !opened.insert(path.clone()) {
+            continue;
+        }
         #[allow(unused_mut)]
         let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(

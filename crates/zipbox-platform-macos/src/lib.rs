@@ -1,3 +1,6 @@
+#![cfg(target_os = "macos")]
+
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -9,15 +12,21 @@ use core_foundation::bundle::CFBundle;
 use core_foundation::string::CFString;
 use core_foundation::url::{CFURL, CFURLRef};
 use futures_channel::oneshot;
-use gpui_kit::{App, BackgroundExecutor, Window};
-use objc2::{msg_send, rc::Retained, runtime::AnyObject, sel};
-use objc2_app_kit::{NSUpdateDynamicServices, NSWorkspace};
+use objc2::{MainThreadMarker, msg_send, rc::Retained, runtime::AnyObject, sel};
+use objc2_app_kit::{
+    NSAnimatablePropertyContainer, NSAnimationContext, NSUpdateDynamicServices, NSView, NSWindow,
+    NSWindowAnimationBehavior, NSWorkspace,
+};
 use objc2_foundation::{NSArray, NSError, NSSet, NSString, NSURL};
 use objc2_uniform_type_identifiers::UTType;
 
-use super::{EXTENSIONS, FormatAssociation, ShellExtraction, ShellMenuLocation};
+use raw_window_handle::{RawWindowHandle, WindowHandle};
+use zipbox_platform::{EXTENSIONS, FormatAssociation, ShellMenuAction, ShellMenuLocation};
 
-pub(super) const DECLARED_TYPES: &[(&str, &str)] = &[("zst", "com.zipbox.archive.zstd")];
+pub const DECLARED_TYPES: &[(&str, &str)] = &[
+    ("zst", "com.zipbox.archive.zstd"),
+    ("001", "com.zipbox.archive.split"),
+];
 
 #[link(name = "CoreServices", kind = "framework")]
 unsafe extern "C" {
@@ -35,19 +44,41 @@ fn bundle_path() -> Result<PathBuf, String> {
         .ok_or_else(|| "请运行已打包的 ZipBox.app 后登记文件关联。".to_string())
 }
 
-fn workflow_name(location: ShellMenuLocation, action: ShellExtraction) -> String {
+fn workflow_name(location: ShellMenuLocation, label: &str) -> String {
     let prefix = match location {
         ShellMenuLocation::QuickActions => "ZipBox 快速操作",
         ShellMenuLocation::Services => "ZipBox",
     };
-    format!("{prefix} {}", action.label())
+    format!("{prefix} {label}")
 }
 
-fn workflow_path(services: &Path, location: ShellMenuLocation, action: ShellExtraction) -> PathBuf {
-    services.join(format!("{}.workflow", workflow_name(location, action)))
+fn workflow_path(services: &Path, location: ShellMenuLocation, action: ShellMenuAction) -> PathBuf {
+    services.join(format!(
+        "{}.workflow",
+        workflow_name(location, action.label())
+    ))
 }
 
-fn workflow_owner(location: ShellMenuLocation, action: ShellExtraction) -> String {
+fn owned_workflow_paths(
+    services: &Path,
+    location: ShellMenuLocation,
+    action: ShellMenuAction,
+) -> impl Iterator<Item = PathBuf> + use<> {
+    let current = workflow_path(services, location, action);
+    // Finder identifies registered workflows by path. Keep recognizing the old
+    // custom workflow so its existing Finder preference and toggle still work.
+    let legacy = (action == ShellMenuAction::Compress).then(|| {
+        services.join(format!(
+            "{}.workflow",
+            workflow_name(location, "压缩为 ZIP…")
+        ))
+    });
+    std::iter::once(current)
+        .chain(legacy)
+        .filter(move |path| owns_workflow(path, location, action))
+}
+
+fn workflow_owner(location: ShellMenuLocation, action: ShellMenuAction) -> String {
     match location {
         ShellMenuLocation::QuickActions => {
             format!("com.zipbox.app:quick-action:{}", action.flag())
@@ -56,28 +87,39 @@ fn workflow_owner(location: ShellMenuLocation, action: ShellExtraction) -> Strin
     }
 }
 
-fn owns_workflow(path: &Path, location: ShellMenuLocation, action: ShellExtraction) -> bool {
+fn owns_workflow(path: &Path, location: ShellMenuLocation, action: ShellMenuAction) -> bool {
     path.symlink_metadata()
         .is_ok_and(|metadata| metadata.is_dir())
         && fs::read_to_string(path.join("Contents/ZipBoxOwner"))
             .is_ok_and(|owner| owner == workflow_owner(location, action))
 }
 
-pub(super) fn context_menu_present(location: ShellMenuLocation, action: ShellExtraction) -> bool {
+pub fn context_menu_present(location: ShellMenuLocation, action: ShellMenuAction) -> bool {
     dirs::home_dir().is_some_and(|home| {
-        let services = home.join("Library/Services");
-        owns_workflow(
-            &workflow_path(&services, location, action),
-            location,
-            action,
-        )
+        owned_workflow_paths(&home.join("Library/Services"), location, action)
+            .next()
+            .is_some()
     })
 }
 
-fn workflow_info(location: ShellMenuLocation, action: ShellExtraction) -> String {
+fn workflow_info(location: ShellMenuLocation, action: ShellMenuAction) -> String {
     let icon = match location {
         ShellMenuLocation::QuickActions => "<key>NSIconName</key><string>NSActionTemplate</string>",
         ShellMenuLocation::Services => "",
+    };
+    let input_types = if action.is_compression() {
+        "<string>public.item</string>"
+    } else {
+        r#"<string>public.zip-archive</string>
+            <string>org.7-zip.7-zip-archive</string>
+            <string>com.rarlab.rar-archive</string>
+            <string>public.tar-archive</string>
+            <string>org.gnu.gnu-zip-tar-archive</string>
+            <string>org.gnu.gnu-zip-archive</string>
+            <string>public.bzip2-archive</string>
+            <string>org.tukaani.xz-archive</string>
+            <string>com.zipbox.archive.zstd</string>
+            <string>com.zipbox.archive.split</string>"#
     };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -92,21 +134,13 @@ fn workflow_info(location: ShellMenuLocation, action: ShellExtraction) -> String
         <key>NSRequiredContext</key>
         <dict><key>NSApplicationIdentifier</key><string>com.apple.finder</string></dict>
         <key>NSSendFileTypes</key><array>
-            <string>public.zip-archive</string>
-            <string>org.7-zip.7-zip-archive</string>
-            <string>com.rarlab.rar-archive</string>
-            <string>public.tar-archive</string>
-            <string>org.gnu.gnu-zip-tar-archive</string>
-            <string>org.gnu.gnu-zip-archive</string>
-            <string>public.bzip2-archive</string>
-            <string>org.tukaani.xz-archive</string>
-            <string>com.zipbox.archive.zstd</string>
+            {input_types}
         </array>
     </dict></array>
 </dict>
 </plist>
 "#,
-        name = workflow_name(location, action),
+        name = workflow_name(location, action.label()),
     )
 }
 
@@ -114,7 +148,7 @@ fn write_workflow(
     path: &Path,
     bundle: &str,
     location: ShellMenuLocation,
-    action: ShellExtraction,
+    action: ShellMenuAction,
 ) -> io::Result<()> {
     let command = format!(
         "[ \"$#\" -gt 0 ] || exit 0\nexec /usr/bin/open -n -a '{}' --args {} \"$@\"",
@@ -125,7 +159,7 @@ fn write_workflow(
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
-    let template = include_str!("../../packaging/QuickAction.wflow");
+    let template = include_str!("QuickAction.wflow");
     let document = match location {
         ShellMenuLocation::QuickActions => template.to_owned(),
         ShellMenuLocation::Services => template.replace(
@@ -147,22 +181,25 @@ fn write_workflow(
 fn update_workflow(
     services: &Path,
     location: ShellMenuLocation,
-    action: ShellExtraction,
+    action: ShellMenuAction,
     bundle: Option<&str>,
 ) -> io::Result<()> {
-    let path = workflow_path(services, location, action);
+    let mut owned = owned_workflow_paths(services, location, action);
     let Some(bundle) = bundle else {
-        if owns_workflow(&path, location, action) {
+        for path in owned {
             fs::remove_dir_all(path)?;
         }
         return Ok(());
     };
+    if owned.next().is_some() {
+        return Ok(());
+    }
+    let path = workflow_path(services, location, action);
     match path.symlink_metadata() {
-        Ok(_) if owns_workflow(&path, location, action) => return Ok(()),
         Ok(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!("{} 已被占用", workflow_name(location, action)),
+                format!("{} 已被占用", workflow_name(location, action.label())),
             ));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -244,11 +281,11 @@ impl FinderPresentation {
     }
 }
 
-pub(super) async fn set_context_menu(
+pub async fn set_context_menu<F: Future<Output = ()>>(
     location: ShellMenuLocation,
-    action: ShellExtraction,
+    action: ShellMenuAction,
     enabled: bool,
-    executor: &BackgroundExecutor,
+    sleep: impl Fn(Duration) -> F,
 ) -> Result<(), String> {
     let home = dirs::home_dir().ok_or_else(|| "无法读取用户主目录。".to_string())?;
     let bundle = if enabled {
@@ -267,29 +304,36 @@ pub(super) async fn set_context_menu(
         })
         .transpose()?;
     let services = home.join("Library/Services");
-    let workflow = workflow_path(&services, location, action);
-    let owned = owns_workflow(&workflow, location, action);
+    let owned_paths: Vec<_> = owned_workflow_paths(&services, location, action).collect();
     let presentation = match location {
         ShellMenuLocation::QuickActions if enabled => Some(FinderPresentation::load()?),
-        ShellMenuLocation::QuickActions if owned => FinderPresentation::load().ok(),
+        ShellMenuLocation::QuickActions if !owned_paths.is_empty() => {
+            FinderPresentation::load().ok()
+        }
         _ => None,
     };
-    let entry_to_reset = if !enabled {
-        presentation
-            .as_ref()
-            .and_then(|presentation| presentation.entry(&workflow))
-    } else {
-        None
+    let entries_to_reset: Vec<_> = match &presentation {
+        Some(presentation) if !enabled => owned_paths
+            .iter()
+            .filter_map(|path| presentation.entry(path))
+            .collect(),
+        _ => Vec::new(),
     };
 
     update_workflow(&services, location, action, bundle)
         .map_err(|error| format!("更新 Finder 菜单失败：{error}"))?;
-    if let (Some(presentation), Some(entry)) = (&presentation, entry_to_reset) {
-        let entries = NSArray::from_slice(&[&*entry]);
+    if let Some(presentation) = &presentation
+        && !entries_to_reset.is_empty()
+    {
+        let entries = NSArray::from_retained_slice(&entries_to_reset);
         unsafe { (presentation.reset)(&entries) };
     }
     NSUpdateDynamicServices();
     if enabled && let Some(presentation) = presentation {
+        let workflow = owned_paths
+            .first()
+            .cloned()
+            .unwrap_or_else(|| workflow_path(&services, location, action));
         let deadline = Instant::now() + Duration::from_secs(3);
         let result = loop {
             if let Some(entry) = presentation.entry(&workflow) {
@@ -298,10 +342,10 @@ pub(super) async fn set_context_menu(
             if Instant::now() >= deadline {
                 break Err("Finder 尚未识别新安装的快速操作。".to_string());
             }
-            executor.timer(Duration::from_millis(100)).await;
+            sleep(Duration::from_millis(100)).await;
         };
         if let Err(error) = result {
-            if !owned {
+            if owned_paths.is_empty() {
                 update_workflow(&services, location, action, None)
                     .map_err(|cleanup| format!("{error} 移除快速操作失败：{cleanup}"))?;
                 NSUpdateDynamicServices();
@@ -314,24 +358,27 @@ pub(super) async fn set_context_menu(
 
 #[test]
 fn finder_menu_toggles_are_independent_and_preserve_existing_workflows() {
-    use ShellExtraction::{Here, InFolder};
     use ShellMenuLocation::{QuickActions, Services};
+    use zipbox_platform::ShellExtraction;
+
+    let here = ShellMenuAction::Extract(ShellExtraction::Here);
+    let in_folder = ShellMenuAction::Extract(ShellExtraction::InFolder);
 
     let temporary = tempfile::tempdir().unwrap();
     let services = temporary.path().join("Services");
-    update_workflow(&services, QuickActions, Here, None).unwrap();
+    update_workflow(&services, QuickActions, here, None).unwrap();
     assert!(!services.exists());
-    let unowned = workflow_path(&services, QuickActions, InFolder);
+    let unowned = workflow_path(&services, QuickActions, in_folder);
     fs::create_dir_all(&unowned).unwrap();
     fs::write(unowned.join("sentinel"), b"existing workflow").unwrap();
     let bundle = "/Applications/ZipBox's & Tests.app";
     assert_eq!(
-        update_workflow(&services, QuickActions, InFolder, Some(bundle))
+        update_workflow(&services, QuickActions, in_folder, Some(bundle))
             .unwrap_err()
             .kind(),
         io::ErrorKind::AlreadyExists
     );
-    update_workflow(&services, QuickActions, InFolder, None).unwrap();
+    update_workflow(&services, QuickActions, in_folder, None).unwrap();
     assert_eq!(
         fs::read(unowned.join("sentinel")).unwrap(),
         b"existing workflow"
@@ -344,30 +391,73 @@ fn finder_menu_toggles_are_independent_and_preserve_existing_workflows() {
         "com.zipbox.app:--extract-here",
     )
     .unwrap();
-    let quick = workflow_path(&services, QuickActions, Here);
-    update_workflow(&services, QuickActions, Here, Some(bundle)).unwrap();
-    assert!(owns_workflow(&quick, QuickActions, Here));
-    assert!(owns_workflow(&legacy, Services, Here));
+    let quick = workflow_path(&services, QuickActions, here);
+    update_workflow(&services, QuickActions, here, Some(bundle)).unwrap();
+    assert!(owns_workflow(&quick, QuickActions, here));
+    assert!(owns_workflow(&legacy, Services, here));
     let info = fs::read_to_string(quick.join("Contents/Info.plist")).unwrap();
     assert!(info.contains("NSActionTemplate"));
     let document = fs::read_to_string(quick.join("Contents/document.wflow")).unwrap();
     assert!(document.contains("<key>presentationMode</key><integer>4</integer>"));
-    assert!(document.contains(Here.flag()));
+    assert!(document.contains(here.flag()));
     assert!(document.contains("'\"'\"'s &amp; Tests.app'"));
-    update_workflow(&services, Services, Here, None).unwrap();
+    update_workflow(&services, Services, here, None).unwrap();
     assert!(!legacy.exists());
     assert!(quick.exists());
-    update_workflow(&services, Services, InFolder, Some(bundle)).unwrap();
-    let folder_service = workflow_path(&services, Services, InFolder);
+    update_workflow(&services, Services, in_folder, Some(bundle)).unwrap();
+    let folder_service = workflow_path(&services, Services, in_folder);
     let info = fs::read_to_string(folder_service.join("Contents/Info.plist")).unwrap();
     assert!(!info.contains("NSIconName"));
-    update_workflow(&services, QuickActions, Here, None).unwrap();
+    update_workflow(&services, QuickActions, here, None).unwrap();
     assert!(!quick.exists());
     assert!(folder_service.exists());
     assert_eq!(
         fs::read(unowned.join("sentinel")).unwrap(),
         b"existing workflow"
     );
+    use ShellMenuAction::{Compress, Compress7z, CompressZip};
+    for location in [QuickActions, Services] {
+        let old_label = workflow_name(location, "压缩为 ZIP…");
+        let legacy_compress = services.join(format!("{old_label}.workflow"));
+        write_workflow(&legacy_compress, bundle, location, Compress).unwrap();
+        let custom = workflow_path(&services, location, Compress);
+        assert_eq!(
+            owned_workflow_paths(&services, location, Compress).next(),
+            Some(legacy_compress.clone())
+        );
+        update_workflow(&services, location, Compress, Some(bundle)).unwrap();
+        assert!(!custom.exists());
+        update_workflow(&services, location, Compress, None).unwrap();
+        assert!(!legacy_compress.exists());
+
+        fs::create_dir(&legacy_compress).unwrap();
+        for action in [CompressZip, Compress7z, Compress] {
+            let path = workflow_path(&services, location, action);
+            assert!(!path.exists());
+            update_workflow(&services, location, action, Some(bundle)).unwrap();
+            let info = fs::read_to_string(path.join("Contents/Info.plist")).unwrap();
+            assert!(info.contains("<string>public.item</string>"));
+            assert!(info.contains(action.label()));
+            assert!(!info.contains("public.zip-archive"));
+            let document = fs::read_to_string(path.join("Contents/document.wflow")).unwrap();
+            assert!(document.contains(&format!("--args {} \"$@\"", action.flag())));
+        }
+        for action in [CompressZip, Compress7z, Compress] {
+            assert!(
+                owned_workflow_paths(&services, location, action)
+                    .next()
+                    .is_some()
+            );
+            update_workflow(&services, location, action, None).unwrap();
+            assert!(
+                owned_workflow_paths(&services, location, action)
+                    .next()
+                    .is_none()
+            );
+        }
+        assert!(legacy_compress.exists());
+        assert!(folder_service.exists());
+    }
 }
 
 fn canonical(path: PathBuf) -> PathBuf {
@@ -403,14 +493,14 @@ fn with_content_type<T>(extension: &str, f: impl FnOnce(&UTType) -> T) -> Option
     declared.as_deref().or(resolved.as_deref()).map(f)
 }
 
-pub(super) fn is_registered() -> bool {
+pub fn is_registered() -> bool {
     bundle_path().is_ok()
         && EXTENSIONS
             .iter()
             .any(|extension| with_content_type(extension, bundle_handles).unwrap_or(false))
 }
 
-pub(super) fn register() -> Result<(), String> {
+pub fn register() -> Result<(), String> {
     let bundle = bundle_path()?;
     let url = CFURL::from_path(bundle, true).ok_or_else(|| "无法读取应用程序路径".to_string())?;
     let status = unsafe { LSRegisterURL(url.as_concrete_TypeRef(), 1) };
@@ -421,7 +511,7 @@ pub(super) fn register() -> Result<(), String> {
     }
 }
 
-pub(super) fn format_status(extension: &'static str) -> FormatAssociation {
+pub fn format_status(extension: &'static str) -> FormatAssociation {
     let handler = with_content_type(extension, |content_type| {
         NSWorkspace::sharedWorkspace()
             .URLForApplicationToOpenContentType(content_type)
@@ -443,10 +533,9 @@ pub(super) fn format_status(extension: &'static str) -> FormatAssociation {
     }
 }
 
-pub(super) fn request_default(
+pub fn request_default(
     extension: &'static str,
-    _window: &Window,
-) -> Result<impl std::future::Future<Output = Result<bool, String>> + use<>, String> {
+) -> Result<impl Future<Output = Result<bool, String>>, String> {
     let bundle = bundle_path()?;
     let path = bundle
         .to_str()
@@ -481,59 +570,47 @@ pub(super) fn request_default(
     })
 }
 
-pub(super) fn show_archive_window_animated(window: &mut Window, cx: &mut App) {
-    use objc2_app_kit::{
-        NSAnimatablePropertyContainer, NSAnimationContext, NSView, NSWindowAnimationBehavior,
-        NSWorkspace,
-    };
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+pub struct ArchiveWindow(Retained<NSWindow>);
 
-    let native_window = HasWindowHandle::window_handle(window)
-        .ok()
-        .and_then(|handle| {
-            let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-                return None;
-            };
-            // SAFETY: The AppKit handle refers to a live NSView on the main thread.
-            let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-            view.setNeedsDisplay(true);
-            view.window()
-        });
-    let Some(native_window) = native_window else {
-        window.activate_window();
-        return;
-    };
-    let animate = !cx.reduce_motion()
-        && !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
-    let handle = Window::window_handle(window);
-    cx.spawn(async move |cx| {
-        if handle.update(cx, |_, _, _| ()).is_err() {
-            return;
-        }
-        let frame = native_window.frame();
-        let behavior = native_window.animationBehavior();
-        native_window.setAnimationBehavior(NSWindowAnimationBehavior::None);
+impl ArchiveWindow {
+    pub fn from_handle(handle: WindowHandle<'_>) -> Option<Self> {
+        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+            return None;
+        };
+        let _main_thread = MainThreadMarker::new()?;
+        // SAFETY: The borrowed AppKit handle refers to a live NSView on the main thread.
+        let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+        view.setNeedsDisplay(true);
+        view.window().map(Self)
+    }
+
+    pub fn show(self, animate: bool) {
+        let window = self.0;
+        let animate =
+            animate && !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        let frame = window.frame();
+        let behavior = window.animationBehavior();
+        window.setAnimationBehavior(NSWindowAnimationBehavior::None);
         if animate {
             let mut origin = frame.origin;
             origin.y -= 10.0;
-            native_window.setFrameOrigin(origin);
-            native_window.setAlphaValue(0.0);
+            window.setFrameOrigin(origin);
+            window.setAlphaValue(0.0);
         }
-        native_window.makeKeyAndOrderFront(None);
-        native_window.setAnimationBehavior(behavior);
+        window.makeKeyAndOrderFront(None);
+        window.setAnimationBehavior(behavior);
         if animate {
             NSAnimationContext::beginGrouping();
             NSAnimationContext::currentContext().setDuration(0.24);
-            let animator = native_window.animator();
+            let animator = window.animator();
             animator.setFrame_display(frame, true);
             animator.setAlphaValue(1.0);
             NSAnimationContext::endGrouping();
         }
-    })
-    .detach();
+    }
 }
 
-pub(super) fn reveal_in_file_manager(path: &Path) {
+pub fn reveal_in_file_manager(path: &Path) {
     let _ = std::process::Command::new("open")
         .arg("-R")
         .arg(path)

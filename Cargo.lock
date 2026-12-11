@@ -3176,8 +3176,6 @@ dependencies = [
 [[package]]
 name = "gpui-pre-windows"
 version = "0.3.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04e1ede9f667cf0963cd268c308f547e66a23b66f756ef55bf638c097b516504"
 dependencies = [
  "accesskit 0.25.2",
  "accesskit_windows 0.35.3",
@@ -9262,26 +9260,20 @@ dependencies = [
 name = "zipbox"
 version = "0.1.0"
 dependencies = [
- "block2 0.6.2",
  "chrono",
- "core-foundation 0.10.1",
  "dirs 6.0.0",
- "futures-channel",
  "gpui-kit",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "objc2-uniform-type-identifiers",
  "open",
  "raw-window-handle",
  "serde",
  "serde_json",
  "tempfile",
  "url",
- "windows-sys 0.61.2",
- "winreg",
  "winresource",
  "zipbox-engine",
+ "zipbox-platform",
+ "zipbox-platform-macos",
+ "zipbox-platform-windows",
 ]
 
 [[package]]
@@ -9307,6 +9299,40 @@ dependencies = [
  "xz2",
  "zip",
  "zstd 0.13.6",
+]
+
+[[package]]
+name = "zipbox-platform"
+version = "0.1.0"
+
+[[package]]
+name = "zipbox-platform-macos"
+version = "0.1.0"
+dependencies = [
+ "block2 0.6.2",
+ "core-foundation 0.10.1",
+ "dirs 6.0.0",
+ "futures-channel",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "objc2-uniform-type-identifiers",
+ "raw-window-handle",
+ "tempfile",
+ "zipbox-platform",
+]
+
+[[package]]
+name = "zipbox-platform-windows"
+version = "0.1.0"
+dependencies = [
+ "open",
+ "tempfile",
+ "windows 0.61.3",
+ "windows-core 0.61.2",
+ "windows-sys 0.61.2",
+ "winreg",
+ "zipbox-platform",
 ]
 
 [[package]]

@@ -17,7 +17,9 @@ use zipbox_engine::{
     PreviewPayload, ProgressUpdate, ZipEdits,
 };
 
-use crate::platform::{self, AssociationState, ShellExtraction, ShellMenuLocation, ShellMenuState};
+use crate::platform::{
+    self, AssociationState, ShellExtraction, ShellMenuAction, ShellMenuLocation, ShellMenuState,
+};
 use crate::settings::{AppearanceMode, Settings};
 use crate::theme::{self, Palette};
 use crate::util::*;
@@ -397,6 +399,16 @@ pub(crate) struct HoverPreview {
     pub generation: u64,
 }
 
+pub(crate) struct SidebarPreview {
+    pub tab_id: u64,
+    pub row: RowData,
+    pub payload: Option<PreviewPayload>,
+    pub loading: bool,
+    pub password_needed: bool,
+    pub error: Option<String>,
+    pub generation: u64,
+}
+
 pub(crate) struct QuickLookState {
     pub tab_id: u64,
     pub archive: Arc<OpenedArchive>,
@@ -535,7 +547,6 @@ pub(crate) enum Modal {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MenuKind {
     Row,
-    More,
     Sort,
     Breadcrumbs,
 }
@@ -548,12 +559,31 @@ pub(crate) struct MenuState {
     pub return_focus: Option<FocusHandle>,
 }
 
+pub(crate) struct CompressionWindowState {
+    pub(crate) sources: Vec<PathBuf>,
+    pub(crate) draft: Option<CompressionDraft>,
+    pub(crate) output: Option<engine::CreateResult>,
+    pub(crate) error: Option<String>,
+}
+
+pub(crate) struct CompressionDraft {
+    pub(crate) name: Entity<InputState>,
+    pub(crate) password: Entity<InputState>,
+    pub(crate) volume_mib: Entity<InputState>,
+    pub(crate) folder: PathBuf,
+    pub(crate) format: engine::CreateFormat,
+    pub(crate) level: engine::CompressionLevel,
+    pub(crate) choosing_folder: bool,
+    pub(crate) error: Option<String>,
+}
+
 pub(crate) struct ZipBoxApp {
     pub(crate) tabs: Vec<TabState>,
     pub(crate) active: Option<usize>,
     pub(crate) settings: Settings,
     pub(crate) archive_window: Option<ArchiveWindowState>,
     pub(crate) configuration: Option<ConfigurationPage>,
+    pub(crate) compression: Option<CompressionWindowState>,
     pub(crate) shell_menu_busy: bool,
     pub(crate) palette: Palette,
     pub(crate) system_dark: bool,
@@ -584,6 +614,9 @@ pub(crate) struct ZipBoxApp {
     pub(crate) open_queue: VecDeque<PathBuf>,
     pub(crate) hover: Option<HoverPreview>,
     hover_task: Option<Task<()>>,
+    pub(crate) preview_sidebar_open: bool,
+    pub(crate) sidebar_preview: Option<SidebarPreview>,
+    sidebar_task: Option<Task<()>>,
     pub(crate) quicklook: Option<QuickLookState>,
     quicklook_task: Option<Task<()>>,
     pub(crate) cache_dir: Arc<tempfile::TempDir>,
@@ -594,6 +627,7 @@ impl ZipBoxApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         platform::initialize_window(window);
         let settings = Settings::load();
+        let preview_sidebar_open = settings.preview_sidebar;
         let system_dark = is_dark_appearance(window.appearance());
         let palette = Palette::new(settings.appearance.resolve_dark(system_dark));
         let list_focus = cx.focus_handle().tab_stop(true);
@@ -641,6 +675,7 @@ impl ZipBoxApp {
             settings,
             archive_window: None,
             configuration: None,
+            compression: None,
             shell_menu_busy: false,
             palette,
             system_dark,
@@ -671,6 +706,9 @@ impl ZipBoxApp {
             open_queue: VecDeque::new(),
             hover: None,
             hover_task: None,
+            preview_sidebar_open,
+            sidebar_preview: None,
+            sidebar_task: None,
             quicklook: None,
             quicklook_task: None,
             cache_dir,
@@ -698,6 +736,35 @@ impl ZipBoxApp {
             cx.notify();
         })
         .detach();
+        app
+    }
+
+    pub(crate) fn new_compression_window(
+        sources: Vec<PathBuf>,
+        custom: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut app = Self::new(window, cx);
+        let draft = custom.then(|| {
+            let (folder, name) = compression_target(&sources);
+            CompressionDraft {
+                name: new_input(cx, window, "压缩包名称", &name, false),
+                password: new_input(cx, window, "不加密时留空", "", true),
+                volume_mib: new_input(cx, window, "不分卷时留空", "", false),
+                folder,
+                format: engine::CreateFormat::Zip,
+                level: engine::CompressionLevel::Normal,
+                choosing_folder: false,
+                error: None,
+            }
+        });
+        app.compression = Some(CompressionWindowState {
+            sources,
+            draft,
+            output: None,
+            error: None,
+        });
         app
     }
 
@@ -1027,6 +1094,14 @@ impl ZipBoxApp {
             self.hover = None;
             self.hover_task = None;
         }
+        cx.notify();
+    }
+
+    pub(crate) fn set_preview_sidebar_default(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings = Settings::load();
+        self.settings.preview_sidebar = enabled;
+        self.settings.save();
+        cx.set_global(self.settings.clone());
         cx.notify();
     }
 
@@ -1555,6 +1630,115 @@ impl ZipBoxApp {
             });
         });
         self.hover_task = Some(task);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_preview_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.preview_sidebar_open = !self.preview_sidebar_open;
+        if !self.preview_sidebar_open {
+            self.sidebar_preview = None;
+            self.sidebar_task = None;
+        }
+        cx.notify();
+    }
+
+    /// Keeps the right preview pane in sync with the single selected row.
+    /// Runs on every render; reloads only when the target row changes.
+    pub(crate) fn sync_sidebar_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.preview_sidebar_open || self.archive_window.is_none() {
+            return;
+        }
+        let Some(tab) = self.active_tab() else {
+            if self.sidebar_preview.take().is_some() {
+                self.sidebar_task = None;
+                cx.notify();
+            }
+            return;
+        };
+        let tab_id = tab.id;
+        let desired = {
+            let mut selection = tab.selection.iter();
+            match (selection.next(), selection.next()) {
+                (Some(path), None) => tab.visible.iter().find(|row| &row.path == path).cloned(),
+                _ => None,
+            }
+        };
+        if let (Some(preview), Some(row)) = (self.sidebar_preview.as_ref(), desired.as_ref()) {
+            if preview.tab_id == tab_id && preview.row.path == row.path {
+                return;
+            }
+        }
+        let Some(row) = desired else {
+            if self.sidebar_preview.take().is_some() {
+                self.sidebar_task = None;
+                cx.notify();
+            }
+            return;
+        };
+        let level = tab.level();
+        let Some(entry) = level.archive.entry_by_path(&row.path).cloned() else {
+            return;
+        };
+        let archive = level.archive.clone();
+        let password = level.password.clone();
+        let password_needed = row.encrypted && password.is_none();
+        let generation = self
+            .sidebar_preview
+            .as_ref()
+            .map(|preview| preview.generation + 1)
+            .unwrap_or(1);
+        self.sidebar_preview = Some(SidebarPreview {
+            tab_id,
+            row: row.clone(),
+            payload: None,
+            loading: !row.is_dir && !password_needed,
+            password_needed: !row.is_dir && password_needed,
+            error: None,
+            generation,
+        });
+        self.sidebar_task = None;
+        if row.is_dir || password_needed {
+            cx.notify();
+            return;
+        }
+        let preview_path = row.path.clone();
+        let cache_dir = self.cache_dir.path().join("preview");
+        let task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(140))
+                .await;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    engine::preview_entry(
+                        &archive,
+                        &entry,
+                        &cache_dir,
+                        password.as_deref(),
+                        256 * 1024,
+                    )
+                })
+                .await;
+            let _ = cx.update(|_, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    let Some(preview) = this.sidebar_preview.as_mut().filter(|preview| {
+                        preview.generation == generation && preview.row.path == preview_path
+                    }) else {
+                        return;
+                    };
+                    preview.loading = false;
+                    match result {
+                        Ok(payload) => preview.payload = Some(payload),
+                        Err(EngineError::PasswordRequired | EngineError::WrongPassword) => {
+                            preview.password_needed = true;
+                        }
+                        Err(error) => preview.error = Some(error.to_string()),
+                    }
+                    cx.notify();
+                });
+            });
+        });
+        self.sidebar_task = Some(task);
         cx.notify();
     }
 
@@ -2460,7 +2644,79 @@ pub(crate) fn new_input(
     entity
 }
 
+fn compression_target(sources: &[PathBuf]) -> (PathBuf, String) {
+    let source = &sources[0];
+    let parent = source
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = if sources.len() == 1 {
+        let name = if source.is_dir() {
+            source.file_name()
+        } else {
+            source.file_stem()
+        };
+        name.map(|name| name.to_string_lossy().into_owned())
+    } else {
+        parent
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    };
+    (
+        parent.to_path_buf(),
+        name.unwrap_or_else(|| "归档".to_string()),
+    )
+}
+
+fn compression_filename(name: &str, format: engine::CreateFormat) -> Result<String, &'static str> {
+    if name.is_empty()
+        || name.ends_with('.')
+        || name
+            .chars()
+            .any(|c| c.is_control() || "/\\:*?\"<>|".contains(c))
+    {
+        return Err("请输入有效的压缩包名称");
+    }
+    let extension = format.extension();
+    if name
+        .to_ascii_lowercase()
+        .ends_with(&format!(".{extension}"))
+    {
+        Ok(name.to_string())
+    } else {
+        Ok(format!("{name}.{extension}"))
+    }
+}
+
+fn compression_options(
+    sources: Vec<PathBuf>,
+    dest: PathBuf,
+    format: engine::CreateFormat,
+) -> engine::CreateOptions {
+    engine::CreateOptions {
+        sources,
+        dest,
+        format,
+        level: engine::CompressionLevel::Normal,
+        zip_method: engine::ZipMethod::Deflate,
+        password: None,
+        split_bytes: None,
+        include_hidden: true,
+        exclude_junk: false,
+    }
+}
+
 impl EventEmitter<()> for ZipBoxApp {}
+
+impl Drop for ZipBoxApp {
+    fn drop(&mut self) {
+        if self.compression.is_some()
+            && let Some(job) = &self.job
+        {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
 
 impl Render for DragGhost {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3119,6 +3375,182 @@ impl ZipBoxApp {
         .detach();
     }
 
+    pub(crate) fn choose_compression_destination(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = self
+            .compression
+            .as_mut()
+            .and_then(|state| state.draft.as_mut())
+        else {
+            return;
+        };
+        if draft.choosing_folder {
+            return;
+        }
+        draft.choosing_folder = true;
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择压缩包存储位置".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.await;
+            let _ = cx.update(|_, app| {
+                let _ = this.update(app, |this, cx| {
+                    if let Some(draft) = this
+                        .compression
+                        .as_mut()
+                        .and_then(|state| state.draft.as_mut())
+                    {
+                        draft.choosing_folder = false;
+                        match result {
+                            Ok(Ok(Some(paths))) => {
+                                if let Some(folder) = paths.into_iter().next() {
+                                    draft.folder = folder;
+                                    draft.error = None;
+                                }
+                            }
+                            Ok(Err(error)) => draft.error = Some(error.to_string()),
+                            _ => {}
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn submit_compression(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(state) = &mut self.compression else {
+            return;
+        };
+        let Some(draft) = &mut state.draft else {
+            return;
+        };
+        if draft.choosing_folder || self.job.is_some() || state.output.is_some() {
+            return;
+        }
+        let name = draft.name.read(cx).value();
+        let options = (|| -> Result<engine::CreateOptions, &'static str> {
+            let dest = draft
+                .folder
+                .join(compression_filename(name.trim(), draft.format)?);
+            let mut options = compression_options(state.sources.clone(), dest, draft.format);
+            options.level = draft.level;
+            if draft.format.supports_password() {
+                let password = draft.password.read(cx).value();
+                options.password = (!password.is_empty()).then(|| password.to_string());
+            }
+            if draft.format.supports_split() {
+                let volume = draft.volume_mib.read(cx).value();
+                options.split_bytes = match volume.trim() {
+                    "" => None,
+                    value => Some(
+                        value
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|n| *n > 0)
+                            .and_then(|n| n.checked_mul(1024 * 1024))
+                            .ok_or("分卷大小请输入有效的正整数，单位为 MiB")?,
+                    ),
+                };
+            }
+            Ok(options)
+        })();
+        match options {
+            Ok(options) => {
+                draft.error = None;
+                self.start_compression(options, window, cx);
+            }
+            Err(error) => {
+                draft.error = Some(error.into());
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn start_quick_compression(
+        &mut self,
+        format: engine::CreateFormat,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = &self.compression else {
+            return;
+        };
+        let (folder, name) = compression_target(&state.sources);
+        let extension = format.extension();
+        let mut dest = folder.join(format!("{name}.{extension}"));
+        for index in 2.. {
+            if matches!(dest.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+            {
+                break;
+            }
+            if dest.symlink_metadata().is_err() {
+                break;
+            }
+            dest = folder.join(format!("{name} ({index}).{extension}"));
+        }
+        self.start_compression(
+            compression_options(state.sources.clone(), dest, format),
+            window,
+            cx,
+        );
+    }
+
+    fn start_compression(
+        &mut self,
+        options: engine::CreateOptions,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = format!("正在压缩为 {}", options.format.label());
+        self.run_job(
+            window,
+            cx,
+            title,
+            move |progress, cancel| {
+                engine::create_archive_noclobber(
+                    &options,
+                    &mut |update| {
+                        if let Ok(mut slot) = progress.lock() {
+                            *slot = update;
+                        }
+                    },
+                    &cancel,
+                )
+            },
+            |this, result, _window, cx| {
+                let Some(state) = &mut this.compression else {
+                    return;
+                };
+                match result {
+                    Ok(result) => {
+                        state.output = Some(result);
+                        state.draft = None;
+                    }
+                    Err(error) => {
+                        if let Some(draft) = &mut state.draft {
+                            if !matches!(error, EngineError::Cancelled) {
+                                draft.error = Some(error.to_string());
+                            }
+                        } else {
+                            state.error = Some(error.to_string());
+                        }
+                        this.toast = None;
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
     pub(crate) fn open_associations(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.configuration, Some(ConfigurationPage::Associations(_))) {
             return;
@@ -3153,15 +3585,18 @@ impl ZipBoxApp {
 
     pub(crate) fn open_shell_menu(&mut self, cx: &mut Context<Self>) {
         if self.configuration.is_some() {
-            self.configuration = Some(ConfigurationPage::ShellMenu(ShellMenuState::load()));
+            let upgrade = platform::upgrade_context_menu();
+            let mut state = ShellMenuState::load();
+            state.error = upgrade.err();
+            self.configuration = Some(ConfigurationPage::ShellMenu(state));
             cx.notify();
         }
     }
 
-    pub(crate) fn set_shell_extraction(
+    pub(crate) fn set_shell_menu_action(
         &mut self,
         location: ShellMenuLocation,
-        action: ShellExtraction,
+        action: ShellMenuAction,
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
@@ -3350,15 +3785,6 @@ impl ZipBoxApp {
         }
         self.list_focus.focus(window, cx);
         self.present_menu(MenuKind::Row, pos, Some(row.path), window, cx);
-    }
-
-    pub fn open_more_menu(
-        &mut self,
-        pos: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.present_menu(MenuKind::More, pos, None, window, cx);
     }
 
     pub(crate) fn open_archive_sort_menu(

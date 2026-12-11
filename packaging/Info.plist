@@ -49,6 +49,7 @@
                 <string>bz2</string>
                 <string>xz</string>
                 <string>zst</string>
+                <string>001</string>
             </array>
             <key>LSItemContentTypes</key>
             <array>
@@ -61,6 +62,7 @@
                 <string>public.bzip2-archive</string>
                 <string>org.tukaani.xz-archive</string>
                 <string>com.zipbox.archive.zstd</string>
+                <string>com.zipbox.archive.split</string>
             </array>
         </dict>
     </array>
@@ -75,6 +77,16 @@
             <array><string>public.data</string><string>public.archive</string></array>
             <key>UTTypeTagSpecification</key>
             <dict><key>public.filename-extension</key><array><string>zst</string></array></dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.zipbox.archive.split</string>
+            <key>UTTypeDescription</key>
+            <string>Split Archive First Volume</string>
+            <key>UTTypeConformsTo</key>
+            <array><string>public.data</string><string>public.archive</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict><key>public.filename-extension</key><array><string>001</string></array></dict>
         </dict>
     </array>
     <key>LSMinimumSystemVersion</key>

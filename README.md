@@ -55,7 +55,7 @@ packaging/         macOS Info.plist
 
 ### 第三方组件
 
-- GPUI 栈（gpui-pre / gpui-component / gpui-kit）为 **Apache-2.0**，源自 [Zed Industries](https://github.com/zed-industries/zed) 与 [longbridge](https://github.com/longbridge/gpui-kit)。`vendor/` 中的 GPUI 0.3.16 核心、Metal 和 D3D11 源码包含 ZipBox 的背景模糊修改，并保留原始 Apache-2.0 许可证。分发二进制时请保留其随附的许可证与 NOTICE 文件。
+- GPUI 栈（gpui-pre / gpui-component / gpui-kit）为 **Apache-2.0**，源自 [Zed Industries](https://github.com/zed-industries/zed) 与 [longbridge](https://github.com/longbridge/gpui-kit)。`vendor/` 中的 GPUI 0.3.16 核心、Metal、D3D11 与 Windows 平台源码包含 ZipBox 的背景模糊、文件拖出等修改，并保留原始 Apache-2.0 许可证。分发二进制时请保留其随附的许可证与 NOTICE 文件。
 - `sevenz-rust2` 为 **Apache-2.0**，7z 格式的读写由它实现。
 - 其余依赖各自遵循其在 crates.io 声明的协议，完整清单可通过 `Cargo.lock` 查阅。
 

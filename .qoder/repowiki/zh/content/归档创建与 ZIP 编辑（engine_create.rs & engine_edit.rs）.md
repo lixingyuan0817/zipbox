@@ -36,12 +36,11 @@
 本说明以代码为依据，解释选择语义、写入流程、进度回调对接、约束条件以及用户可见的错误提示策略。
 
 **章节来源**
-- [src/engine/mod.rs:1-24](file://src/engine/mod.rs#L1-L24)
-- [src/engine/create.rs:1-823](file://src/engine/create.rs#L1-L823)
-- [src/engine/edit.rs:1-332](file://src/engine/edit.rs#L1-L332)
-- [src/engine/types.rs:1-307](file://src/engine/types.rs#L1-L307)
-- [src/app.rs:2680-2790](file://src/app.rs#L2680-L2790)
-- [src/app.rs:2985-3100](file://src/app.rs#L2985-L3100)
+- [src/engine/mod.rs:1-27](file://src/engine/mod.rs#L1-L27)
+- [src/engine/create.rs:1-828](file://src/engine/create.rs#L1-L828)
+- [src/engine/edit.rs:1-449](file://src/engine/edit.rs#L1-L449)
+- [src/engine/types.rs:1-313](file://src/engine/types.rs#L1-L313)
+- [src/app.rs:1-3489](file://src/app.rs#L1-L3489)
 
 ## 模块结构
 
@@ -70,20 +69,20 @@ graph TB
 ```
 
 **图示来源**
-- [src/engine/mod.rs:6-22](file://src/engine/mod.rs#L6-L22)
+- [src/engine/mod.rs:5-27](file://src/engine/mod.rs#L5-L27)
 - [src/engine/create.rs:8-14](file://src/engine/create.rs#L8-L14)
 - [src/engine/edit.rs:9-16](file://src/engine/edit.rs#L9-L16)
 
 `mod.rs` 是稳定的对外门面：
 
 - 创建相关：`CompressionLevel`、`CreateFormat`、`CreateOptions`、`CreateResult`、`ZipMethod`、`create_archive`。
-- 编辑相关：`ZipEdits`、`EditResult`、`save_zip_edits`。
+- 编辑相关：`EditResult`、`ZipEdits`、`replace_zip_entry`、`save_zip_edits`。
 - 类型相关：`ArchiveFormat`、`ArchiveEntry`、`EngineError`、`EngineResult`、`OpenedArchive`、`ProgressCallback`、`ProgressUpdate`、`normalize_entry_path`、`system_time_to_unix`。
 
 这意味着创建和编辑模块并不直接重复定义归档格式模型，而是复用 `types.rs` 中表示「当前打开的是哪种归档」的类型。
 
 **章节来源**
-- [src/engine/mod.rs:1-24](file://src/engine/mod.rs#L1-L24)
+- [src/engine/mod.rs:1-27](file://src/engine/mod.rs#L1-L27)
 
 ## 创建能力分析
 
@@ -156,17 +155,33 @@ graph TB
 **章节来源**
 - [src/engine/create.rs:118-138](file://src/engine/create.rs#L118-L138)
 
+### 创建入口：create_archive
+
+`create_archive(options, progress, cancel)` 是一次创建任务的顶层函数，其顺序如下：
+
+1. 校验 `sources` 非空；
+2. 如果目标不是 ZIP 或 7Z，则拒绝密码和分卷；
+3. 确保输出目录存在；
+4. 上报初始进度「正在分析文件…」；
+5. 调用 `collect_plan` 产出计划、未压缩总字节数和警告；
+6. 若计划为空，返回「没有可压缩的文件」；
+7. 使用临时文件执行对应的 `write_zip`、`write_7z` 或 `write_tar_gz`；
+8. 同步完成后按需切分成分卷，再持久化到目标路径。
+
+**章节来源**
+- [src/engine/create.rs:744-828](file://src/engine/create.rs#L744-L828)
+
 ### 条目计划：collect_plan
 
 创建前会先把所有源路径规整为 `PlannedEntry` 序列，再排序合并。计划阶段的关键行为包括：
 
 1. 跳过符号链接并记录警告。
-2. 防止源文件与输出路径相同。
+2. 防止源文件与绝对化后的输出路径相同。
 3. 对目录递归扫描并按文件名排序。
 4. 按配置跳过隐藏文件和垃圾文件。
 5. 通过 `normalize_entry_path` 清洗路径，遇到不安全路径时记录警告而非直接失败。
-6. 汇总未去重前的未压缩总字节数，供进度条使用。
-7. 对扫描过程使用计数器节流上报进度。
+6. 汇总去重后的未压缩总字节数，供进度条使用。
+7. 对扫描过程使用计数器节流上报进度（每 512 个条目一次）。
 
 ```mermaid
 flowchart TD
@@ -197,7 +212,7 @@ flowchart TD
 ```
 
 **图示来源**
-- [src/engine/create.rs:240-365](file://src/engine/create.rs#L240-L365)
+- [src/engine/create.rs:300-438](file://src/engine/create.rs#L300-L438)
 
 ### 进度与取消：Tracker 与 ProgressReader
 
@@ -231,10 +246,10 @@ stateDiagram-v2
 
 - 根据 `ZipMethod` 选择压缩方法。
 - 目录写入目录项，不计入文件大小。
-- 普通文件先写头部，再通过复制流逐块读取、上报进度。
+- 普通文件先写头部，再通过 `copy_stream` 逐块读取、上报进度。
 - 大文件会设置 large_file 标记。
 - 可选 AES 256 加密。
-- 最后调用完成接口。
+- 最后调用 `finish` 收尾。
 
 ```mermaid
 flowchart TD
@@ -293,7 +308,7 @@ flowchart TD
 `CreateResult` 面向界面展示，包含输出路径、文件数、目录数、未压缩总字节数、分卷数量和警告列表。界面据此决定显示单包统计还是多分卷统计。
 
 **章节来源**
-- [src/engine/create.rs:140-155](file://src/engine/create.rs#L140-L155)
+- [src/engine/create.rs:150-155](file://src/engine/create.rs#L150-L155)
 
 ## 编辑能力分析
 
@@ -370,7 +385,7 @@ sequenceDiagram
 ```
 
 **图示来源**
-- [src/engine/edit.rs:240-332](file://src/engine/edit.rs#L240-L332)
+- [src/engine/edit.rs:205-332](file://src/engine/edit.rs#L205-L332)
 
 关键行为说明：
 
@@ -386,6 +401,17 @@ sequenceDiagram
 **章节来源**
 - [src/engine/edit.rs:205-240](file://src/engine/edit.rs#L205-L240)
 - [src/engine/edit.rs:240-332](file://src/engine/edit.rs#L240-L332)
+
+### replace_zip_entry：同目录下的原位编辑能力
+
+除 `save_zip_edits` 外，`edit.rs` 还提供了 `replace_zip_entry(archive, entry, expected, replacement, progress, cancel)`，用于在同一物理文件中定位某个已知偏移和大小的条目并覆写其内容。
+
+前置校验包括：必须是 ZIP、不得加密、不得是分卷、不得只读、不能包含重名条目、不能有前导数据、目标条目必须是普通文件且大小与 `expected` 一致。通过后它会复制注释、逐项重建 ZIP、唯一确认位置、用 `temp.persist` 原子替换旧文件，并把物理路径继承自原档案。
+
+它属于「原地替换」语义，与 `save_zip_edits` 的「删除+重命名+追加」整体重写是互补关系，前者适合批量更新同一位置的元数据或缓存体，后者适合结构调整。
+
+**章节来源**
+- [src/engine/edit.rs:334-449](file://src/engine/edit.rs#L334-L449)
 
 ### 重命名与删除的执行语义
 
@@ -405,6 +431,10 @@ sequenceDiagram
 | 共享类型 | 提供方 | 使用方 | 用途 |
 |---|---|---|---|
 | `CompressionLevel` | `create.rs` | 创建流程本身 | 翻译跨算法压缩强度 |
+| `CreateFormat` | `create.rs` | `create_archive` | 决定走哪个写入后端 |
+| `CreateOptions` | `create.rs` | `create_archive` | 创建任务的全部输入 |
+| `CreateResult` | `create.rs` | `create_archive` | 创建完成结果 |
+| `ZipMethod` | `create.rs` | `write_zip` | ZIP 压缩方法 |
 | `ArchiveFormat` | `types.rs` | `edit.rs` | 判断是否可编辑 |
 | `ArchiveEntry` | `types.rs` | `edit.rs` | 根据已有打开档案判断目录、符号链接和文件 |
 | `ProgressUpdate` | `types.rs` | `create.rs`、`edit.rs` | 进度事件 |
@@ -515,67 +545,30 @@ classDiagram
 - [src/engine/edit.rs:19-35](file://src/engine/edit.rs#L19-L35)
 
 **章节来源**
-- [src/engine/mod.rs:6-22](file://src/engine/mod.rs#L6-L22)
+- [src/engine/mod.rs:6-27](file://src/engine/mod.rs#L6-L27)
 - [src/engine/types.rs:12-61](file://src/engine/types.rs#L12-L61)
 - [src/engine/types.rs:155-205](file://src/engine/types.rs#L155-L205)
 
 ## 应用程序调用路径
 
-`app.rs` 是调用引擎的具体场景层。
-
-### 新建压缩包
-
-应用层组装 `CreateOptions`，然后使用统一的作业运行器执行 `create_archive`。进度回调会更新进度槽，回调完成后根据结果：
-
-- 分卷多于一个时显示分卷数量和文件数。
-- 单包时显示文件数、目录数和未压缩总字节数。
-- 存在警告时追加提示条数。
-- 成功且开启自动打开时排队打开结果路径。
-- `EngineError::Cancelled` 静默忽略。
-- 其它错误显示「创建失败」。
-
-```mermaid
-sequenceDiagram
-    participant User as "用户"
-    participant Modal as "创建对话框"
-    participant App as "App"
-    participant Job as "作业运行器"
-    participant Engine as "create_archive"
-
-    User->>Modal: "选择格式、级别、方法和密码"
-    Modal->>App: "确认创建"
-    App->>Job: "启动创建任务"
-    Job->>Engine: "传递 CreateOptions"
-    Engine-->>Job: "持续上报 ProgressUpdate"
-    Job-->>App: "进度槽更新"
-    Engine-->>Job: "返回 CreateResult 或错误"
-    Job-->>App: "回调结果"
-    App->>User: "显示成功或错误提示"
-```
-
-**图示来源**
-- [src/app.rs:2680-2790](file://src/app.rs#L2680-L2790)
-- [src/engine/create.rs:118-155](file://src/engine/create.rs#L118-L155)
-
-**章节来源**
-- [src/app.rs:2680-2790](file://src/app.rs#L2680-L2790)
+`app.rs` 是调用引擎的具体场景层。当前版本中，编辑入口已经明确接入；创建入口的导出链也已就绪，可由上层业务组装 `CreateOptions` 调用。
 
 ### 编辑 ZIP
 
-编辑前先调用 `editable()`，检查三个条件：
+编辑前先调用 `tab.editable()`，检查三个条件：
 
 1. 栈中只有一个级别。
 2. 格式为 ZIP。
 3. 未加密且非分卷。
 
-不可编辑时立即显示警告，不进入写入流程。可编辑时才会调用 `save_zip_edits`，成功后重新打开归档、重建 Tab 状态，并将增删改数量反馈给用户。
+不可编辑时立即显示「此压缩包暂不支持编辑」，不进入写入流程。可编辑时才会运行作业并调用 `engine::save_zip_edits`，成功后重新打开归档、重建 Tab 状态，并将增删改数量反馈给用户。
 
 ```mermaid
 flowchart TD
     Start(["触发编辑"]) --> CheckEditable{"是否满足编辑条件"}
     CheckEditable -->|否| ShowWarning["提示暂不支持编辑"]
     CheckEditable -->|是| RunJob["运行编辑任务"]
-    RunJob --> Save["save_zip_edits"]
+    RunJob --> Save["engine::save_zip_edits"]
     Save --> Ok{"是否成功"}
     Ok -->|否| ShowError["提示保存失败"]
     Ok -->|是| Reopen["重新打开目标 ZIP"]
@@ -585,11 +578,32 @@ flowchart TD
 ```
 
 **图示来源**
-- [src/app.rs:2985-3100](file://src/app.rs#L2985-L3100)
+- [src/app.rs:2645-2775](file://src/app.rs#L2645-L2775)
+
+删除按钮还经过 `confirm_delete` 二次确认，统计出受影响条目数后通过 `ConfirmAction::DeleteEntries` 构造 `ZipEdits { removals, ..Default::default() }`，再交给 `start_edit_job`。这体现了 UI 层把确认对话框与 `ZipEdits` 构造分离的结构。
 
 **章节来源**
-- [src/app.rs:130-170](file://src/app.rs#L130-L170)
-- [src/app.rs:2985-3100](file://src/app.rs#L2985-L3100)
+- [src/app.rs:2645-2775](file://src/app.rs#L2645-L2775)
+- [src/app.rs:2780-2860](file://src/app.rs#L2780-L2860)
+
+### 新建压缩包
+
+新建流程尚未由 `app.rs` 的现有调用点直接组织，但 `CreateOptions`、`CreateFormat`、`CompressionLevel`、`ZipMethod` 与 `create_archive` 均已通过 `mod.rs` 公开，调用者应按以下约定组装：
+
+1. 把界面选择的文件和目录放入 `sources`，目标归档放入 `dest`。
+2. 根据输出后缀选择 `CreateFormat`。
+3. 根据用户选择选择 `CompressionLevel` 和 `ZipMethod`。
+4. 仅在 `CreateFormat::Zip` 或 `CreateFormat::SevenZ` 且用户填写了密码时设置 `password`。
+5. 仅在 ZIP / 7Z 场景下设置 `split_bytes`。
+6. 启动后台任务，将闭包传给 `engine::create_archive`，在回调中更新进度槽。
+7. 完成后根据 `CreateResult.part_count` 区分单包与分卷展示；遇到 `EngineError::Cancelled` 静默忽略，其它错误展示「创建失败」。
+
+这样可以把界面层与具体写入后端彻底解耦。
+
+**章节来源**
+- [src/engine/mod.rs:10-12](file://src/engine/mod.rs#L10-L12)
+- [src/engine/create.rs:118-155](file://src/engine/create.rs#L118-L155)
+- [src/engine/create.rs:744-828](file://src/engine/create.rs#L744-L828)
 
 ## 端到端调用示例
 
@@ -616,10 +630,10 @@ flowchart TD
 6. 完成后应用层显示文件数、目录数及总大小，如有警告则一并提示。
 
 **章节来源**
-- [src/app.rs:2680-2790](file://src/app.rs#L2680-L2790)
 - [src/engine/create.rs:118-155](file://src/engine/create.rs#L118-L155)
-- [src/engine/create.rs:240-365](file://src/engine/create.rs#L240-L365)
+- [src/engine/create.rs:300-438](file://src/engine/create.rs#L300-L438)
 - [src/engine/create.rs:470-545](file://src/engine/create.rs#L470-L545)
+- [src/engine/create.rs:744-828](file://src/engine/create.rs#L744-L828)
 
 ### 示例二：向 ZIP 追加文件并重命名、删除条目
 
@@ -637,7 +651,7 @@ flowchart TD
 **章节来源**
 - [src/engine/edit.rs:19-35](file://src/engine/edit.rs#L19-L35)
 - [src/engine/edit.rs:205-332](file://src/engine/edit.rs#L205-L332)
-- [src/app.rs:2985-3100](file://src/app.rs#L2985-L3100)
+- [src/app.rs:2645-2775](file://src/app.rs#L2645-L2775)
 
 ## 依赖关系分析
 
@@ -665,12 +679,12 @@ graph LR
 **图示来源**
 - [src/engine/create.rs:8-14](file://src/engine/create.rs#L8-L14)
 - [src/engine/edit.rs:9-16](file://src/engine/edit.rs#L9-L16)
-- [src/engine/mod.rs:6-22](file://src/engine/mod.rs#L6-L22)
+- [src/engine/mod.rs:5-27](file://src/engine/mod.rs#L5-L27)
 - [Cargo.toml:10-35](file://Cargo.toml#L10-L35)
 
 外部压缩库集中在 `Cargo.toml` 中声明：
 
-- `zip`：ZIP 读写的核心，启用了 AES 加密、bzip2、deflate、时间、zstd、lzma、xz。
+- `zip`：ZIP 读写的核心，启用了 AES 加密、bzip2、deflate、time、zstd、lzma、xz。
 - `sevenz-rust2`：7Z 读写，启用了压缩、AES 256、bzip2、zstd。
 - `tar`、`flate2`、`bzip2`、`xz2`、`zstd`：TAR 和多类流式压缩。
 - `tempfile`：创建安全临时文件。
@@ -687,19 +701,21 @@ graph LR
 | 项目 | 实现特征 | 影响 |
 |---|---|---|
 | 进度频率 | 约 40 毫秒阈值 | 降低 UI 回调压力，但大型任务仍能保持流畅更新时间 |
-| 读取缓冲 | ZIP 与 TAR.GZ 使用固定缓冲区复制 | 平衡内存与 IO 吞吐量 |
+| 读取缓冲 | ZIP、7Z 与 TAR.GZ 使用固定缓冲区复制 | 平衡内存与 IO 吞吐量 |
 | 条目去重 | 计划阶段使用名称集合 | 避免重复条目增加归档体积 |
 | 目录扫描节流 | 每扫描一定数量就上报一次进度 | 目录多时减少进度抖动 |
 | 路径规范化 | `normalize_entry_path` 在多个环节使用 | 降低无效条目，减少冗余路径带来的体积增长 |
 | ZIP 原始复制 | 重命名时尽量复用原始条目 | 降低额外解析开销 |
 | 临时文件原子替换 | 先在临时文件中写完后持久化 | 降低损坏风险，但编辑大 ZIP 时需要额外磁盘空间 |
 | 压缩级别映射 | 统一 `CompressionLevel` 转成各算法参数 | 让用户体验一致，但极端级别在不同算法下并不等价 |
+| 分卷切割 | 预分配 1 MB 缓冲并按目标块大小扇出 | 避免一次性读取整个中间产物 |
 
 值得注意的是，编辑 ZIP 时先写出整个新 ZIP 再替换原文件，这对大文件或慢磁盘会有明显时间成本。因此该流程不适合频繁对小批量内容进行反复原地修改。
 
 **章节来源**
 - [src/engine/create.rs:140-234](file://src/engine/create.rs#L140-L234)
 - [src/engine/create.rs:470-545](file://src/engine/create.rs#L470-L545)
+- [src/engine/create.rs:691-743](file://src/engine/create.rs#L691-L743)
 - [src/engine/edit.rs:240-332](file://src/engine/edit.rs#L240-L332)
 
 ## 常见问题与错误处理策略
@@ -708,9 +724,12 @@ graph LR
 
 当 `archive.encrypted` 为真时，`save_zip_edits` 直接返回错误。应用层收到错误后会显示「保存压缩包失败」，而不是尝试二次写入或自行解密。正确做法是提示用户先用支持的方式解密，或在能够解密的场景下重新打开并保存为未加密版本。
 
+`replace_zip_entry` 也会在遇到加密条目时返回「加密 ZIP 不支持原位编辑」，因此无论是整体重写还是原位替换，加密 ZIP 都需要先解锁。
+
 **章节来源**
-- [src/engine/edit.rs:235-250](file://src/engine/edit.rs#L235-L250)
-- [src/app.rs:3060-3095](file://src/app.rs#L3060-L3095)
+- [src/engine/edit.rs:205-240](file://src/engine/edit.rs#L205-L240)
+- [src/engine/edit.rs:400-420](file://src/engine/edit.rs#L400-L420)
+- [src/app.rs:2645-2775](file://src/app.rs#L2645-L2775)
 
 ### 非 ZIP 无法编辑
 
@@ -718,24 +737,24 @@ graph LR
 
 **章节来源**
 - [src/engine/edit.rs:235-242](file://src/engine/edit.rs#L235-L242)
-- [src/app.rs:130-170](file://src/app.rs#L130-L170)
+- [src/app.rs:2645-2775](file://src/app.rs#L2645-L2775)
 
 ### 分卷 ZIP 不可编辑
 
 Tab 的 `editable()` 还排除了分卷归档。原因是在编辑时必须有一个物理 ZIP 文件作为单一输入源，分卷 ZIP 不满足该条件。
 
 **章节来源**
-- [src/app.rs:155-170](file://src/app.rs#L155-L170)
+- [src/app.rs:130-170](file://src/app.rs#L130-L170)
 
 ### 创建过程中的取消
 
-`create_archive` 相关的计划收集、目录遍历、条目写入均检查取消标志。`ProgressReader` 在读取时检测到取消也会中断读取。应用层将 `EngineError::Cancelled` 视为用户主动取消，不做错误提示。
+`create_archive` 相关的计划收集、目录遍历、条目写入均检查取消标志。`ProgressReader` 和 `copy_stream` 在读取时检测到取消也会中断读取。应用层将 `EngineError::Cancelled` 视为用户主动取消，不做错误提示。
 
 **章节来源**
-- [src/engine/create.rs:240-365](file://src/engine/create.rs#L240-L365)
+- [src/engine/create.rs:300-438](file://src/engine/create.rs#L300-L438)
 - [src/engine/create.rs:201-234](file://src/engine/create.rs#L201-L234)
 - [src/engine/create.rs:470-625](file://src/engine/create.rs#L470-L625)
-- [src/app.rs:2750-2785](file://src/app.rs#L2750-L2785)
+- [src/engine/create.rs:691-743](file://src/engine/create.rs#L691-L743)
 
 ### 失败时的用户提示风格
 
@@ -747,17 +766,21 @@ Tab 的 `editable()` 还排除了分卷归档。原因是在编辑时必须有�
 | 编辑失败 | 「保存压缩包失败」加上引擎错误信息 |
 | 用户取消 | 不显示错误 |
 | 不可编辑 | 显示「此压缩包暂不支持编辑」 |
+| 非 ZIP 编辑 | 返回「只有 ZIP 压缩包支持编辑」 |
+| 加密 ZIP 编辑 | 返回「加密 ZIP 暂不支持直接编辑，请先解密」 |
+| 原位编辑 | 返回「此压缩包不支持原位编辑」 |
 
 **章节来源**
-- [src/app.rs:2750-2785](file://src/app.rs#L2750-L2785)
-- [src/app.rs:2990-3100](file://src/app.rs#L2990-L3100)
+- [src/engine/edit.rs:205-240](file://src/engine/edit.rs#L205-L240)
+- [src/engine/edit.rs:334-449](file://src/engine/edit.rs#L334-L449)
+- [src/app.rs:2645-2775](file://src/app.rs#L2645-L2775)
 
 ### 无法读取或扫描失败
 
 创建和编辑都会因文件不存在、权限不足、符号链接、路径非法等原因记录警告或返回错误。创建路径倾向于收集更多警告而不立即中断，以便用户在一次创建中看到全部问题；编辑路径则在某些无法恢复的错误处提前返回。
 
 **章节来源**
-- [src/engine/create.rs:240-365](file://src/engine/create.rs#L240-L365)
+- [src/engine/create.rs:300-438](file://src/engine/create.rs#L300-L438)
 - [src/engine/edit.rs:205-240](file://src/engine/edit.rs#L205-L240)
 
 ## 总结
@@ -771,8 +794,8 @@ Tab 的 `editable()` 还排除了分卷归档。原因是在编辑时必须有�
 
 关键差异在于：
 
-- 创建模块支持三种归档格式，并根据 `CreateFormat`、`ZipMethod`、`CompressionLevel` 选择不同的写入后端。
-- 编辑模块仅面向 ZIP，且明确拒绝加密和非分卷之外的受限场景，以保证只读-重写模式的完整性。
+- 创建模块支持三种归档格式，并根据 `CreateFormat`、`ZipMethod`、`CompressionLevel` 选择不同的写入后端；对 ZIP 还可选择 deflate、store 与 zstd，对 7Z 选择 lzma2 或无压缩。
+- 编辑模块仅面向 ZIP，且明确拒绝加密和非分卷之外的受限场景，以保证只读-重写模式的完整性；同时还提供 `replace_zip_entry` 做细粒度的原位替换。
 - 应用层负责把 UI 动作转换为 `CreateOptions` 和 `ZipEdits`，并统一处理成功、取消和失败的提示。
 
 对于使用者来说，最简单可靠的实践顺序是：
@@ -782,3 +805,4 @@ Tab 的 `editable()` 还排除了分卷归档。原因是在编辑时必须有�
 3. 如果需要修改已加密 ZIP，应先获得可编辑的未加密副本。
 4. 对大 ZIP 尽量避免多次重复编辑，必要时重新打包更可靠。
 5. 对失败和警告采用提示聚合，不要仅依赖最后一次错误信息。
+6. 对同一文件内的精确覆盖，优先考虑 `replace_zip_entry` 的原位路径，避免全量重建。

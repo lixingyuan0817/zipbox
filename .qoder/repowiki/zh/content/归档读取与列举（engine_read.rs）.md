@@ -4,6 +4,7 @@
 **本文档引用的文件**   
 - [read.rs](file://src/engine/read.rs)
 - [types.rs](file://src/engine/types.rs)
+- [associations.rs](file://src/associations.rs)
 - [Cargo.toml](file://Cargo.toml)
 </cite>
 
@@ -11,16 +12,17 @@
 
 1. [概述](#概述)
 2. [工程结构与关键依赖](#工程结构与关键依赖)
-3. [核心数据结构](#核心数据结构)
-4. [源准备：分卷自动拼接](#源准备分卷自动拼接)
-5. [格式派发：open_archive 的分发逻辑](#格式派发open_archive-的分发逻辑)
-6. [各格式底层 crate 与读取差异](#各格式底层-crate-与读取差异)
-7. [ZIP 名称解码与 GB18030 回退策略](#zip-名称解码与-gb18030-回退策略)
-8. [错误模型：thiserror 与 EngineError](#错误模型thiserror-与-engineerror)
-9. [新增一种归档格式的完整接入步骤](#新增一种归档格式的完整接入步骤)
-10. [性能注意事项与内存占用建议](#性能注意事项与内存占用建议)
-11. [常见问题排查](#常见问题排查)
-12. [总结](#总结)
+3. [归档扩展名常量（EXTENSIONS）与关联复用](#归档扩展名常量extensions与关联复用)
+4. [核心数据结构](#核心数据结构)
+5. [源准备：分卷自动拼接](#源准备分卷自动拼接)
+6. [格式派发：open_archive 的分发逻辑](#格式派发open_archive-的分发逻辑)
+7. [各格式底层 crate 与读取差异](#各格式底层-crate-与读取差异)
+8. [ZIP 名称解码与 GB18030 回退策略](#zip-名称解码与-gb18030-回退策略)
+9. [错误模型：thiserror 与 EngineError](#错误模型thiserror-与-engineerror)
+10. [新增一种归档格式的完整接入步骤](#新增一种归档格式的完整接入步骤)
+11. [性能注意事项与内存占用建议](#性能注意事项与内存占用建议)
+12. [常见问题排查](#常见问题排查)
+13. [总结](#总结)
 
 ## 概述
 
@@ -42,6 +44,10 @@
 | 公开入口 | `read.rs` | `prepare_source`、`open_archive` |
 | 内部列表结构 | `read.rs` | `ListedArchive` |
 | 各格式列举函数 | `read.rs` | `list_zip`、`list_7z`、`list_rar`、`list_iso`、`list_cab`、`list_xar`、`list_tar`、`list_single` |
+| TAR 流构造器 | `read.rs` | `open_tar_stream` |
+| ISO 节点收集器 | `read.rs` | `iso_nodes`、`iso_collect_dir` |
+| XAR 路径解码器 | `read.rs` | `decode_xar_path`、`decode_xar_component` |
+| ZIP 名称解码器 | `read.rs` | `decode_zip_name` |
 | 进度回调类型 | `types.rs` | `ProgressCallback`、`ProgressUpdate` |
 | 格式枚举与嗅探 | `types.rs` | `ArchiveFormat`、`sniff_format`、`from_name`、`from_path`、`detect_file` |
 | 错误类型 | `types.rs` | `EngineError`、`EngineResult` |
@@ -61,19 +67,77 @@ graph TB
     Types --> ThisError["thiserror"]
     Types --> Tempfile["tempfile"]
     Read --> EncodingRs["encoding_rs / chardetng"]
+    Assoc["associations.rs"] --> ExtConst["EXTENSIONS 常量"]
+    ExtConst --> Assoc["ShellExtraction::supports 验证"]
 ```
 
-**图表来源**   
-- [read.rs:1-25](file://src/engine/read.rs#L1-L25)
+**图表来源**       
+- [read.rs:1-20](file://src/engine/read.rs#L1-L20)
 - [types.rs:1-30](file://src/engine/types.rs#L1-L30)
-- [types.rs:243-306](file://src/engine/types.rs#L243-L306)
-- [Cargo.toml:1-45](file://Cargo.toml#L1-L45)
+- [associations.rs:1-3](file://src/associations.rs#L1-L3)
 
 **本节来源**
-- [read.rs:1-25](file://src/engine/read.rs#L1-L25)
+- [read.rs:1-20](file://src/engine/read.rs#L1-L20)
 - [types.rs:1-30](file://src/engine/types.rs#L1-L30)
-- [types.rs:243-306](file://src/engine/types.rs#L243-L306)
+- [associations.rs:1-3](file://src/associations.rs#L1-L3)
 - [Cargo.toml:1-45](file://Cargo.toml#L1-L45)
+
+## 归档扩展名常量（EXTENSIONS）与关联复用
+
+除引擎侧基于魔数与后缀的 `ArchiveFormat` 之外，`src/associations.rs` 还维护了一个面向 Shell 集成与右键菜单解包的扩展名白名单常量：
+
+```rust
+pub(crate) const EXTENSIONS: &[&str] =
+    &["zip", "7z", "rar", "tar", "tgz", "gz", "bz2", "xz", "zst"];
+```
+
+这个数组与 `engine/read.rs` 中的读取能力存在明确分工：
+
+- `archive_format.read.rs` 侧：负责“打开并列出”已存在的归档文件，通过 `ArchiveFormat::from_path` / `detect_file` 判定 ZIP、7Z、RAR、ISO、CAB、XAR、TAR 及 GZIP/BZIP2/XZ/ZSTD 单流格式；
+- `associations.rs` 侧：`ShellExtraction::supports(path)` 使用 `EXTENSIONS` 判断一个普通文件是否支持“Shell 一键解压”，匹配时对扩展名做 `eq_ignore_ascii_case` 不区分大小写比较。
+
+两者共同覆盖的归档后缀集合如下表所示：
+
+| 扩展名 | 在 `engine/read.rs` 中被识别 | 在 `extensions.rs` `EXTENSIONS` 中 | 用途 |
+|---|---|---|---|
+| `zip` | `ArchiveFormat::Zip`（含 jar/apk/epub/cbz/docx 等） | ✅ | 打开列举 + Shell 解压 |
+| `7z` | `ArchiveFormat::SevenZ` | ✅ | 打开列举 + Shell 解压 |
+| `rar` | `ArchiveFormat::Rar`（含 r00/r01/.part.rar） | ✅ | 打开列举 + Shell 解压 |
+| `tar` | `ArchiveFormat::Tar` | ✅ | 打开列举 + Shell 解压 |
+| `tgz` | `ArchiveFormat::TarGz` | ✅ | 打开列举 + Shell 解压 |
+| `gz` | `ArchiveFormat::Gzip` | ✅ | 打开列举 + Shell 解压 |
+| `bz2` | `ArchiveFormat::Bzip2` | ✅ | 打开列举 + Shell 解压 |
+| `xz` | `ArchiveFormat::Xz` | ✅ | 打开列举 + Shell 解压 |
+| `zst` | `ArchiveFormat::Zstd` | ✅ | 打开列举 + Shell 解压 |
+| `iso` | `ArchiveFormat::Iso` | ❌ | 仅打开列举 |
+| `cab` | `ArchiveFormat::Cab` | ❌ | 仅打开列举 |
+| `xar` / `pkg` | `ArchiveFormat::Xar` | ❌ | 仅打开列举 |
+| `jar`、`apk`、`epub`、`cbz`、`docx`、`xlsx`、`pptx`、`odt`、`ods`、`odp`、`pages`、`numbers`、`key` | `ArchiveFormat::Zip` | ❌ | 仅打开列举 |
+
+这意味着：**新增一种归档格式时，如果它既需要被引擎读取，也需要支持系统 Shell 的一键解包，就必须在两处同时注册**。`EXTENSIONS` 当前不包含 ISO、CAB、XAR 等格式，因为这些容器不适合直接交给系统 Shell 解包，也不适合以“单流压缩”语义进行快速解压。
+
+```mermaid
+flowchart LR
+    File["用户文件"] --> Supports{"ShellExtraction::supports"}
+    Supports -->|否| Rejected["拒绝 Shell 解包"]
+    Supports -->|是| Open["prepare_source + open_archive"]
+    Open --> FormatDetect{"ArchiveFormat::from_path<br/>or detect_file"}
+    FormatDetect -->|"无法识别"| Unsupported["返回 UnsupportedFormat"]
+    FormatDetect -->|"可识别"| Listed["list_* 列举条目"]
+    Listed --> UI["界面展示"]
+```
+
+**图表来源**       
+- [associations.rs:1-3](file://src/associations.rs#L1-L3)
+- [associations.rs:33-43](file://src/associations.rs#L33-L43)
+- [types.rs:96-127](file://src/engine/types.rs#L96-L127)
+- [read.rs:66-103](file://src/engine/read.rs#L66-L103)
+
+**本节来源**
+- [associations.rs:1-3](file://src/associations.rs#L1-L3)
+- [associations.rs:33-43](file://src/associations.rs#L33-L43)
+- [types.rs:96-127](file://src/engine/types.rs#L96-L127)
+- [read.rs:66-103](file://src/engine/read.rs#L66-L103)
 
 ## 核心数据结构
 
@@ -135,7 +199,7 @@ graph TB
 
 1. 获取文件名字符串；
 2. 如果小写后缀为 `.001`，则视为分卷起点；
-3. 从 `.` 之后剥离 `.001`，得到基础名；
+3. 从末尾剥离 `.001`，得到基础名；
 4. 按 `基础名.001`、`.002`、`.003` 的顺序搜索同目录文件；
 5. 只要不存在下一个序号就停止收集；
 6. 若未发现任何分卷，返回 `EngineError::message("找不到分卷文件")`；
@@ -143,6 +207,8 @@ graph TB
 8. 以基础名为目标文件依次 `std::io::copy` 合并所有片段；
 9. 调用 `sync_all` 后返回 `is_split = true` 的源；
 10. 非 `.001` 情况直接返回原路径，`is_split = false`。
+
+注意 `strip_volume_suffix` 也在 `detect_file` 中调用了同样的逻辑，即即使没有 `.001` 后缀，带 `.rNNN` 命名的 RAR 分卷也会被还原为基础名后再交由 `ArchiveFormat::from_name` 处理。
 
 ```mermaid
 flowchart TD
@@ -171,6 +237,7 @@ flowchart TD
 
 **本节来源**
 - [read.rs:27-64](file://src/engine/read.rs#L27-L64)
+- [types.rs:129-135](file://src/engine/types.rs#L129-L135)
 - [types.rs:200-232](file://src/engine/types.rs#L200-L232)
 
 ## 格式派发：open_archive 的分发逻辑
@@ -413,6 +480,8 @@ classDiagram
 - 组合后缀识别，如 `.tar.gz`、`.tar.bz2`、`.tar.xz`、`.tar.zst`；
 - 魔数嗅探，如 ZIP、7Z、RAR、CAB、XAR、ISO、GZIP、BZIP2、XZ、ZSTD、TAR。
 
+如果该格式还需要参与系统 Shell 的一键解包，请额外在 `associations.rs` 的 `EXTENSIONS` 中追加其扩展名；否则它只能用于“打开并列举”，无法出现在右键菜单的解压选项中。
+
 ### 第二步：在 `open_archive` 的匹配分支中注册分发
 
 在 `match format` 中添加针对新格式的分支，并在需要时调用新的 `list_newformat`。如果新格式属于 TAR 族或单流类，也可考虑复用现有守卫；但大多数新格式应独立分支，以保证错误语义与控制流清晰。
@@ -438,7 +507,11 @@ flowchart TD
     AddVariant --> NameRule["在 from_name 加入扩展名规则"]
     NameRule --> DetectRule["在 sniff_format 加入魔数嗅探"]
     DetectRule --> MatchBranch["在 open_archive 添加分发分支"]
-    MatchBranch --> ListFn["实现 list_newformat"]
+    MatchBranch --> OptionalExt["是否需要 Shell 解包？"]
+    OptionalExt -->|是| AddExt["在 EXTENSIONS 添加扩展名"]
+    OptionalExt -->|否| SkipExt["保持不变"]
+    AddExt --> ListFn["实现 list_newformat"]
+    SkipExt --> ListFn
     ListFn --> Normalize["规范化路径并收集警告"]
     Normalize --> MapError["映射 Error 为 EngineError"]
     MapError --> ReturnList["返回 ListedArchive"]
@@ -451,6 +524,7 @@ flowchart TD
 - [types.rs:115-183](file://src/engine/types.rs#L115-L183)
 - [read.rs:66-103](file://src/engine/read.rs#L66-L103)
 - [read.rs:140-196](file://src/engine/read.rs#L140-L196)
+- [associations.rs:1-3](file://src/associations.rs#L1-L3)
 
 ### 接入清单
 
@@ -462,12 +536,14 @@ flowchart TD
 | `open_archive` | 新增 `match` 分支 | 不要遗漏 `progress` 或 `password` 参数 |
 | `list_newformat` | 实现读取函数 | 始终调用 `normalize_entry_path` |
 | 错误处理 | 映射为 `EngineError` | 区分“需要密码”“密码错误”和普通错误 |
+| `associations.rs`（可选） | 追加 `EXTENSIONS` | 仅当需要 Shell 一键解包时才加入 |
 
 **本节来源**
 - [types.rs:7-113](file://src/engine/types.rs#L7-L113)
 - [types.rs:115-183](file://src/engine/types.rs#L115-L183)
 - [read.rs:66-103](file://src/engine/read.rs#L66-L103)
 - [read.rs:140-196](file://src/engine/read.rs#L140-L196)
+- [associations.rs:1-3](file://src/associations.rs#L1-L3)
 
 ## 性能注意事项与内存占用建议
 
@@ -539,6 +615,10 @@ flowchart TD
 
 `decode_zip_name` 仅在 UTF-8 失败后才尝试 GB18030，并要求结果包含中日韩字符。对于非中文的多字节编码，回退名会被丢弃，最终使用 `from_utf8_lossy` 替换非法字节。若出现问号，请确认源 ZIP 确实使用 GB18030/GBK 编码而非自定义私有代码页。
 
+### 某格式可以列举但不能右键解压
+
+检查该扩展名是否在 `associations.rs` 的 `EXTENSIONS` 中。ISO、CAB、XAR 等容器格式有意未加入该列表，因为它们不适合由系统 Shell 直接解包；ZIP、7Z、RAR、tar 系列（含 tgz）、gz/bz2/xz/zst 单流压缩才支持右键一键解压。
+
 **本节来源**
 - [read.rs:27-64](file://src/engine/read.rs#L27-L64)
 - [read.rs:119-139](file://src/engine/read.rs#L119-L139)
@@ -546,6 +626,7 @@ flowchart TD
 - [read.rs:350-440](file://src/engine/read.rs#L350-L440)
 - [read.rs:518-562](file://src/engine/read.rs#L518-L562)
 - [read.rs:619-698](file://src/engine/read.rs#L619-L698)
+- [associations.rs:1-3](file://src/associations.rs#L1-L3)
 
 ## 总结
 
@@ -556,4 +637,6 @@ flowchart TD
 3. `decode_zip_name` 在 UTF-8 失败后尝试 GB18030，并附加中日韩字符白名单与 ASCII 回退名机制；
 4. 所有错误经由 `thiserror` 的 `EngineError` 统一传播，使上层无需关心不同 crate 的原生错误形式。
 
-新增格式需在三处保持一致：枚举定义、扩展名或魔数识别、分发分支与读取函数。性能方面应避免重复合并分卷、控制深度与路径分配，并充分利用“列举不解压”的设计优势，配合进度回调提升大型归档的交互体验。
+归档识别体系分为两条互补链路：`archive_format.read.rs` 的 `ArchiveFormat` 负责“能否打开并列举”，`associations.rs` 的 `EXTENSIONS` 常量负责“能否交给 Shell 一键解压”。两者共享 zip、7z、rar、tar、tgz、gz、bz2、xz、zst 这些主流后缀，而 ISO、CAB、XAR 仅停留在引擎侧。
+
+新增格式需在三处保持一致：枚举定义、扩展名或魔数识别、分发分支与读取函数；若还需支持右键解压，则额外维护 `EXTENSIONS`。性能方面应避免重复合并分卷、控制深度与路径分配，并充分利用“列举不解压”的设计优势，配合进度回调提升大型归档的交互体验。

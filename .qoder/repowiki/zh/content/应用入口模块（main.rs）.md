@@ -5,8 +5,8 @@
 - [src/main.rs](file://src/main.rs)
 - [build.rs](file://build.rs)
 - [src/app.rs](file://src/app.rs)
+- [src/associations.rs](file://src/associations.rs)
 - [Cargo.toml](file://Cargo.toml)
-- [README.md](file://README.md)
 </cite>
 
 ## 目录
@@ -24,23 +24,22 @@
 
 `src/main.rs` 是 ZipBox 应用的 GPUI 启动入口。它负责以下职责：
 
-- 通过 `gpui_kit::application()` 创建并装配应用实例。
-- 解析命令行初始路径，自动为首次打开的窗口加载压缩包。
-- 根据 `settings` 配置设置全局窗口外观、系统主题与窗口尺寸。
-- 按目标平台差异化选择窗口背景效果。
-- 注册全局快捷键及列表上下文快捷键。
-- 通过 `gpui_kit::open_window()` 创建主窗口，并把路径交给 `ZipBoxApp` 视图处理。
-
-同时，编译阶段由 `build.rs` 注入 MSVC 链接参数，用于绕过 PDB 大小限制；Windows 目标还会隐藏控制台窗口，使应用以普通 GUI 程序方式启动。
+- 通过 `gpui_kit::application()` 创建并装配应用实例，提供自定义图标资源。
+- 解析命令行参数，识别 `--extract-here`、`--extract-to-folder` 等解压选项与初始路径。
+- 初始化设置对象，按目标模式设置窗口外观，应用主题，注册全局快捷键。
+- 在 macOS 上安装 `on_open_urls` 与 `on_reopen` 回调，处理系统分发打开的文件与应用重开事件。
+- 根据是否存在待打开路径，选择进入配置文件管理窗口或压缩包操作窗口。
+- 为每个有效路径调用 `open_archive_windows(...)` 创建对应的 `ZipBoxApp` 视图，并把路径交给 `queue_open_paths` 队列。
+- 构建期由 `build.rs` 注入 Windows 应用图标与 MSVC 链接参数，使应用以普通 GUI 程序方式启动。
 
 ## 项目结构
 
 | 文件 | 角色 |
 | --- | --- |
-| `src/main.rs` | 应用装配、窗口初始化、主题与按键绑定、初始路径注入 |
-| `build.rs` | Cargo 构建期脚本，按目标环境注入链接参数 |
-| `src/app.rs` | 定义全部 Action、Tab 状态、文件列表逻辑等 |
-| `src/engine/` | 压缩格式读写引擎 |
+| `src/main.rs` | 应用装配、命令行解析、macOS URL / 重开回调、窗口创建与初始化 |
+| `build.rs` | Cargo 构建期脚本，嵌入 Windows 图标并按后端注入链接参数 |
+| `src/app.rs` | 定义全部 Action、`ZipBoxApp` 视图及其归档窗口/配置窗口构造与队列 |
+| `src/associations.rs` | `ShellExtraction` 枚举与支持的扩展名列表 |
 | `src/settings.rs` | 设置加载、外观模式 |
 | `src/theme.rs` | 主题颜色应用 |
 | `src/ui.rs` | 界面渲染相关代码 |
@@ -50,207 +49,101 @@
 
 ```mermaid
 flowchart TD
-    Start(["进程入口 main()"]) --> ParseArgs["解析 std::env::args_os 初始路径"]
-    ParseArgs --> LoadSettings["加载 settings::Settings"]
-    LoadSettings --> InitApp["调用 gpui_kit::application().with_assets(...)"]
-    InitApp --> RunClosure["进入 app.run 闭包"]
-    RunClosure --> SetAppearance["根据 AppearanceMode 设置窗口外观"]
-    SetAppearance --> ApplyTheme["调用 theme::apply 应用调色板"]
-    ApplyTheme --> RegisterKeys["执行 register_keys"]
-    RegisterKeys --> BuildOptions["构建 WindowOptions"]
-    BuildOptions --> OpenWindow["gpui_kit::open_window 创建窗口"]
-    OpenWindow --> NewView["new ZipBoxApp 视图"]
-    NewView --> HasPaths{"是否存在初始路径?"}
-    HasPaths -->|否| Activate["激活窗口"]
-    HasPaths -->|是| QueueOpen["调用 view.queue_open_paths(paths, window, cx)"]
-    QueueOpen --> Activate
+    Start(["进程入口 main()"]) --> ParseFlags["解析 std::env::args_os 初始参数"]
+    ParseFlags --> ExtractFlag{"是否匹配 --extract-here<br/>或 --extract-to-folder ?"}
+    ExtractFlag -->|否| CollectFiles["收集 PathBuf 且 is_file()"]
+    ExtractFlag -->|是| CollectSupported["仅收集 ShellExtraction::supports(path)"]
+    CollectFiles --> BuildInitialPaths
+    CollectSupported --> BuildInitialPaths
+    BuildInitialPaths --> EmptyCheck{"initial_paths 为空?"}
+    EmptyCheck -->|是 且 有提取选项| Abort["输出提示后返回"]
+    EmptyCheck -->|否| LoadSettings
+    EmptyCheck -->|是| InstallMacCallbacks["安装 on_open_urls / on_reopen"]
+    LoadSettings --> InstallMacCallbacks
+    InstallMacCallbacks --> RunClosure["进入 app.run 闭包"]
+    RunClosure --> InitApp["gpui_kit::init + set_global(settings)"]
+    InitApp --> Appearance["set_window_appearance + theme::apply"]
+    Appearance --> RegisterKeys["register_keys(cx)"]
+    RegisterKeys --> MergePending["macOS: 合并 pending_open 中的路径"]
+    MergePending --> HasPaths{"是否有待打开路径?"}
+    HasPaths -->|否| OpenConfig["open_configuration_window(cx)"]
+    HasPaths -->|是| OpenArchive["open_archive_windows(initial_paths, extraction, cx)"]
+    OpenConfig --> Activate["cx.activate(true)"]
+    OpenArchive --> Activate
     Activate --> End(["应用就绪"])
 ```
 
 **图表来源**
-- [src/main.rs:20-101](file://src/main.rs#L20-L101)
+- [src/main.rs:50-121](file://src/main.rs#L50-L121)
 
 **章节来源**
-- [src/main.rs:1-139](file://src/main.rs#L1-L139)
-- [build.rs:1-7](file://build.rs#L1-L7)
-- [README.md:26-39](file://README.md#L26-L39)
+- [src/main.rs:1-296](file://src/main.rs#L1-L296)
+- [build.rs:1-15](file://build.rs#L1-L15)
+- [src/associations.rs:1-45](file://src/associations.rs#L1-L45)
 
 ## 核心组件
 
+- **自定义资产源 `ZipBoxAssets`**
+  - 实现 `AssetSource`，优先处理 `app-icon.png`，把实际字节交给 `include_bytes!("../assets/AppIcon.png")`。
+  - 其他路径委托给底层 `AllAssets`，不中断标准静态资源的加载管线。
+
 - **构建期脚本**
-  - `build.rs` 读取环境变量 `CARGO_CFG_TARGET_ENV`。
-  - 当目标环境为 `msvc` 时，向 Cargo 声明额外链接参数 `/DEBUG:NONE`。
-  - 这是针对 MSVC 生成 PDB 调试符号过大问题的针对性规避方案。
+  - `build.rs` 首先声明 `cargo::rerun-if-changed=build.rs` 与 `assets/AppIcon.ico`，保证二者变更时重建产物。
+  - 当 `CARGO_CFG_TARGET_OS == "windows"` 时，使用 `winresource::WindowsResource` 嵌入 `assets/AppIcon.ico`，报错信息为 `"failed to embed the Windows application explorer icon"`。
+  - 当 `CARGO_CFG_TARGET_ENV == "msvc"` 时，追加 `cargo::rustc-link-arg-bin=zipbox=/DEBUG:NONE`，绕过 MSVC PDB 大小限制，且不影响非 MSVC 后端或 macOS 构建。
 
 - **GUI 入口属性**
-  - `#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]` 在 Windows 非测试条件下抑制控制台子系统的创建。
-  - 因此打包后的可执行文件双击启动不会弹出空白终端窗口。
+  - `#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]` 在 Windows 非测试条件下启用图形子系统，双击可执行文件不再弹出控制台。
+
+- **命令行解构与解压选项**
+  - 使用 `std::env::args_os().skip(1).peekable()` 跳过程序名并支持惰性探测第一个参数。
+  - `ShellExtraction::from_flag(flag)` 识别 `--extract-here` 和 `--extract-to-folder`；若命中则跳过该参数继续解析后续路径。
+  - 提取模式下只接受 `ShellExtraction::supports(path)` 返回 `true` 的压缩格式文件，否则直接丢弃。
+  - 若检测到提取模式但没有任何符合条件的路径，调用 `eprintln!("请选择一个支持的压缩包。")` 后立即返回，不会启动 UI。
+
+- **macOS 专属异步应用生命周期回调**
+  - `on_open_urls`：从传入 URL 中逐个尝试 `url::Url::parse(url).to_file_path()`；所有失败时直接 `return` 不参与后续流程。
+  - 若已有活跃 `AsyncApp`，通过 `spawn(async move |cx| cx.update(|cx| open_archive_window(paths, cx)))` 派发异步打开请求并 `.detach()`。
+  - 尚未激活时写入 `pending_open`，由 `run` 闭包末尾统一合并进 `initial_paths`。
+  - `on_reopen` 始终调用 `open_configuration_window(cx)` 再 `cx.activate(true)`，即“再次点击 Dock/图标”行为被限定在设置窗口而非归档窗口。
 
 - **应用装配阶段**
-  - 使用 `gpui_kit::application()` 获取应用实例。
-  - 通过 `.with_assets(AllAssets)` 提供静态资源。
-  - 在 `app.run(move |cx| {...})` 中完成初始化。
+  - `gpui_kit::application().with_assets(ZipBoxAssets)`，随后 `#[cfg(target_os = "macos")]` 安装上述两个回调，再把结果交给 `app.run`。
 
-- **初始化阶段**
-  - `gpui_kit::init(cx)` 完成框架初始化。
-  - 依据 `settings.appearance` 设置当前窗口外观。
-  - 通过 `theme::apply(cx, appearance.resolve_dark(system_dark))` 计算深色模式并应用主题。
-  - 调用 `register_keys(cx)` 注册全局与列表快捷键。
+- **运行时初始化阶段**
+  - `gpui_kit::init(cx);`
+  - `cx.set_global(settings);` 把应用级设置暴露为全局单例。
+  - 依据 `AppearanceMode` 映射到 `WindowAppearance::System/Light/Dark`。
+  - `theme::apply(cx, appearance.resolve_dark(system_dark))` 应用主题。
+  - `register_keys(cx);` 注册全局与列表快捷键。
 
-- **窗口配置阶段**
-  - 构建 `WindowOptions`，包含窗口大小、最小尺寸、背景、应用标识。
-  - 调用 `TitleBar::window_options()` 继承标题栏默认选项。
-  - Linux 下把装饰设置为 `Client`，由应用自行绘制标题栏。
+- **初始路径合并与窗口分流**
+  - macOS 分支把 `pending_open` 中的路径 drain 合并进 `initial_paths`，同时用 `*launched.borrow_mut() = Some(cx.to_async());` 缓存异步上下文，供 `on_open_urls` 复用。
+  - 若无路径调用 `open_configuration_window(cx)`，否则调用 `open_archive_windows(initial_paths, extraction, cx)`。
+  - 最后 `cx.activate(true)` 将应用切换到前台。
 
-- **跨平台背景分支**
-  - macOS 与 Windows 统一返回 `Blurred`，形成半透明毛玻璃风格。
-  - 其他 Unix 平台返回 `Transparent`。
+- **配置窗口构造**
+  - `open_configuration_window` 先通过 `cx.try_global::<ConfigurationWindowHandle>()` 检测已存在实例。
+  - 若存在，则 `handle.update(...).activate_window()`，成功后立即返回，避免重复创建。
+  - 否则以 `centered(None, size(px(800.0), px(640.0))`、最小尺寸 `680×480`、`WindowBackgroundAppearance::Opaque` 与 `app_id="zipbox"` 创建窗口，Linux 下设置 `Client` 装饰。
+  - 在闭包内 `cx.set_global(ConfigurationWindowHandle(window.window_handle()));` 登记句柄，`window.set_window_title("ZipBox");` 后 `new ZipBoxApp::new_configuration_window(...)`.
 
-- **窗口创建与初始路径**
-  - `gpui_kit::open_window(options, cx, closure)` 创建窗口，并在闭包内构造 `ZipBoxApp`。
-  - 若存在初始路径，则在窗口更新闭包中调用 `queue_open_paths(...)`。
-  - 最后 `cx.activate(true)` 将应用激活到前台。
+- **归档窗口构造**
+  - `open_archive_window(paths, cx)` 只是转发 `open_archive_windows(paths, None, cx)`。
+  - `open_archive_windows` 对每条路径分别创建一个窗口：
+    - 居中 `size(px(1080.0), px(700.0))`，最小 `900×520`。
+    - `show: !cfg!(target_os = "macos")`，macOS 下默认隐藏，稍后用 `window.defer(show_archive_window_animated)` 显示。
+    - Linux 下设置 `Client` 装饰。
+    - 构造 `ZipBoxApp::new_archive_window(&path, extraction, window, cx)`，然后立即 `view.queue_open_paths(vec![path], window, cx)`。
+    - 通过 `.detach_and_log_err(cx)` 释放 WindowOpener 并记录错误。
 
-**章节来源**
-- [src/main.rs:20-101](file://src/main.rs#L20-L101)
-- [build.rs:1-7](file://build.rs#L1-L7)
+- **跨平台背景策略变化**
+  - 当前实现统一使用 `WindowBackgroundAppearance::Opaque`，不再按 `target_os` 区分 `Blurred`、`MicaBackdrop` 或 `Transparent`。
+  - macOS 使用 `defer` + `show_archive_window_animated` 配合 objc2 动画展示；Linux 使用 `Client` 装饰自行绘制标题栏。
 
-## 架构总览
-
-下面的时序图描述从进程启动到压缩包自动打开的关键调用链。
-
-```mermaid
-sequenceDiagram
-    participant OS as "操作系统"
-    participant Main as "main 函数"
-    participant Kit as "gpui_kit"
-    participant App as "ZipBoxApp 视图"
-    
-    OS->>Main: 传递命令行参数
-    Main->>Main: 收集存在的有效 PathBuf
-    Main->>Kit: application().with_assets(AllAssets)
-    Kit-->>Main: AppRunner
-    Main->>Kit: run(|cx| ...)
-    Kit->>Main: 初始化闭包 cx
-    Main->>Kit: set_window_appearance(...)
-    Main->>App: theme::apply(...)
-    Main->>Main: register_keys(cx)
-    Main->>Kit: open_window(options, cx, window_closure)
-    Kit->>App: new ZipBoxApp(window, cx)
-    alt 存在初始路径
-        Main->>App: queue_open_paths(paths, window, cx)
-    end
-    Main->>Kit: activate(true)
-```
-
-**图表来源**
-- [src/main.rs:20-101](file://src/main.rs#L20-L101)
-
-## 详细组件分析
-
-### 构建期 MSVC 链接参数注入
-
-`build.rs` 是整个构建脚本的唯一定义。其执行顺序为：
-
-1. 输出 `cargo::rerun-if-changed=build.rs`，保证 `build.rs` 变化后重建目标。
-2. 通过 `std::env::var("CARGO_CFG_TARGET_ENV")` 判断编译后端。
-3. 当值为 `msvc` 时，追加链接参数 `/DEBUG:NONE`。
-
-这个参数的作用是关闭 MSVC 生成独立 PDB 文件的步骤，从而绕过 MSVC 对调试信息体积的限制。由于判断条件仅基于 `CARGO_CFG_TARGET_ENV`，它不会影响非 MSVC 后端以及 macOS 或 Linux 的构建产物。
-
-需要注意：该链接参数只影响最终二进制文件的调试符号输出策略，不会改变运行时行为，也不会影响库目标或非 `bin` 目标。
-
-**章节来源**
-- [build.rs:1-7](file://build.rs#L1-L7)
-
-### Windows 无控制台窗口
-
-`src/main.rs` 顶部存在一个属性宏：
-
-```rust
-#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
-```
-
-它在 Windows 上启用 `windows_subsystem = "windows"`，从而让链接器将可执行文件标记为图形子系统。结果是双击或在资源管理器中启动 ZIPBOX 不会产生控制台黑框。该条件排除了 `test` 配置，确保测试仍保持正常的标准输入输出行为。
-
-**章节来源**
-- [src/main.rs:1-2](file://src/main.rs#L1-L2)
-
-### 命令行初始路径解析
-
-`std::env::args_os()` 提供原始平台字节字符串参数。代码跳过程序名本身，然后：
-
-- 逐个转换为 `PathBuf`。
-- 使用 `filter(|path| path.exists())` 过滤掉不存在的路径。
-- 收集成 `Vec<PathBuf>`。
-
-因此只有真实存在的文件或目录才会被尝试打开，无效参数会被静默丢弃。后续通过 `paths_for_window.clone()` 保存一份副本，避免移动语义导致数据失效。
-
-**章节来源**
-- [src/main.rs:20-33](file://src/main.rs#L20-L33)
-- [src/main.rs:69-100](file://src/main.rs#L69-L100)
-
-### 应用装配与运行时初始化
-
-应用装配发生在 `gpui_kit::application().with_assets(AllAssets)`。此后进入 `app.run` 闭包，完成四件关键事项：
-
-1. `gpui_kit::init(cx);`
-2. `cx.set_window_appearance(match ...)` 设置窗口外观。
-3. `theme::apply(...)` 应用主题。
-4. `register_keys(cx);` 注册按键绑定。
-
-其中 `WindowAppearance` 来自 `gpui_kit`，而 `AppearanceMode` 由本地 `settings::AppearanceMode` 映射。若用户选择 `System`，则传入 `None` 表示跟随系统；否则传入 `Light` 或 `Dark`。
-
-**章节来源**
-- [src/main.rs:26-45](file://src/main.rs#L26-L45)
-- [Cargo.toml:8-10](file://Cargo.toml#L8-L10)
-
-### 窗口选项配置
-
-`WindowOptions` 显式设置：
-
-| 字段 | 作用 |
-| --- | --- |
-| `window_bounds` | 居中创建宽高为 `1220×780` 的窗口 |
-| `window_min_size` | 限制最小尺寸为 `1080×680` |
-| `window_background` | 调用本地 `window_background()` |
-| `app_id` | 固定为 `"zipbox"` |
-| `..TitleBar::window_options()` | 继承 `TitleBar` 的默认窗口配置 |
-
-Linux 目标会在编译期启用 `#[cfg(target_os = "linux")]` 块，将 `window_decorations` 设置为 `Client`，让客户端自己绘制边框和标题栏。
-
-**章节来源**
-- [src/main.rs:46-71](file://src/main.rs#L46-L71)
-
-### 按 target_os 差异化的窗口背景
-
-`window_background()` 是一个编译期平台分支函数。当前实现已将 macOS 与 Windows 统一为模糊背景：
-
-- macOS 与 Windows：返回 `Blurred`，实现半透明毛玻璃风格。
-- 其他 Unix：返回 `Transparent`，通常结合自定义标题栏绘制。
-
-这取代了早期按平台区分 MicaBackdrop 的版本，使 Windows 和 macOS 在应用入口层共享相同的模糊策略，而平台差异进一步交由底层渲染能力处理。
-
-```mermaid
-flowchart TD
-    Call(["调用 window_background()"]) --> CheckUnix{"是否 Unix ?"}
-    CheckUnix -->|是| Blurred["返回 WindowBackgroundAppearance::Blurred"]
-    CheckUnix -->|否| OtherUnix["返回 WindowBackgroundAppearance::Transparent"]
-```
-
-**图表来源**
-- [src/main.rs:103-119](file://src/main.rs#L103-L119)
-
-**章节来源**
-- [src/main.rs:103-119](file://src/main.rs#L103-L119)
-
-### 全局 KeyBinding 注册机制
-
-`register_keys(cx)` 的核心数据结构是 `vec![KeyBinding::new(...), ...]`，并通过 `cx.bind_keys(bindings)` 提交给 GPUI 键盘事件系统。所有绑定都携带 context 参数，例如 `"ZipBox"` 用于应用级键位，`"FileList"` 用于文件列表上下文。
-
-应用级绑定的意义在于：无论焦点位于何处，只要应用在运行，这些组合键都能触发对应 Action。这是典型的“全局快捷键”模式，而不是“仅当前窗口生效”的局部绑定。
-
-主要应用级快捷键如下表。
+- **全局 KeyBinding 注册机制**
+  - `register_keys(cx)` 通过 `vec![KeyBinding::new(...), ...]` 创建绑定表，再用 `cx.bind_keys(bindings)` 提交给 GPUI 输入层。
+  - 应用级绑定 context 为 `"ZipBox"`，文件列表绑定 context 为 `"FileList"`，形成层次化的键盘事件分发。
 
 | 快捷键 | Action | 说明 |
 | --- | --- | --- |
@@ -266,15 +159,244 @@ flowchart TD
 | `cmd-q` | `QuitZipBox` | macOS 专用终止应用 |
 | `ctrl-s` / `cmd-s` | `SaveQuickLook` | QuickLook 上下文保存 |
 
-macOS 分支通过 `bindings.extend([...])` 追加一组以 `cmd-` 开头的等价绑定。这种双修饰键写法保证同一功能在 Windows/Linux 上统一走 `ctrl`，在 macOS 上再额外支持 `cmd`。
+**章节来源**
+- [src/main.rs:20-48](file://src/main.rs#L20-L48)
+- [src/main.rs:50-121](file://src/main.rs#L50-L121)
+- [src/main.rs:123-148](file://src/main.rs#L123-L148)
+- [src/main.rs:150-185](file://src/main.rs#L150-L185)
+- [src/main.rs:187-296](file://src/main.rs#L187-L296)
 
-文件列表上下文的 `FileList` 绑定包括方向键、选择扩展、全选、删除、父目录跳转以及打开选择项等交互。其中选择、删除、父目录与打开等动作同时注册 `cmd-*` 与 `ctrl-*` 两条映射，从而让 macOS 用户可以直接使用原生修饰键导航列表。
+## 架构总览
+
+下面的时序图描述从进程启动到压缩包自动打开的关键调用链，重点体现新增的 `--extract-*` 选项传递与 macOS URL 回调链路。
+
+```mermaid
+sequenceDiagram
+    participant OS as "操作系统"
+    participant Main as "main 函数"
+    participant Kit as "gpui_kit"
+    participant App as "ZipBoxApp 视图"
+    participant Assoc as "associations::ShellExtraction"
+
+    OS->>Main: 传递命令行参数
+    Main->>Assoc: from_flag(args.peek())
+    alt 命中 --extract-here / --extract-to-folder
+        Assoc-->>Main: Some(Here | InFolder)
+        Main->>Main: skip 该标志位
+        Main->>Assoc: supports(path) 过滤路径
+    else 普通启动
+        Assoc-->>Main: None
+        Main->>Main: 仅 path.is_file()
+    end
+    Main->>Kit: application().with_assets(ZipBoxAssets)
+    Kit->>Main: 安装 on_open_urls 与 on_reopen
+    Main->>Kit: run(|cx| ...)
+    Kit->>Main: 初始化闭包 cx
+    Main->>Kit: set_global(settings)
+    Main->>Main: theme::apply + register_keys
+    alt macOS 且 pending_open 不为空
+        Main->>Main: drain 合并 initial_paths
+    end
+    alt 存在初始路径
+        Main->>Main: open_archive_windows(paths, extraction, cx)
+        Main->>App: new_archive_window(path, extraction, ...)
+        Main->>App: queue_open_paths([path], window, cx)
+    else 无路径
+        Main->>Main: open_configuration_window(cx)
+    end
+    Main->>Kit: activate(true)
+```
+
+**图表来源**
+- [src/main.rs:50-121](file://src/main.rs#L50-L121)
+- [src/main.rs:187-296](file://src/main.rs#L187-L296)
+
+## 详细组件分析
+
+### 构建期 MSVC 链接参数与 Windows 图标嵌入
+
+`build.rs` 的执行顺序如下：
+
+1. 输出 `cargo::rerun-if-changed=build.rs` 与 `cargo::rerun-if-changed=assets/AppIcon.ico`，保证自身与图标变更触发重新构建。
+2. 判断 `CARGO_CFG_TARGET_OS == "windows"`，使用 `winresource::WindowsResource` 嵌入 `assets/AppIcon.ico`。
+3. 判断 `CARGO_CFG_TARGET_ENV == "msvc"`，追加 `cargo::rustc-link-arg-bin=zipbox=/DEBUG:NONE`。
+
+关键差异在于本次仓库把早期针对 MSVC PDB 尺寸的规避方案与 Windows 图标嵌入合并在同一个脚本中，并以独立的变量判断分支控制，因此：
+
+| 场景 | `build.rs` 行为 | 对用户的表现 |
+| --- | --- | --- |
+| Windows 目标 | 嵌入 `assets/AppIcon.ico` 到资源段 | 资源管理器与应用列表中显示正确图标 |
+| macOS / Linux 目标 | 跳过 winresource 分支 | 不产生无效链接参数 |
+| MSVC 环境 | 追加 `/DEBUG:NONE` | 避免 PDB 体积超限，调试符号输出策略改变但不影响运行时行为 |
+| GNU / clangd 环境 | 不命中 `msvc` 分支 | 其他后端保持原有链接行为 |
+| 修改 `build.rs` | Cargo 检测到变更并重放构建 | 可安全调整而不需清理整个目标树 |
+| 丢失 `assets/AppIcon.ico` | `winresource` 编译失败 | 停止打包流程，明确报错 |
+
+**章节来源**
+- [build.rs:1-15](file://build.rs#L1-L15)
+
+### Windows 无控制台窗口
+
+`src/main.rs` 顶部属性宏：
+
+```rust
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
+```
+
+仅在 Windows 且未启用 test 配置时生效，使链接器标记图形子系统，双击 ZIPBOX 不会产生控制台黑框。测试因排除条件仍能获得标准输入输出行为，便于断言失败时定位问题。
+
+**章节来源**
+- [src/main.rs:1-2](file://src/main.rs#L1-L2)
+
+### 命令行初始路径与解压选项解析
+
+解析过程分为两步：
+
+1. `let mut arguments = std::env::args_os().skip(1).peekable();` 跳过程序名。
+2. `arguments.peek().and_then(|arg| arg.to_str()).and_then(ShellExtraction::from_flag)` 尝试识别解压标志；命中时 `arguments.next()` 消费掉该标志参数，之后路径列表继续由同一 `Peekable` 迭代。
+
+随后：
+
+```rust
+let initial_paths: Vec<PathBuf> = arguments
+    .map(PathBuf::from)
+    .filter(|path| match extraction {
+        Some(_) => ShellExtraction::supports(path),
+        None => path.is_file(),
+    })
+    .collect();
+```
+
+两种过滤语义：
+
+| 启动方式 | 有效条件 | 示例 |
+| --- | --- | --- |
+| 普通双击或无参启动 | `path.is_file()` | 任何真实存在的普通文件都会被尝试交给应用 |
+| `--extract-here` / `--extract-to-folder` | `ShellExtraction::supports(path)` | 仅允许 `zip|7z|rar|tar|tgz|gz|bz2|xz|zst`（不区分大小写） |
+
+若进入提取模式但没有合法路径，输出 `请选择一个支持的压缩包。` 后 `return`，不创建窗口。
+
+**章节来源**
+- [src/main.rs:50-67](file://src/main.rs#L50-L67)
+- [src/associations.rs:1-45](file://src/associations.rs#L1-L45)
+
+### 关联行为的当前实现范围
+
+本模块**不再**在首次运行时自动注册文件格式关联。关联登记的责任已经完全移交到设置窗口；本入口模块只完成：
+
+- `gpui_kit::application()` 的应用装配。
+- 固定 `app_id` 设置为字符串 `"zipbox"`（配置窗口与归档窗口均如此）。
+- 安装 macOS 的 `on_open_urls` 回调以接收系统级打开文件的请求。
+- 安装 `on_reopen` 回调以响应 Dock/图标重击。
+- 把 `--extract-here` / `--extract-to-folder` 标志经 `extraction: Option<ShellExtraction>` 透传到 `open_archive_windows(...)`。
+
+也就是说：
+
+| 能力 | 当前所在位置 |
+| --- | --- |
+| 注册文件格式关联 | 设置窗口 (`settings` / `associations` 侧) |
+| 应用标识 | `main.rs` 中 `WindowOptions::app_id = "zipbox"` |
+| 双击归档文件打开 | macOS 由 `on_open_urls` 驱动 |
+| 重新点击 Dock 图标 | `on_reopen` → `open_configuration_window` |
+| 命令行解压 | `--extract-here` / `--extract-to-folder` → `open_archive_windows` |
+
+这修正了早期中“首次运行自动关联扩展”的说法——该行为已被删除，关联登记改为显式的用户可控设置项。
+
+**章节来源**
+- [src/main.rs:50-121](file://src/main.rs#L50-L121)
+- [src/associations.rs:1-45](file://src/associations.rs#L1-L45)
+
+### macOS on_open_urls 与 on_reopen 的处理逻辑
+
+macOS 分支中的两个回调共同承担了“由外部触发的打开事件”的职责：
+
+- `on_open_urls` 收到的是完整 URL 字符串，需要逐个 `url::Url::parse(url)` 后再 `to_file_path()`。转换失败的条目会被 `filter_map` 忽略；如果整个批次都转换失败，则提前 `return`，不创建新窗口。
+- 成功得到的 `paths` 在已有 `launched` 异步应用时走异步派发 `cx.spawn(...).detach()`；尚未激活时暂存到 `pending_open`，由 `run` 闭包末尾合并。
+- `on_reopen` 不检查是否有待打开路径，总是打开设置窗口并 `cx.activate(true)`。这意味着 macOS 上二次点击图标会回到配置界面，而不是重新打开最后一个归档窗口。
+
+这些回调在安装期间使用 `Rc<RefCell<T>>` 包裹状态，以便多个回调与 `run` 闭包共享同一份可变引用。
+
+**章节来源**
+- [src/main.rs:53-78](file://src/main.rs#L53-L78)
+
+### 应用装配与运行时初始化
+
+`app.run(move |cx| {...})` 中依次完成：
+
+1. `gpui_kit::init(cx);`
+2. `cx.set_global(settings);` —— 让后续视图和组件能通过 `cx.global::<Settings>()` 访问。
+3. 依据 `AppearanceMode::System | Light | Dark` 设置 `WindowAppearance`。
+4. 计算 `system_dark = matches!(cx.window_appearance(), Dark | VibrantDark)`，传给 `theme::apply`。
+5. `register_keys(cx);`
+
+这一步完成后才开始创建任何窗口。
+
+**章节来源**
+- [src/main.rs:79-101](file://src/main.rs#L79-L101)
+
+### 窗口选项配置
+
+当前实现有两套完全独立的窗口选项块，不再共用单一的 `WindowOptions` 构建模板：
+
+| 字段 | 配置窗口 | 归档窗口 |
+| --- | --- | --- |
+| `window_bounds` | `centered(None, size(800, 640))` | `centered(None, size(1080, 700))` |
+| `window_min_size` | `size(680, 480)` | `size(900, 520)` |
+| `window_background` | `Opaque` | `Opaque` |
+| `app_id` | `"zipbox"` | `"zipbox"` |
+| `show` | 继承 `TitleBar::window_options()` | `!cfg!(target_os = "macos")` |
+| Linux `window_decorations` | `Client` | `Client` |
+
+注意：归档窗口在 macOS 上显式设置 `show: false`，再通过 `window.defer(show_archive_window_animated)` 延迟显示，从而与系统窗口淡入动效衔接。
+
+**章节来源**
+- [src/main.rs:123-148](file://src/main.rs#L123-L148)
+- [src/main.rs:187-215](file://src/main.rs#L187-L215)
+
+### 跨平台背景策略的变化
+
+早期实现按 `target_os` 在 `window_background()` 中返回 `Blurred`、`MicaBackdrop`、`Transparent` 等不同值，用于差异化毛玻璃效果。本轮变更后：
+
+- 配置窗口和归档窗口都使用 `WindowBackgroundAppearance::Opaque`。
+- 不再存在按 `target_os` 分支的背景函数。
+- macOS 的视觉过渡改由 `show_archive_window_animated` 在 `defer` 回调里驱动，而非靠背景类型本身。
+- Linux 仍通过 `Client` 装饰实现自定义标题栏，这与背景的“半透明”与否相互独立。
+
+```mermaid
+flowchart TD
+    Call(["open_archive_window(s)"]) --> ForEach["遍历 paths"]
+    ForEach --> Opaque["window_background = Opaque"]
+    Opaque --> ShowFlag["show = !cfg!(target_os = \"macos\")"]
+    ShowFlag --> LinuxDecor{"是否为 Linux ?"}
+    LinuxDecor -->|是| Client["window_decorations = Client"]
+    LinuxDecor -->|否| SkipClient["保持默认装饰"]
+    Client --> NewView["new ZipBoxApp::new_archive_window"]
+    SkipClient --> NewView
+    NewView --> Queue["view.queue_open_paths([path], window, cx)"]
+    Queue --> Defer["macOS: defer(show_archive_window_animated)"]
+    Defer --> End(["独立窗口已就绪"])
+```
+
+**图表来源**
+- [src/main.rs:187-215](file://src/main.rs#L187-L215)
+
+**章节来源**
+- [src/main.rs:187-215](file://src/main.rs#L187-L215)
+
+### 全局 KeyBinding 注册机制
+
+`register_keys(cx)` 的核心数据结构是 `vec![KeyBinding::new(...), ...]`，并通过 `cx.bind_keys(bindings)` 提交给 GPUI 键盘事件系统。所有绑定都携带 context 参数：
+
+- `"ZipBox"` 表示应用级全局快捷键。
+- `"FileList"` 表示文件列表上下文快捷键。
+
+主要应用级快捷键包括 `OpenFile`、`NewArchive`、`FocusSearch`、`ExtractAction`、`TogglePreview`、`CloseTab`、`SettingsAction`、`EscapeAction`、`QuitZipBox`、`SaveQuickLook` 等。macOS 分支通过 `bindings.extend([...])` 追加一组 `cmd-*` 绑定，从而保证同一功能在 Windows/Linux 上走 `ctrl-`，在 macOS 上额外支持 `cmd-`。文件列表上下文的 `FileList` 绑定覆盖方向键、全选、删除、父目录跳转、打开选择项等交互，并且选择、删除、父目录与打开等动作同时注册 `cmd-*` 与 `ctrl-*`。
 
 ```mermaid
 flowchart TD
     Start(["register_keys(cx)"]) --> CreateContext["创建 context ZipBox"]
     CreateContext --> BuildBindings["构建基础 bindings 向量"]
-    BuildBindings --> MacExtension{"是否目标 macOS?"}
+    BuildBindings --> MacExtension{"目标 macOS ?"}
     MacExtension -->|是| ExtendMac["extend cmd-* 系列绑定"]
     MacExtension -->|否| SkipMac["不追加 macOS 绑定"]
     ExtendMac --> SaveQL["添加 QuickLook 上下文 ctrl/cmd-s"]
@@ -292,31 +414,7 @@ flowchart TD
 
 ### Action 宏与 app.rs 中 Action 定义的对应关系
 
-`src/main.rs` 并未定义 Action，而是从 `app::{...}` 引入具体 Action 类型。真正声明 Action 的是 `src/app.rs` 顶部的 `actions!` 宏。该宏在 `zipbox` 命名空间下集中声明应用动作，例如：
-
-- `OpenFile`
-- `NewArchive`
-- `ExtractAction`
-- `TogglePreview`
-- `FocusSearch`
-- `SettingsAction`
-- `CloseTab`
-- `SelectAllFiles`
-- `QuickLookAction`
-- `EscapeAction`
-- `QuitZipBox`
-- `MoveSelectionUp`
-- `MoveSelectionDown`
-- `MoveSelectionHome`
-- `MoveSelectionEnd`
-- `ExtendSelectionUp`
-- `ExtendSelectionDown`
-- `OpenSelection`
-- `GoParent`
-- `DeleteSelection`
-- `SaveQuickLook`
-
-这种设计带来的约定是：**按键绑定只引用已在 `actions!` 中声明的动作**。如果 `KeyBinding::new("...", SomeAction, context)` 中的 `SomeAction` 未在 `app.rs` 的 `actions!` 宏中出现，就会在编译期暴露缺失声明的问题。这是理解本模块 Action 机制的关键。
+`src/main.rs` 不定义 Action，而是从 `app::{...}` 引入具体 Action 类型。真正声明 Action 的是 `src/app.rs` 顶部的 `actions!` 宏。本模块仅负责把字符串快捷键绑定到这些已声明动作上，形成“声明 + 绑定”的两段式设计：
 
 | 位置 | 职责 |
 | --- | --- |
@@ -324,101 +422,96 @@ flowchart TD
 | `src/main.rs` | 使用 `KeyBinding::new` 把字符串快捷键绑定到已声明动作 |
 | `cx.bind_keys(...)` | 把绑定表提交给 GPUI 全局输入层 |
 
+这种约定的收益是：如果 `KeyBinding::new("...", SomeAction, context)` 中的 `SomeAction` 未在 `app.rs` 的 `actions!` 宏中出现，编译器会在 `use app::...` 引用处暴露缺失符号的问题。理解这一分工有助于快速定位“按键写了但没反应”的定位方向。
+
 **章节来源**
-- [src/app.rs:21-45](file://src/app.rs#L21-L45)
+- [src/app.rs:689-712](file://src/app.rs#L689-L712)
 - [src/main.rs:12-19](file://src/main.rs#L12-L19)
 - [src/main.rs:121-139](file://src/main.rs#L121-L139)
 
 ### 自动打开压缩包的路径流程
 
-路径解析完成后，代码保留一份 `initial_paths.clone()` 到 `paths_for_window`，然后通过 `gpui_kit::open_window(...)` 创建窗口。窗口闭包内：
+路径解析完成后，代码并不保留一份 `initial_paths.clone()` 副本，而是直接把 `initial_paths` 作为 `run` 闭包的捕获值使用；macOS 分支在此基础上通过 `drain(..)` 追加 `pending_open`。窗口创建逻辑已经改写为逐条路径循环：
 
-1. 调用 `cx.new(|cx| ZipBoxApp::new(window, cx))` 创建主视图。
-2. 判断 `!paths_for_window.is_empty()`。
-3. 若非空，再次克隆路径后调用 `view.update(cx, |this, cx| this.queue_open_paths(paths, window, cx))`。
-4. 返回新视图。
+`open_archive_windows(paths, extraction, cx)`：
+
+1. `for path in paths` 逐项处理。
+2. 每轮构建独立的 `WindowOptions`，其中 `app_id: Some("zipbox".to_string())`、`show: !cfg!(target_os = "macos")`。
+3. 调用 `gpui_kit::open_window(options, cx, move |window, cx| {...})`，闭包内：
+   - `cx.new(|cx| ZipBoxApp::new_archive_window(&path, extraction, window, cx))` 构造视图。
+   - `view.update(cx, |this, cx| this.queue_open_paths(vec![path], window, cx))` 立即排队。
+   - macOS 下 `window.defer(cx, show_archive_window_animated)`。
+   - 返回新视图。
+4. 使用 `.detach_and_log_err(cx)` 释放 WindowOpener 并打印异常。
+
+`open_archive_window(paths, cx)` 只是 `open_archive_windows(paths, None, cx)` 的薄包装，供 `on_open_urls` 内部无提取选项时使用。
 
 这意味着：
 
-- 没有参数时，应用正常启动，显示初始空状态。
-- 有参数且文件存在时，主视图收到待打开路径队列。
-- 不存在的路径不会进入队列，从而减少无效 IO。
+- 没有参数时，启动进入配置窗口 `open_configuration_window(cx)`。
+- 有参数时，每条路径都会产生一个独立窗口，并各自加入队列。
+- 不存在或不属于解压格式的 URL 不会被放进队列，减少无效 IO。
 
 ```mermaid
 flowchart TD
-    Args["命令行原始参数"] --> Convert["转为 PathBuf"]
-    Convert --> Exists{"路径是否存在?"}
-    Exists -->|否| Drop["丢弃该参数"]
-    Exists -->|是| Collect["加入 initial_paths"]
-    Collect --> Clone["保存 paths_for_window"]
-    Clone --> OpenWindow["gpui_kit::open_window"]
-    OpenWindow --> NewView["new ZipBoxApp"]
-    NewView --> Empty{"路径集合为空?"}
-    Empty -->|是| Ready["直接返回视图"]
-    Empty -->|否| Update["view.update(queue_open_paths)"]
-    Update --> Ready
+    Args["命令行原始参数"] --> Detect["from_flag 识别 --extract-*"]
+    Detect --> Filter["is_file() 或 ShellExtraction::supports"]
+    Filter --> Empty{"initial_paths 为空?"}
+    Empty -->|是 且 为提取模式| Abort["eprintln + return"]
+    Empty -->|否| RunClosure["进入 app.run"]
+    RunClosure --> Merge{"macOS 且有 pending_open ?"}
+    Merge -->|是| Drain["drain 合并 paths"]
+    Merge -->|否| Keep["保留 original paths"]
+    Drain --> Decide
+    Keep --> Decide
+    Decide --> Config{"paths 为空 ?"}
+    Config -->|是| OpenConfig["open_configuration_window"]
+    Config -->|否| Loop["open_archive_windows 逐条创建窗口"]
+    Loop --> NewView["new_archive_window(path, extraction)"]
+    NewView --> Queue["queue_open_paths([path], window, cx)"]
+    Queue --> Animate{"macOS ?"}
+    Animate -->|是| Defer["defer(show_archive_window_animated)"]
+    Animate -->|否| Detach[".detach_and_log_err"]
+    Defer --> Detach
+    Detach --> End(["单个归档窗口就绪"])
 ```
 
 **图表来源**
-- [src/main.rs:20-33](file://src/main.rs#L20-L33)
-- [src/main.rs:69-100](file://src/main.rs#L69-L100)
+- [src/main.rs:50-67](file://src/main.rs#L50-L67)
+- [src/main.rs:95-101](file://src/main.rs#L95-L101)
+- [src/main.rs:187-215](file://src/main.rs#L187-L215)
 
 **章节来源**
-- [src/main.rs:69-100](file://src/main.rs#L69-L100)
+- [src/main.rs:187-215](file://src/main.rs#L187-L215)
 
-### 构建期参数对应用入口的影响
+### 从 main.rs 添加一个新全局快捷键的完整步骤
 
-`build.rs` 的行为虽然不在运行时可见，但它直接影响 `main.rs` 所生成的可执行文件形态。理解这一链路时需要注意以下几点：
+假设要新增一个名为 `ReloadArchives` 的全局快捷键，可按以下步骤操作。
 
-| 场景 | `build.rs` 行为 | 对用户的表现 |
-| --- | --- | --- |
-| MSVC 构建 Release 或 Debug 二进制 | 传入 `/DEBUG:NONE` | 不再产生单独 PDB，链接速度更快但本地调试依赖不完整 |
-| MSVC 之外后端 | 不输出任何链接参数 | 不影响 GNU ld、lld 或其他后端 |
-| 修改 `CARGO_CFG_TARGET_ENV` 值 | 不会命中 `msvc` 分支 | 链接参数不会被注入 |
-| 修改 `build.rs` 内容 | Cargo 检测到变更并重放构建 | 可安全调整而不需清理整个构建缓存 |
+**第一步：在 `src/app.rs` 的 `actions!` 中声明动作。** 必须先行声明，因为 `KeyBinding::new` 引用的是这里生成的符号。
 
-此外，`windows_subsystem = "windows"` 的属性只在 Windows 上启用，并且被 `not(test)` 排除；因此在测试套件执行时仍能获得标准控制台输出，便于断言失败时定位问题。
+**第二步：在 `src/main.rs` 的 `use app::{..., ZipBoxApp};` 导入清单中引入 `ReloadArchives`。**
 
-**章节来源**
-- [build.rs:1-7](file://build.rs#L1-L7)
-- [src/main.rs:1-2](file://src/main.rs#L1-L2)
+**第三步：在 `register_keys(cx)` 中添加绑定。** 可以在 `bindings` 基础向量中加入 `KeyBinding::new("ctrl-r", ReloadArchives, Some("ZipBox"))`。若需要 macOS `cmd-r`，可在 `#[cfg(target_os = "macos")]` 扩展块中追加一条 `KeyBinding::new("cmd-r", ReloadArchives, context)`。
 
-### 添加一个新全局快捷键的完整步骤
+**第四步：确保行为优先级符合预期。**
 
-假设要新增一个名为 `ReloadArchives` 的全局快捷键，可按以下步骤修改。
+- 希望仅在应用级生效：保持 context 为 `"ZipBox"`。
+- 希望在文件列表上下文内优先响应：改用 `"FileList"`，或通过 UI 层的 Action 路由拦截。
+- 不要与现有冲突键重复，否则同一按键可能被多个 handler 匹配。
 
-**第一步：在 `src/app.rs` 的 `actions!` 中声明动作**
-
-在现有动作列表中增加 `ReloadArchives`。该步骤必须先行，因为 `KeyBinding::new` 引用的是此处生成的符号。
-
-**第二步：在 `src/main.rs` 的导入清单中引入新 Action**
-
-在 `use app::{..., ZipBoxApp};` 中添加 `ReloadArchives`。
-
-**第三步：在 `register_keys` 中添加绑定**
-
-可以在 `bindings` 基础向量中加入一条 `KeyBinding::new("ctrl-r", ReloadArchive, Some("ZipBox"))`。若需要 macOS `cmd-r`，可在 `#[cfg(target_os = "macos")]` 扩展块中追加一条 `KeyBinding::new("cmd-r", ReloadArchive, context)`。
-
-**第四步：确保行为优先级符合预期**
-
-- 如果希望该快捷键仅在应用级生效，保持 context 为 `"ZipBox"`。
-- 如果希望在文件列表特定上下文内优先响应，改用 `"FileList"` 或通过 UI 层的 Action 路由拦截。
-- 注意不要与现有冲突键重复，否则同一按键可能被多个 handler 匹配。
-
-**第五步：实现对应业务回调**
-
-新 Action 的具体行为通常需要由视图、菜单或命令处理器消费。由于 `main.rs` 只负责绑定，业务逻辑应落在视图或动作消费侧，而不是继续写在入口模块中。
+**第五步：实现对应业务回调。** `main.rs` 只负责绑定，业务逻辑应落在视图或动作消费侧。
 
 | 步骤 | 文件 | 典型改动 |
 | --- | --- | --- |
 | 1 | `src/app.rs` | 在 `actions!` 新增动作 |
 | 2 | `src/main.rs` | 补充 import |
 | 3 | `src/main.rs` | 在 `register_keys` 中新增 `KeyBinding` |
-| 4 | `src/main.rs` | 必要时在 macOS 扩展块追加 `cmd-*` |
+| 4 | `src/main.rs` | 必要时在 `#[cfg(target_os = "macos")]` 追加 `cmd-*` |
 | 5 | 视图或命令层 | 消费新 Action |
 
 **章节来源**
-- [src/app.rs:21-45](file://src/app.rs#L21-L45)
+- [src/app.rs:689-712](file://src/app.rs#L689-L712)
 - [src/main.rs:12-19](file://src/main.rs#L12-L19)
 - [src/main.rs:121-139](file://src/main.rs#L121-L139)
 
@@ -432,23 +525,28 @@ flowchart TD
 | Windows 上快捷键无响应 | 修饰键拼写错误 | 确认使用 `ctrl-` 而非 `command-` |
 | 快捷键与系统级快捷键冲突 | 操作系统或 Shell 占用了相同键 | 更换组合键或在系统设置中解除占用 |
 | 列表键与全局键互相覆盖 | context 选择不当 | 应用级用 `"ZipBox"`，列表交互用 `"FileList"` |
-| 命令行参数未打开压缩包 | 路径不存在 | 检查实际路径是否有效；`exists()` 过滤会忽略不存在文件 |
-| 窗口背景与期望不符 | 目标平台分支选择不同 | 核对 `target_os` 分支与打包目标 |
-| Linux 下缺少系统边框 | `window_decorations` 已被设为 `Client` | 这是由 `#[cfg(target_os = "linux")]` 主动设置的客户端装饰 |
+| 命令行参数未打开压缩包 | 路径不存在或非压缩格式 | 检查实际路径有效性；`exists()` 与 `supports()` 会丢弃无效项 |
+| 指定 `--extract-here` 却提示请选择压缩包 | 传入的不是受支持的扩展名 | 扩展名须来自 `EXTENSIONS` 且不区分大小写 |
+| 双击归档文件没有打开 | 关联登记不在入口层 | 关联已由设置窗口负责，入口层只有 `on_open_urls` |
+| macOS 单击 Dock 出现不同窗口 | `on_reopen` 固定打开配置窗口 | 这是有意设计，重开行为不打开归档窗口 |
+| 窗口背景与期望不符 | 已全部改为 `Opaque` | 不再按 `target_os` 返回 `Blurred/MicaBackdrop/Transparent` |
+| Linux 下缺少系统边框 | `window_decorations` 设为 `Client` | 这是 `#[cfg(target_os = "linux")]` 主动设置的客户端装饰 |
 | Windows 双击出现黑色控制台 | 误改 `windows_subsystem` 条件 | 确认属性宏仍限定于 Windows 非 test 环境 |
-| MSVC 构建提示 PDB 过大 | 未命中 `build.rs` 中的 `msvc` 分支 | 检查 `CARGO_CFG_TARGET_ENV` 是否为 `msvc`，或是否存在多后端目标 |
+| MSVC 构建提示 PDB 过大 | 未命中 `build.rs` 中的 `msvc` 分支 | 检查 `CARGO_CFG_TARGET_ENV` 是否为 `msvc` |
+| 打包后无应用图标 | `assets/AppIcon.ico` 缺失或目标不是 Windows | 确认 build.rs 是否进入 `winresource` 分支 |
 | 修改 `build.rs` 未生效 | 未正确触发重新构建 | Cargo 应检测到变更；必要时清理目标后重试 |
+| `show` 导致 macOS 窗口瞬间出现 | 未使用 `window.defer` | macOS 侧应调用 `defer(show_archive_window_animated)` |
 
 **章节来源**
 - [src/main.rs:121-139](file://src/main.rs#L121-L139)
-- [src/main.rs:103-119](file://src/main.rs#L103-L119)
-- [src/main.rs:69-100](file://src/main.rs#L69-L100)
-- [build.rs:1-7](file://build.rs#L1-L7)
-- [src/main.rs:1-2](file://src/main.rs#L1-L2)
+- [src/main.rs:95-101](file://src/main.rs#L95-L101)
+- [src/main.rs:50-67](file://src/main.rs#L50-L67)
+- [src/main.rs:187-215](file://src/main.rs#L187-L215)
+- [build.rs:1-15](file://build.rs#L1-L15)
 
 ## 依赖关系分析
 
-`main.rs` 不直接实现压缩逻辑，其职责主要是应用装配。真正的压缩处理位于 `engine/`，而 GUI 容器来自 `gpui-kit`。
+`main.rs` 不直接实现压缩逻辑，其职责主要是应用装配与平台化初始化。真正的压缩处理位于 `engine/`，GUI 容器来自 `gpui-kit`。
 
 ```mermaid
 graph TB
@@ -456,75 +554,86 @@ graph TB
     Main --> AppMod["src/app.rs"]
     Main --> Settings["src/settings.rs"]
     Main --> Theme["src/theme.rs"]
-    Build["build.rs"] --> Cargo["Cargo 构建配置"]
+    Main --> Assoc["src/associations.rs"]
+    Build["build.rs"] --> WinRes["winresource (构建依赖)"]
+    Build --> Cargo["Cargo 构建配置"]
     AppMod --> Engine["src/engine/*"]
     AppMod --> GPUI
     Main --> CargoDeps["Cargo.toml 依赖声明"]
+    GPUI --> GPUIPre["vendor/gpui-pre (patch)"]
 ```
 
 **图表来源**
 - [src/main.rs:1-19](file://src/main.rs#L1-L19)
-- [build.rs:1-7](file://build.rs#L1-L7)
-- [Cargo.toml:8-10](file://Cargo.toml#L8-L10)
+- [build.rs:1-15](file://build.rs#L1-L15)
+- [Cargo.toml:1-69](file://Cargo.toml#L1-L69)
 
 **章节来源**
 - [src/main.rs:1-19](file://src/main.rs#L1-L19)
-- [build.rs:1-7](file://build.rs#L1-L7)
-- [Cargo.toml:1-45](file://Cargo.toml#L1-L45)
+- [build.rs:1-15](file://build.rs#L1-L15)
+- [Cargo.toml:1-69](file://Cargo.toml#L1-L69)
 
 ## 性能注意事项
 
 - 初始路径遍历只在启动阶段发生一次，成本较低。
-- `initial_paths.clone()` 是为了跨闭包边界复用，属于短小向量，内存开销可忽略。
+- macOS 分支使用 `Rc::clone` + `RefCell` 共享可变状态，代价是少量堆分配与运行时借用检查开销，属于启动阶段的一次性成本。
+- `initial_paths` 在 macOS 中通过 `drain(..)` 移动到新的 `Vec`，避免拷贝长列表。
 - 主题应用在每次启动时执行，属于冷启动阶段的一次性开销。
-- 背景效果差异是 GPU 层面的渲染策略，不体现在 `main.rs` 的代码复杂度上。
+- 背景效果当前为 `Opaque`，不引入额外的 GPU 合成代价；`defer` 只在 macOS 归档窗口上使用。
 - `cx.bind_keys(...)` 一次性提交整张绑定表，比分散调用更高效。
-- `build.rs` 中的 MSVC 链接参数能减少调试符号写入量，从而缩短 MSVC 链接阶段时间。
+- `build.rs` 中的 `/DEBUG:NONE` 能减少调试符号写入量，缩短 MSVC 链接阶段时间。
 - `windows_subsystem = "windows"` 仅跳过控制台子系统初始化，不影响应用自身启动耗时。
-- 生产发布配置位于 `Cargo.toml`，启用 `lto = "thin"` 和 `strip = true`，有助于减小最终二进制并保持运行效率。
+- 生产发布配置位于 `Cargo.toml`，启用 `lto = thin`、`opt-level = 3`、`strip = true` 与 `codegen-units = 1`，有助于减小最终二进制并保持运行效率。
+- 日志错误使用 `.detach_and_log_err(cx)`，避免阻塞窗口创建，但也不会在控制台直接输出，便于排查应查看应用日志。
 
 **章节来源**
-- [src/main.rs:20-101](file://src/main.rs#L20-L101)
-- [build.rs:1-7](file://build.rs#L1-L7)
-- [src/main.rs:1-2](file://src/main.rs#L1-L2)
-- [Cargo.toml:33-42](file://Cargo.toml#L33-L42)
+- [src/main.rs:50-121](file://src/main.rs#L50-L121)
+- [src/main.rs:187-215](file://src/main.rs#L187-L215)
+- [build.rs:1-15](file://build.rs#L1-L15)
+- [Cargo.toml:58-69](file://Cargo.toml#L58-L69)
 
 ## 故障排查指南
 
 排查入口模块问题时，建议按以下顺序检查：
 
-1. 确认 `std::env::args_os()` 参数数量是否正确。
-2. 打印或断言 `initial_paths` 是否为空。
-3. 若按钮或快捷键无效，先确认 `actions!` 声明是否存在。
-4. 若 macOS 行为不一致，检查 `#[cfg(target_os = "macos")]` 分支是否遗漏。
-5. 若背景或标题栏表现异常，检查 `WindowOptions` 与 `#[cfg(target_os = "linux")]` 客户端装饰。
-6. 若路径未被打开，检查目标路径是否存在以及 `queue_open_paths` 是否被调用。
-7. 若 Windows 上意外弹出控制台，确认 `windows_subsystem` 属性仍然受 `target_os = "windows"` 保护。
-8. 若 MSVC 构建失败或产物不符合预期，检查 `CARGO_CFG_TARGET_ENV` 是否为 `msvc`，并确认 `build.rs` 没有被忽略。
-9. 若 `blurred` 效果在部分 Windows 设备上表现异常，先确认底层 `gpui_kit` 版本是否具备相应渲染能力，而不是继续在 `window_background()` 中退回 `MicaBackdrop`。
+1. 确认 `std::env::args_os()` 参数数量是否正确，`skip(1)` 后仍剩余有效参数。
+2. 断言 `initial_paths` 是否为空；若进入提取模式则为空，检查扩展名是否在 `EXTENSIONS` 中。
+3. 若按钮或快捷键无效，先确认 `actions!` 声明是否存在，再核对 `main.rs` 的 import。
+4. 若 macOS 行为不一致，检查 `#[cfg(target_os = "macos")]` 分支与 `bindings.extend` 扩展块。
+5. 若窗口背景或标题栏表现异常，检查两套 `WindowOptions` 块与 `#[cfg(target_os = "linux")]` 客户端装饰。
+6. 若路径未被打开，检查目标路径是否真实存在，以及 `queue_open_paths` 是否被调用。
+7. 若 macOS 上单击 Dock 打开的不是期望窗口，注意 `on_reopen` 固定跳转到配置窗口。
+8. 若 Windows 意外弹出控制台，确认 `windows_subsystem` 属性仍然受 `target_os = "windows"` 保护。
+9. 若 MSVC 构建失败或产物不符合预期，检查 `CARGO_CFG_TARGET_ENV` 是否为 `msvc`，并确认 `build.rs` 没有被忽略。
+10. 若 Windows 打包后无图标，确认 `assets/AppIcon.ico` 存在且目标为 Windows。
+11. 若 macOS 下归档窗口出现抖动，检查是否漏掉 `defer(show_archive_window_animated)`。
 
 **章节来源**
-- [src/main.rs:20-33](file://src/main.rs#L20-L33)
-- [src/main.rs:69-100](file://src/main.rs#L69-L100)
-- [src/main.rs:103-119](file://src/main.rs#L103-L119)
-- [src/main.rs:121-139](file://src/main.rs#L121-L139)
-- [build.rs:1-7](file://build.rs#L1-L7)
+- [src/main.rs:50-67](file://src/main.rs#L50-L67)
+- [src/main.rs:95-101](file://src/main.rs#L95-L101)
+- [src/main.rs:187-215](file://src/main.rs#L187-L215)
+- [build.rs:1-15](file://build.rs#L1-L15)
 - [src/main.rs:1-2](file://src/main.rs#L1-L2)
 
 ## 结论
 
-`src/main.rs` 是一个职责清晰、边界明确的启动模块。它把应用装配、平台背景、窗口大小、主题与全局快捷键组织在一起，把业务视图和业务动作留给 `src/app.rs` 与 `src/engine/`。本次仓库变更把应用入口相关的两个主题统一到同一文档下：
+`src/main.rs` 是一个职责清晰、边界明确的启动模块。它把应用装配、平台化生命周期、窗口尺寸、主题与全局快捷键组织在一起，把业务视图和业务动作留给 `src/app.rs` 与 `src/engine/`。本轮更新把应用入口相关的两个主题统一到同一文档下，并对关联行为做出重要修正：
 
 - `main.rs` 顶部通过 `windows_subsystem = "windows"` 在 Windows 非测试构建中隐藏控制台。
-- `window_background()` 已将 macOS 与 Windows 统一为 `Blurred`，不再分别为 Windows 单独维护 `MicaBackdrop`。
-- `build.rs` 在 MSVC 环境下注入 `/DEBUG:NONE`，绕过 PDB 尺寸限制，且不影响其他后端与 macOS 构建。
+- 关联行为已从启动阶段移除：不再自动登记扩展，文件关联登记交由设置窗口处理；入口层仅固定 `app_id = "zipbox"`。
+- macOS 的 `on_open_urls` 负责接收系统分发打开的 URL，转换为本地路径后复用已有异步应用或排队到 `pending_open`；`on_reopen` 则统一打开配置窗口。
+- `--extract-here` 与 `--extract-to-folder` 由 `ShellExtraction::from_flag` 解析，经 `ShellExtraction::supports` 过滤，最终作为 `extraction: Option<ShellExtraction>` 透传到 `open_archive_windows(...)`。
+- 跨平台背景策略已从早期的 `Blurred / MicaBackdrop / Transparent` 三分支统一为 `Opaque`，并在 macOS 上配合 `defer` 动画。
+- `build.rs` 在 Windows 目标嵌入图标，在 MSVC 后端注入 `/DEBUG:NONE`，互不干扰且不影响其他构建目标。
 
 其最值得注意的设计是：
 
-- 使用 `#[cfg(target_os = "...")]` 在不同平台生成不同的窗口背景与修饰。
+- 使用 `#[cfg(target_os = "...")]` 在不同平台生成不同的生命周期回调、背景与修饰。
 - 使用 `actions!` 宏集中声明 Action，再由 `register_keys` 绑定字符串快捷键，使跨平台快捷键映射集中在入口模块。
-- 通过 `exists()` 提前过滤无效路径，降低启动时的失败尝试。
-- 通过 `queue_open_paths` 把初始路径安全注入视图模型，避免在初始化阶段过早访问视图状态。
-- 通过 `build.rs` 与环境变量协作，仅在 MSVC 后端调整链接参数，不污染其他构建目标。
+- 通过 `skip(1)`、`peekable`、`filter` 的组合，在解析前就完成解压标志与路径的双重过滤。
+- 通过 `cx.set_global(settings)` 把设置暴露为全局单例，供后续视图按需读取。
+- 通过逐条 `open_archive_windows` 循环与 `queue_open_paths` 把初始路径安全注入视图模型，避免在初始化阶段过早访问视图状态。
+- 通过 `build.rs` 与环境变量协作，在 Windows 嵌入图标、在 MSVC 调整链接参数，且都不污染其他构建目标。
+- 通过 `ApplicationHandler` 风格的 `on_open_urls` / `on_reopen` 把系统事件与应用程序的生命周期解耦。
 
 对于想要扩展全局快捷键的开发者，只需遵循 `app.rs` 声明 → `main.rs` 导入 → `register_keys` 绑定 → 视图消费的标准流程，同时注意 macOS `cmd-*` 与 Windows/Linux `ctrl-*` 的修饰键差异即可。

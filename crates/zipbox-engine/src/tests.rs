@@ -61,6 +61,106 @@ fn zip_create_open_extract() {
 }
 
 #[test]
+fn zip_create_preserves_a_destination_created_during_compression() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("note.txt");
+    let directory = temp.path().join("photos");
+    write(&file, b"test file");
+    write(&directory.join("image.txt"), b"test directory");
+    let mut options = CreateOptions {
+        sources: vec![file, directory],
+        dest: temp.path().join("archive.zip"),
+        format: CreateFormat::Zip,
+        level: CompressionLevel::Normal,
+        zip_method: ZipMethod::Deflate,
+        password: None,
+        split_bytes: None,
+        include_hidden: true,
+        exclude_junk: false,
+    };
+    let cancel = AtomicBool::new(false);
+    let result = create_archive_noclobber(&options, &mut no_progress, &cancel).unwrap();
+    let archive = open_archive(&result.path, None, &mut no_progress).unwrap();
+    assert!(archive.entry_by_path("note.txt").is_some());
+    assert!(archive.entry_by_path("photos/image.txt").is_some());
+
+    let existing = temp.path().join("existing.zip");
+    options.dest = existing.clone();
+    let mut report = |_| {
+        if !existing.exists() {
+            write(&existing, b"keep this file");
+        }
+    };
+    assert!(create_archive_noclobber(&options, &mut report, &cancel).is_err());
+    assert_eq!(std::fs::read(existing).unwrap(), b"keep this file");
+}
+
+#[test]
+fn split_creation_preserves_existing_volumes_and_rolls_back_on_cancel() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("data.bin");
+    write(&source, &vec![7; 192 * 1024]);
+    let dest = temp.path().join("archive.zip");
+    let options = CreateOptions {
+        sources: vec![source],
+        dest,
+        format: CreateFormat::Zip,
+        level: CompressionLevel::Store,
+        zip_method: ZipMethod::Store,
+        password: None,
+        split_bytes: Some(64 * 1024),
+        include_hidden: true,
+        exclude_junk: false,
+    };
+    let cancel = AtomicBool::new(false);
+    let existing = temp.path().join("archive.zip.003");
+    write(&existing, b"old volume");
+    assert!(create_archive_noclobber(&options, &mut no_progress, &cancel).is_err());
+    assert_eq!(std::fs::read(&existing).unwrap(), b"old volume");
+    assert!(!temp.path().join("archive.zip.001").exists());
+    std::fs::remove_file(existing).unwrap();
+
+    let result = create_archive_noclobber(
+        &options,
+        &mut |update| {
+            if update.current.ends_with(".001") {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        },
+        &cancel,
+    );
+    assert!(matches!(result, Err(EngineError::Cancelled)));
+    assert!(!temp.path().join("archive.zip.001").exists());
+    cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+    let result = create_archive_noclobber(&options, &mut no_progress, &cancel).unwrap();
+    assert!(result.part_count > 1);
+    let second = temp.path().join("archive.zip.002");
+    assert_eq!(
+        ArchiveFormat::detect_file(&second),
+        Some(ArchiveFormat::Zip)
+    );
+    for part in [&result.path, &second] {
+        let archive = open_archive(part, None, &mut no_progress).unwrap();
+        assert_eq!(archive.display_path, result.path);
+        assert!(archive.is_split);
+        let entry = archive.entry_by_path("data.bin").unwrap();
+        let (bytes, truncated) = read_entry_bytes(&archive, entry, 192 * 1024, None).unwrap();
+        assert!(!truncated);
+        assert_eq!(bytes, vec![7; 192 * 1024]);
+    }
+
+    std::fs::remove_file(&second).unwrap();
+    let error = open_archive(&result.path, None, &mut no_progress)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("archive.zip.002"));
+    std::fs::remove_file(&result.path).unwrap();
+    let third = temp.path().join("archive.zip.003");
+    let error = open_archive(&third, None, &mut no_progress).err().unwrap();
+    assert!(error.to_string().contains("archive.zip.001"));
+}
+
+#[test]
 fn zip_encrypted() {
     let td = tempfile::tempdir().unwrap();
     let src = td.path().join("secret.txt");
@@ -150,7 +250,13 @@ fn sevenz_encrypted_and_split() {
         Ok(_) => panic!("expected password error"),
     };
     assert!(matches!(err, EngineError::PasswordRequired), "got {err:?}");
-    let opened = open_archive(&result.path, Some("pw123"), &mut no_progress).unwrap();
+    let second = td.path().join("archive.7z.002");
+    assert_eq!(
+        ArchiveFormat::detect_file(&second),
+        Some(ArchiveFormat::SevenZ)
+    );
+    let opened = open_archive(&second, Some("pw123"), &mut no_progress).unwrap();
+    assert_eq!(opened.display_path, result.path);
     assert!(opened.is_split);
     assert!(!opened.encrypted || opened.entries.iter().any(|e| e.encrypted));
     let out = td.path().join("extracted");

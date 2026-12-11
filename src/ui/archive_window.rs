@@ -1,16 +1,33 @@
 use super::*;
+use crate::theme::MOTION_SNAPPY;
 use std::collections::BTreeSet;
 
-const GRID_ROW_HEIGHT: f32 = 100.0;
-const GRID_MIN_WIDTH: f32 = 120.0;
-const GRID_GAP: f32 = 8.0;
+const GRID_ROW_HEIGHT: f32 = 112.0;
+const GRID_MIN_WIDTH: f32 = 104.0;
+const GRID_MAX_WIDTH: f32 = 128.0;
+const GRID_GAP: f32 = 12.0;
 const GRID_PADDING: f32 = WORKSPACE_GUTTER;
-const GRID_ROW_PADDING: f32 = 4.0;
+const GRID_ROW_PADDING: f32 = 6.0;
+const GRID_GLYPH_WELL: f32 = 72.0;
 const MARQUEE_THRESHOLD: f64 = 3.0;
 const MARQUEE_SCROLL_EDGE: f32 = 24.0;
 
+pub(super) fn archive_list_row_height(search_active: bool) -> f32 {
+    if search_active { 36.0 } else { 26.0 }
+}
+
 fn grid_tile_width(width: Pixels, columns: usize) -> Pixels {
-    (width - px(2.0 * GRID_PADDING + GRID_GAP * (columns - 1) as f32)) / columns as f32
+    ((width - px(2.0 * GRID_PADDING + GRID_GAP * (columns - 1) as f32)) / columns as f32)
+        .clamp(px(0.0), px(GRID_MAX_WIDTH))
+}
+
+pub(super) fn archive_focus_outline(color: Hsla, radius: f32) -> impl IntoElement {
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(px(radius))
+        .border_1()
+        .border_color(color)
 }
 
 #[derive(Clone, Copy)]
@@ -19,16 +36,10 @@ struct MarqueeLayout {
     offset: Point<Pixels>,
     mode: ArchiveViewMode,
     columns: usize,
+    row_height: f32,
 }
 
 impl MarqueeLayout {
-    fn row_height(self) -> f32 {
-        match self.mode {
-            ArchiveViewMode::List => ROW_HEIGHT,
-            ArchiveViewMode::Icons => GRID_ROW_HEIGHT,
-        }
-    }
-
     fn content_point(self, position: Point<Pixels>) -> Point<Pixels> {
         position.clamp(&self.viewport.origin, &self.viewport.bottom_right())
             - self.viewport.origin
@@ -36,13 +47,13 @@ impl MarqueeLayout {
     }
 
     fn item_bounds(self, index: usize) -> Bounds<Pixels> {
-        let row_top = px((index / self.columns) as f32 * self.row_height());
+        let row_top = px((index / self.columns) as f32 * self.row_height);
         match self.mode {
             ArchiveViewMode::List => Bounds::new(
                 point(px(LIST_ROW_PADDING), row_top + px(LIST_ROW_MARGIN)),
                 size(
                     self.viewport.size.width - px(2.0 * LIST_ROW_PADDING),
-                    px(ROW_HEIGHT - 2.0 * LIST_ROW_MARGIN),
+                    px(self.row_height - 2.0 * LIST_ROW_MARGIN),
                 ),
             ),
             ArchiveViewMode::Icons => {
@@ -60,7 +71,7 @@ impl MarqueeLayout {
     }
 
     fn item_at(self, position: Point<Pixels>, count: usize) -> Option<usize> {
-        let row = (f32::from(position.y) / self.row_height()).floor() as usize;
+        let row = (f32::from(position.y) / self.row_height).floor() as usize;
         let start = row.saturating_mul(self.columns).min(count);
         let end = start.saturating_add(self.columns).min(count);
         (start..end).find(|&index| self.item_bounds(index).contains(&position))
@@ -71,7 +82,7 @@ impl MarqueeLayout {
         rectangle: Bounds<Pixels>,
         count: usize,
     ) -> impl Iterator<Item = usize> {
-        let height = self.row_height();
+        let height = self.row_height;
         let start = ((f32::from(rectangle.top()) / height).floor() as usize)
             .saturating_mul(self.columns)
             .min(count);
@@ -221,6 +232,10 @@ impl ZipBoxApp {
         let count = tab.visible.len();
         let palette = self.palette;
         let scroll = tab.scroll.0.borrow().base_handle.clone();
+        let row_height = match mode {
+            ArchiveViewMode::List => archive_list_row_height(!tab.search.trim().is_empty()),
+            ArchiveViewMode::Icons => GRID_ROW_HEIGHT,
+        };
         let marquee = tab
             .marquee
             .as_ref()
@@ -234,6 +249,7 @@ impl ZipBoxApp {
                     offset: scroll.offset(),
                     mode,
                     columns,
+                    row_height,
                 };
                 if let Some((origin, pointer, true)) = marquee {
                     let rectangle = layout.rectangle(origin, layout.content_point(pointer));
@@ -408,6 +424,52 @@ impl ZipBoxApp {
             .max(1.0) as usize
     }
 
+    fn archive_view_segment(
+        id: &'static str,
+        icon: AppIcon,
+        tip: &'static str,
+        active: bool,
+        palette: Palette,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        let mut segment = h_flex()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(tip)
+            .aria_selected(active)
+            .size(px(26.0))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .text_color(if active {
+                palette.text
+            } else {
+                palette.secondary
+            })
+            .when(active, move |this| {
+                this.bg(if palette.dark {
+                    color(0x4A4A4C, 1.0)
+                } else {
+                    color(0xFFFFFF, 1.0)
+                })
+                .shadow_xs()
+            })
+            .when(!active, move |this| {
+                this.hover(move |style| style.bg(palette.accent_soft_strong))
+                    .active(move |style| style.bg(palette.selected))
+            })
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |style| style.bg(palette.hover))
+            .cursor_pointer()
+            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            .on_click(on_click)
+            .child(Icon::new(icon).size(px(15.0)));
+        segment.style().press_scale = Some((0.97, MOTION_SNAPPY));
+        segment
+    }
+
     pub(super) fn render_archive_view_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self
             .archive_window
@@ -422,29 +484,32 @@ impl ZipBoxApp {
                 h_flex()
                     .items_center()
                     .p(px(2.0))
-                    .rounded(px(RADIUS_GROUP))
+                    .rounded_full()
                     .bg(palette.hover)
-                    .child(
-                        icon_button("archive-view-list", AppIcon::List, "列表视图")
-                            .size(px(26.0))
-                            .selected(mode == ArchiveViewMode::List)
-                            .toggled(mode == ArchiveViewMode::List)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_archive_view_mode(ArchiveViewMode::List, window, cx)
-                            })),
-                    )
-                    .child(
-                        icon_button("archive-view-icons", AppIcon::LayoutGrid, "图标视图")
-                            .size(px(26.0))
-                            .selected(mode == ArchiveViewMode::Icons)
-                            .toggled(mode == ArchiveViewMode::Icons)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_archive_view_mode(ArchiveViewMode::Icons, window, cx)
-                            })),
-                    ),
+                    .child(Self::archive_view_segment(
+                        "archive-view-list",
+                        AppIcon::List,
+                        "列表视图",
+                        mode == ArchiveViewMode::List,
+                        palette,
+                        cx.listener(|this, _, window, cx| {
+                            this.set_archive_view_mode(ArchiveViewMode::List, window, cx)
+                        }),
+                    ))
+                    .child(Self::archive_view_segment(
+                        "archive-view-icons",
+                        AppIcon::LayoutGrid,
+                        "图标视图",
+                        mode == ArchiveViewMode::Icons,
+                        palette,
+                        cx.listener(|this, _, window, cx| {
+                            this.set_archive_view_mode(ArchiveViewMode::Icons, window, cx)
+                        }),
+                    )),
             )
             .child(
                 icon_button("archive-sort", AppIcon::ArrowUpDown, "排序方式")
+                    .size(px(26.0))
                     .aria_expanded(
                         self.menu
                             .as_ref()
@@ -474,7 +539,7 @@ impl ZipBoxApp {
                     .when(!tab.visible.is_empty(), |this| {
                         this.child(self.render_column_header(tab.id, compact, cx))
                     })
-                    .child(self.render_archive_list(tab, compact, window.is_window_active(), cx))
+                    .child(self.render_archive_list(tab, compact, window, cx))
                     .into_any_element(),
                 ArchiveViewMode::Icons => {
                     self.render_archive_grid(tab, window, cx).into_any_element()
@@ -547,14 +612,11 @@ impl ZipBoxApp {
                         h_flex()
                             .gap(px(8.0))
                             .when(can_retry, |this| {
-                                this.child(
-                                    kit_button("archive-retry-open")
-                                        .outline()
-                                        .label("重试")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.retry_open_archive(window, cx)
-                                        })),
-                                )
+                                this.child(kit_button("archive-retry-open").label("重试").on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.retry_open_archive(window, cx)
+                                    }),
+                                ))
                             })
                             .child(
                                 kit_button("archive-choose-other")
@@ -573,15 +635,213 @@ impl ZipBoxApp {
             .min_h_0()
             .when_some(toolbar, |this, toolbar| this.child(toolbar))
             .child(
-                div()
-                    .id("archive-workspace-content")
+                h_flex()
                     .flex_1()
-                    .min_w_0()
                     .min_h_0()
                     .w_full()
-                    .bg(palette.panel)
-                    .child(content),
+                    .items_stretch()
+                    .child(
+                        div()
+                            .id("archive-workspace-content")
+                            .flex_1()
+                            .h_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .bg(palette.panel)
+                            .child(content),
+                    )
+                    .when(self.preview_sidebar_open, |this| {
+                        this.child(self.render_preview_sidebar(cx))
+                    }),
             )
+    }
+
+    fn render_preview_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = self.palette;
+        let preview = self.sidebar_preview.as_ref();
+        let current_dir = self
+            .active_tab()
+            .map(|tab| tab.current_dir.clone())
+            .unwrap_or_default();
+        let (header_icon, header_color, header_title, header_subtitle) = preview.map_or_else(
+            || {
+                (
+                    AppIcon::PanelRight,
+                    palette.secondary,
+                    "预览".to_string(),
+                    String::new(),
+                )
+            },
+            |preview| {
+                let visual = file_visual_for(
+                    &preview.row.path,
+                    preview.row.is_dir,
+                    palette.accent,
+                    palette.dark,
+                );
+                (
+                    visual.icon,
+                    if preview.row.is_dir {
+                        palette.selection_indicator
+                    } else {
+                        visual.color
+                    },
+                    preview.row.name.clone(),
+                    preview
+                        .row
+                        .parent_hint
+                        .clone()
+                        .filter(|path| !path.is_empty())
+                        .unwrap_or_else(|| {
+                            if current_dir.is_empty() {
+                                "根目录".to_string()
+                            } else {
+                                current_dir.clone()
+                            }
+                        }),
+                )
+            },
+        );
+        let (selected_count, _) = self.selection_summary();
+        let body: AnyElement = match preview {
+            Some(preview) => sidebar_preview_body(preview, palette, cx),
+            None if selected_count > 1 => v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap(px(8.0))
+                .p(px(16.0))
+                .child(
+                    Icon::new(AppIcon::PanelRight)
+                        .size(px(28.0))
+                        .text_color(palette.tertiary),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_medium()
+                        .text_color(palette.secondary)
+                        .child(format!("已选择 {} 项", format_count(selected_count))),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .line_height(px(15.0))
+                        .text_color(palette.tertiary)
+                        .text_center()
+                        .child("侧栏仅支持预览单个文件"),
+                )
+                .into_any_element(),
+            None => v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap(px(8.0))
+                .p(px(16.0))
+                .child(
+                    Icon::new(AppIcon::PanelRight)
+                        .size(px(28.0))
+                        .text_color(palette.tertiary),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_medium()
+                        .text_color(palette.secondary)
+                        .child("选择一个文件以查看预览"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .line_height(px(15.0))
+                        .text_color(palette.tertiary)
+                        .text_center()
+                        .child("支持文本、图片与内部压缩包"),
+                )
+                .into_any_element(),
+        };
+        let footer = preview
+            .filter(|preview| !preview.row.is_dir)
+            .map(|preview| {
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .border_t_1()
+                    .border_color(palette.separator)
+                    .text_size(px(10.5))
+                    .text_color(palette.tertiary)
+                    .child(if preview.row.is_archive {
+                        "内部压缩包".to_string()
+                    } else {
+                        format_size(preview.row.size)
+                    })
+                    .when_some(preview.row.modified, |this, modified| {
+                        this.child("·").child(format_date(Some(modified)))
+                    })
+            });
+        v_flex()
+            .id("preview-sidebar")
+            .w(px(300.0))
+            .h_full()
+            .flex_shrink_0()
+            .border_l_1()
+            .border_color(palette.separator)
+            .bg(palette.panel)
+            .child(
+                h_flex()
+                    .h(px(44.0))
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(14.0))
+                    .border_b_1()
+                    .border_color(palette.separator)
+                    .child(
+                        Icon::new(header_icon)
+                            .size(px(18.0))
+                            .text_color(header_color),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_medium()
+                                    .child(header_title),
+                            )
+                            .when(!header_subtitle.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(10.5))
+                                        .text_color(palette.secondary)
+                                        .child(header_subtitle),
+                                )
+                            }),
+                    )
+                    .child(
+                        icon_button("preview-sidebar-close", AppIcon::X, "收起预览侧栏").on_click(
+                            cx.listener(|this, _, _, cx| this.toggle_preview_sidebar(cx)),
+                        ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .p(px(12.0))
+                    .child(body),
+            )
+            .children(footer)
+            .into_any_element()
     }
 
     fn render_archive_grid(
@@ -595,8 +855,12 @@ impl ZipBoxApp {
         let rows = tab.visible.clone();
         let search_query = tab.search.trim().to_lowercase();
         let selection = tab.selection.clone();
+        let selection_active = window.is_window_active() && self.list_focus.is_focused(window);
+        let keyboard_focused = selection_active && window.last_input_was_keyboard();
+        let focused_path = tab.preview_path.clone().filter(|_| keyboard_focused);
         let marquee_active = tab.marquee.is_some();
         let count = rows.len();
+        let show_view_focus = keyboard_focused && (focused_path.is_none() || count == 0);
         let columns = self.archive_grid_columns(window);
         let tile_width = grid_tile_width(window.viewport_size().width, columns);
         let weak = cx.entity().downgrade();
@@ -654,12 +918,15 @@ impl ZipBoxApp {
                 let pos = {
                     let state = tab.scroll.0.borrow();
                     let bounds = state.base_handle.bounds();
-                    let x = bounds.left()
-                        + bounds.size.width * ((index % columns) as f32 + 0.5) / columns as f32;
-                    let y = bounds.top()
-                        + state.base_handle.offset().y
-                        + px((index / columns) as f32 * GRID_ROW_HEIGHT + GRID_ROW_HEIGHT / 2.0);
-                    point(x, y.clamp(bounds.top(), bounds.bottom()))
+                    let layout = MarqueeLayout {
+                        viewport: bounds,
+                        offset: state.base_handle.offset(),
+                        mode: ArchiveViewMode::Icons,
+                        columns,
+                        row_height: GRID_ROW_HEIGHT,
+                    };
+                    let center = layout.item_bounds(index).center() + bounds.origin + layout.offset;
+                    center.clamp(&bounds.origin, &bounds.bottom_right())
                 };
                 this.open_row_menu(tab_id, row, pos, window, cx);
                 cx.stop_propagation();
@@ -695,6 +962,8 @@ impl ZipBoxApp {
                                                 tile_width,
                                                 palette,
                                                 &search_query,
+                                                selection_active,
+                                                focused_path.as_ref() == Some(&rows[index].path),
                                                 weak.clone(),
                                             )
                                         }))
@@ -714,20 +983,23 @@ impl ZipBoxApp {
                     cx,
                 ))
             })
+            .when(show_view_focus, |this| {
+                this.child(archive_focus_outline(palette.selection_indicator, 0.0))
+            })
     }
 
     pub(super) fn render_archive_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
         let bar = h_flex()
-            .h(px(32.0))
+            .h(px(30.0))
             .flex_shrink_0()
             .items_center()
             .gap(px(12.0))
             .px(px(WORKSPACE_GUTTER))
             .border_t_1()
             .border_color(palette.separator)
-            .bg(palette.toolbar)
-            .text_size(px(12.0))
+            .bg(palette.background)
+            .text_size(px(TEXT_CAPTION))
             .text_color(palette.secondary);
         if self.quicklook.is_none()
             && let Some(job) = &self.job
@@ -818,6 +1090,107 @@ impl ZipBoxApp {
     }
 }
 
+fn archive_tile_glyph(visual: FileVisual, is_dir: bool, palette: Palette) -> impl IntoElement {
+    div()
+        .relative()
+        .w(px(56.0))
+        .h(px(56.0))
+        .flex_shrink_0()
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let at = |x, y| bounds.origin + point(px(x), px(y));
+                    if is_dir {
+                        let mut folder = PathBuilder::fill();
+                        folder.move_to(at(7.0, 15.0));
+                        folder.line_to(at(20.0, 15.0));
+                        folder.curve_to(at(25.0, 18.0), at(23.0, 15.0));
+                        folder.line_to(at(28.0, 21.0));
+                        folder.line_to(at(50.0, 21.0));
+                        folder.curve_to(at(55.0, 26.0), at(55.0, 21.0));
+                        folder.line_to(at(55.0, 49.0));
+                        folder.line_to(at(1.0, 49.0));
+                        folder.line_to(at(1.0, 21.0));
+                        folder.curve_to(at(7.0, 15.0), at(1.0, 15.0));
+                        folder.close();
+                        if let Ok(path) = folder.build() {
+                            window.paint_path(
+                                path,
+                                palette.info.blend(palette.control.opacity(0.60)),
+                            );
+                        }
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(at(1.0, 24.0), size(px(54.0), px(30.0))),
+                                palette.info.blend(palette.control_foreground.opacity(0.20)),
+                            )
+                            .corner_radii(px(5.0)),
+                        );
+                    } else {
+                        let mut page = PathBuilder::fill();
+                        page.move_to(at(13.0, 5.0));
+                        page.line_to(at(34.0, 5.0));
+                        page.line_to(at(47.0, 18.0));
+                        page.line_to(at(47.0, 49.0));
+                        page.curve_to(at(42.0, 54.0), at(47.0, 54.0));
+                        page.line_to(at(13.0, 54.0));
+                        page.curve_to(at(8.0, 49.0), at(8.0, 54.0));
+                        page.line_to(at(8.0, 10.0));
+                        page.curve_to(at(13.0, 5.0), at(8.0, 5.0));
+                        page.close();
+                        let mut edge = PathBuilder::stroke(px(1.0));
+                        edge.add_polygon(
+                            &[
+                                at(13.0, 5.0),
+                                at(34.0, 5.0),
+                                at(47.0, 18.0),
+                                at(47.0, 49.0),
+                                at(42.0, 54.0),
+                                at(13.0, 54.0),
+                                at(8.0, 49.0),
+                                at(8.0, 10.0),
+                            ],
+                            true,
+                        );
+                        if let Ok(path) = page.build() {
+                            window.paint_path(path, palette.popover.blend(palette.hover));
+                        }
+                        if let Ok(path) = edge.build() {
+                            window.paint_path(path, palette.border);
+                        }
+                        let mut fold = PathBuilder::fill();
+                        fold.add_polygon(&[at(34.0, 5.0), at(47.0, 18.0), at(34.0, 18.0)], true);
+                        if let Ok(path) = fold.build() {
+                            window.paint_path(path, palette.text.opacity(0.18));
+                        }
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .when(!is_dir, |this| {
+            let mark = match visual.icon {
+                AppIcon::FileArchive => AppIcon::Archive,
+                AppIcon::FileImage => AppIcon::Image,
+                AppIcon::FileVideoCamera => AppIcon::Video,
+                AppIcon::FileMusic => AppIcon::Music,
+                AppIcon::FileCode => AppIcon::Code,
+                AppIcon::FileBraces => AppIcon::Braces,
+                AppIcon::FileSpreadsheet => AppIcon::Table,
+                AppIcon::FileBox => AppIcon::Package,
+                _ => AppIcon::TextAlignStart,
+            };
+            this.child(
+                div().absolute().left(px(18.0)).top(px(24.0)).child(
+                    Icon::new(mark)
+                        .size(px(20.0))
+                        .text_color(visual.color.blend(palette.text.opacity(0.28))),
+                ),
+            )
+        })
+}
+
 fn render_archive_tile(
     row: &RowData,
     index: usize,
@@ -828,10 +1201,14 @@ fn render_archive_tile(
     tile_width: Pixels,
     palette: Palette,
     search_query: &str,
+    selection_active: bool,
+    focused: bool,
     weak: WeakEntity<ZipBoxApp>,
 ) -> AnyElement {
-    let (name, parent) = archive_search_labels(row, search_query, palette, false);
     let selected = selection.contains(&row.path);
+    let on_accent = selected && selection_active;
+    let (label_fill, label_text) = palette.table_selection(selection_active);
+    let (name, parent) = archive_search_labels(row, search_query, palette, on_accent);
     let visual = file_visual_for(&row.path, row.is_dir, palette.accent, palette.dark);
     let drag_paths = if selected && !marquee_active {
         selection.iter().cloned().collect::<Vec<_>>()
@@ -877,37 +1254,10 @@ fn render_archive_tile(
         .w(tile_width)
         .flex_shrink_0()
         .min_w_0()
-        .relative()
+        .group("archive-tile")
         .items_center()
-        .justify_center()
-        .gap(px(5.0))
-        .p(px(8.0))
-        .rounded(px(RADIUS_INNER))
-        .border_1()
-        .border_color(if selected {
-            palette.selection_indicator.opacity(0.55)
-        } else {
-            transparent_black()
-        })
-        .bg(if selected {
-            palette.selected
-        } else {
-            transparent_black()
-        })
-        .hover(move |this| {
-            this.bg(if selected {
-                palette.selected_hover
-            } else {
-                palette.hover
-            })
-        })
-        .active(move |this| {
-            this.bg(if selected {
-                palette.selected_hover
-            } else {
-                palette.accent_soft_strong
-            })
-        })
+        .gap(px(2.0))
+        .px(px(4.0))
         .cursor_pointer()
         .on_click(move |event, window, cx| {
             let _ = click.update(cx, |this, cx| {
@@ -950,43 +1300,225 @@ fn render_archive_tile(
                 .ok()
                 .flatten()
         })
-        .when(row.encrypted, |this| {
-            this.child(
-                div().absolute().top(px(8.0)).right(px(8.0)).child(
-                    Icon::new(AppIcon::Lock)
-                        .size(px(12.0))
-                        .text_color(palette.warning_text),
-                ),
-            )
-        })
         .child(
-            Icon::new(visual.icon)
-                .size(px(38.0))
-                .text_color(visual.color),
+            div()
+                .relative()
+                .w(px(GRID_GLYPH_WELL))
+                .max_w_full()
+                .h(px(66.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(RADIUS_INNER))
+                .when(selected, |this| this.bg(palette.table_selection_inactive))
+                .when(!selected, |this| {
+                    this.group_hover("archive-tile", move |style| style.bg(palette.hover))
+                })
+                .child(archive_tile_glyph(visual, row.is_dir, palette))
+                .when(row.encrypted, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .bottom(px(5.0))
+                            .right(px(3.0))
+                            .p(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(palette.panel)
+                            .child(
+                                Icon::new(AppIcon::Lock)
+                                    .size(px(12.0))
+                                    .text_color(palette.warning_text),
+                            ),
+                    )
+                })
+                .when(focused, |this| {
+                    this.child(archive_focus_outline(
+                        palette.selection_indicator,
+                        RADIUS_INNER,
+                    ))
+                }),
         )
         .child(
             div()
-                .w_full()
+                .max_w_full()
                 .truncate()
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded_full()
                 .text_center()
-                .text_size(px(12.0))
-                .when(row.is_dir, |this| this.font_medium())
+                .text_size(px(TEXT_CAPTION))
+                .line_height(px(16.0))
+                .when(selected, |this| this.bg(label_fill).text_color(label_text))
                 .child(name),
         )
-        .child(
-            div()
-                .w_full()
-                .truncate()
-                .text_center()
-                .text_size(px(11.0))
-                .text_color(palette.tertiary)
-                .child(parent.unwrap_or_else(|| {
-                    StyledText::new(if row.is_dir {
-                        "文件夹".to_string()
-                    } else {
-                        format_size(row.size)
-                    })
-                })),
-        )
+        .when_some(parent, |this, parent| {
+            let parent = if on_accent {
+                // The parent path is outside the blue filename label.
+                archive_search_labels(row, search_query, palette, false)
+                    .1
+                    .unwrap_or(parent)
+            } else {
+                parent
+            };
+            this.child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_center()
+                    .text_size(px(11.0))
+                    .line_height(px(14.0))
+                    .text_color(palette.secondary)
+                    .child(parent),
+            )
+        })
         .into_any_element()
+}
+
+fn sidebar_preview_body(preview: &SidebarPreview, palette: Palette, cx: &App) -> AnyElement {
+    if preview.password_needed {
+        return v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            .p(px(8.0))
+            .child(
+                Icon::new(AppIcon::Lock)
+                    .size(px(26.0))
+                    .text_color(palette.warning_text),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_medium()
+                    .child("此文件已加密"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .line_height(px(15.0))
+                    .text_color(palette.secondary)
+                    .text_center()
+                    .child("双击列表中的文件以输入密码"),
+            )
+            .into_any_element();
+    }
+    if let Some(error) = &preview.error {
+        return error_state(error.clone(), palette).into_any_element();
+    }
+    if preview.row.is_dir {
+        return v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            .child(
+                Icon::new(AppIcon::FolderOpen)
+                    .size(px(34.0))
+                    .text_color(palette.selection_indicator),
+            )
+            .child(div().text_size(px(12.5)).font_medium().child("文件夹"))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(palette.tertiary)
+                    .child("双击进入文件夹"),
+            )
+            .into_any_element();
+    }
+    match &preview.payload {
+        Some(PreviewPayload::Image { path }) => div()
+            .size_full()
+            .rounded(px(10.0))
+            .bg(palette.hover)
+            .overflow_hidden()
+            .child(img(path.clone()).object_fit(ObjectFit::Contain).size_full())
+            .into_any_element(),
+        Some(PreviewPayload::Text { content, .. }) => div()
+            .id("sidebar-preview-text")
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(px(11.5))
+                    .line_height(px(17.0))
+                    .text_color(palette.text)
+                    .child(content.clone()),
+            )
+            .into_any_element(),
+        Some(PreviewPayload::Markdown { content, .. }) => div()
+            .id("sidebar-preview-markdown")
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                TextView::markdown(
+                    ElementId::Name(SharedString::from("sidebar-preview-markdown-content")),
+                    content.clone(),
+                )
+                .selectable(true)
+                .text_size(px(12.0)),
+            )
+            .into_any_element(),
+        Some(PreviewPayload::Binary { hex, .. }) => div()
+            .id("sidebar-preview-binary")
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(px(10.0))
+                    .line_height(px(14.0))
+                    .text_color(palette.secondary)
+                    .child(hex.clone()),
+            )
+            .into_any_element(),
+        Some(PreviewPayload::Archive { format, size }) => v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            .child(
+                Icon::new(AppIcon::FileArchive)
+                    .size(px(40.0))
+                    .text_color(palette.secondary),
+            )
+            .child(div().text_size(px(14.0)).font_medium().child("内部压缩包"))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(palette.tertiary)
+                    .child(format!("{} · {}", format.label(), format_size(*size))),
+            )
+            .into_any_element(),
+        Some(PreviewPayload::Unsupported { reason }) => {
+            error_state(reason.clone(), palette).into_any_element()
+        }
+        None if preview.loading => v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            .child(Spinner::new().color(palette.accent))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(palette.secondary)
+                    .child("正在载入…"),
+            )
+            .into_any_element(),
+        None => v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(palette.secondary)
+                    .child("无法预览此文件"),
+            )
+            .into_any_element(),
+    }
 }

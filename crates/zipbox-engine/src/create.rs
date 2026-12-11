@@ -678,6 +678,7 @@ fn split_temp_file(
     temp: &mut NamedTempFile,
     dest: &Path,
     chunk_size: u64,
+    overwrite: bool,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(ProgressUpdate),
 ) -> EngineResult<Vec<PathBuf>> {
@@ -689,59 +690,110 @@ fn split_temp_file(
     };
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
-    remove_existing_parts(dest);
+    if overwrite {
+        remove_existing_parts(dest);
+    } else {
+        let prefix = format!("{name}.");
+        for entry in std::fs::read_dir(parent)? {
+            let entry = entry?;
+            let filename = entry.file_name();
+            let filename = filename.to_string_lossy();
+            let Some(head) = filename.get(..prefix.len()) else {
+                continue;
+            };
+            if head.eq_ignore_ascii_case(&prefix)
+                && filename[prefix.len()..].len() >= 3
+                && filename[prefix.len()..]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit())
+            {
+                return Err(output_error(std::io::ErrorKind::AlreadyExists.into()));
+            }
+        }
+    }
     let total = temp.as_file().metadata()?.len();
+    let count = total.div_ceil(chunk_size) as usize;
     temp.as_file_mut().seek(SeekFrom::Start(0))?;
     let mut parts = Vec::new();
-    let mut buffer = vec![0u8; 1024 * 1024];
-    let mut index = 1usize;
-    let mut written_total = 0u64;
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            for part in &parts {
-                let _ = std::fs::remove_file(part);
+    let result = (|| -> EngineResult<()> {
+        let mut buffer = vec![0u8; 1024 * 1024];
+        let mut written = 0;
+        for index in 1..=count {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(EngineError::Cancelled);
             }
-            return Err(EngineError::Cancelled);
-        }
-        let part_path = parent.join(format!("{name}.{index:03}"));
-        let mut out = File::create(&part_path)?;
-        let mut part_written = 0u64;
-        while part_written < chunk_size {
-            let want = (chunk_size - part_written).min(buffer.len() as u64) as usize;
-            let n = temp.as_file_mut().read(&mut buffer[..want])?;
-            if n == 0 {
-                break;
+            let part_name = format!("{name}.{index:03}");
+            let part_path = parent.join(&part_name);
+            let mut out = if overwrite {
+                File::create(&part_path)?
+            } else {
+                File::create_new(&part_path).map_err(output_error)?
+            };
+            parts.push(part_path);
+            let mut remaining = chunk_size.min(total - written);
+            while remaining > 0 {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(EngineError::Cancelled);
+                }
+                let size = remaining.min(buffer.len() as u64) as usize;
+                temp.as_file_mut().read_exact(&mut buffer[..size])?;
+                out.write_all(&buffer[..size])?;
+                written += size as u64;
+                remaining -= size as u64;
+                progress(ProgressUpdate {
+                    done: written,
+                    total,
+                    current: part_name.clone(),
+                    files_done: index - usize::from(remaining > 0),
+                    files_total: count,
+                });
             }
-            out.write_all(&buffer[..n])?;
-            part_written += n as u64;
-            written_total += n as u64;
-            progress(ProgressUpdate {
-                done: written_total,
-                total,
-                current: part_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-                files_done: index - 1,
-                files_total: total.div_ceil(chunk_size) as usize,
-            });
+            out.flush()?;
         }
-        out.flush()?;
-        drop(out);
-        if part_written == 0 {
-            let _ = std::fs::remove_file(&part_path);
-            break;
+        Ok(())
+    })();
+    if result.is_err() {
+        for part in &parts {
+            let _ = std::fs::remove_file(part);
         }
-        parts.push(part_path);
-        index += 1;
     }
-    Ok(parts)
+    result.map(|()| parts)
+}
+
+fn output_error(error: std::io::Error) -> EngineError {
+    if error.kind() == std::io::ErrorKind::AlreadyExists {
+        EngineError::message("目标文件或分卷已存在，请选择其他文件名")
+    } else {
+        EngineError::Io(error)
+    }
 }
 
 pub fn create_archive(
     options: &CreateOptions,
     progress: ProgressCallback<'_>,
     cancel: &AtomicBool,
+) -> EngineResult<CreateResult> {
+    create_archive_impl(options, progress, cancel, true)
+}
+
+pub fn create_archive_noclobber(
+    options: &CreateOptions,
+    progress: ProgressCallback<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<CreateResult> {
+    match options.dest.symlink_metadata() {
+        Ok(_) => return Err(output_error(std::io::ErrorKind::AlreadyExists.into())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    create_archive_impl(options, progress, cancel, false)
+}
+
+fn create_archive_impl(
+    options: &CreateOptions,
+    progress: ProgressCallback<'_>,
+    cancel: &AtomicBool,
+    overwrite: bool,
 ) -> EngineResult<CreateResult> {
     if options.sources.is_empty() {
         return Err(EngineError::message("请选择要压缩的文件或文件夹"));
@@ -786,14 +838,22 @@ pub fn create_archive(
         CreateFormat::TarGz => write_tar_gz(&mut temp, &plan, options, &mut tracker, cancel),
     };
     let (files, dirs) = result?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(EngineError::Cancelled);
+    }
     temp.as_file().sync_all().ok();
     let part_count;
     let final_path;
     if let Some(chunk_size) = options.split_bytes {
         tracker.emit(true);
-        let parts = split_temp_file(&mut temp, &options.dest, chunk_size, cancel, &mut |p| {
-            (progress)(p)
-        })?;
+        let parts = split_temp_file(
+            &mut temp,
+            &options.dest,
+            chunk_size,
+            overwrite,
+            cancel,
+            progress,
+        )?;
         part_count = parts.len();
         final_path = parts
             .first()
@@ -801,11 +861,16 @@ pub fn create_archive(
             .unwrap_or_else(|| options.dest.clone());
     } else {
         part_count = 1;
-        if options.dest.exists() {
-            std::fs::remove_file(&options.dest)?;
+        if overwrite {
+            if options.dest.exists() {
+                std::fs::remove_file(&options.dest)?;
+            }
+            temp.persist(&options.dest)
+                .map_err(|error| EngineError::Io(error.error))?;
+        } else {
+            temp.persist_noclobber(&options.dest)
+                .map_err(|error| output_error(error.error))?;
         }
-        temp.persist(&options.dest)
-            .map_err(|e| EngineError::Io(e.error))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

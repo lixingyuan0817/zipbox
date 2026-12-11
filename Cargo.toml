@@ -7,12 +7,18 @@ description = "ZipBox — a beautiful, fast archive manager built with GPUI"
 license = "MIT"
 
 [workspace]
-members = ["crates/zipbox-engine"]
+members = [
+    "crates/zipbox-engine",
+    "crates/zipbox-platform",
+    "crates/zipbox-platform-macos",
+    "crates/zipbox-platform-windows",
+]
 resolver = "3"
 
 [dependencies]
 gpui-kit = "0.13.0"
 zipbox-engine = { path = "crates/zipbox-engine" }
+zipbox-platform = { path = "crates/zipbox-platform" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde", "clock"] }
@@ -22,19 +28,12 @@ open = "5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 url = "2"
-block2 = "0.6"
-core-foundation = "0.10"
-futures-channel = "0.3"
-objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSAnimation", "NSAnimationContext", "NSApplication", "NSView", "NSWindow", "NSWorkspace", "block2", "objc2-uniform-type-identifiers"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL", "NSError", "NSSet"] }
-objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTType"] }
 raw-window-handle = "0.6"
+zipbox-platform-macos = { path = "crates/zipbox-platform-macos" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-winreg = "0.56"
 raw-window-handle = "0.6"
-windows-sys = { version = "0.61", features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+zipbox-platform-windows = { path = "crates/zipbox-platform-windows" }
 
 [build-dependencies]
 winresource = "0.1"
@@ -43,6 +42,7 @@ winresource = "0.1"
 gpui-pre = { path = "vendor/gpui-pre" }
 gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
 gpui-pre-d3d11 = { path = "vendor/gpui-pre-d3d11" }
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
 
 [profile.release]
 lto = "thin"

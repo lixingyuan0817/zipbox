@@ -56,12 +56,11 @@ impl ArchiveFormat {
     }
 
     pub fn from_path(path: &Path) -> Option<Self> {
-        let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
-        let name = strip_volume_suffix(&name);
-        Self::from_name(&name)
+        Self::from_name(&path.file_name()?.to_string_lossy())
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
+        let name = split_volume_name(name).map_or(name, |(base, _)| base);
         let name = name.to_ascii_lowercase();
         if name.ends_with(".tar.gz") || name.ends_with(".tgz") || name.ends_with(".tar.z") {
             return Some(Self::TarGz);
@@ -102,15 +101,30 @@ impl ArchiveFormat {
     }
 
     pub fn detect_file(path: &Path) -> Option<Self> {
-        Self::from_path(path).or_else(|| sniff_format(path))
+        Self::from_path(path)
+            .or_else(|| first_volume_path(path).and_then(|first| sniff_format(&first)))
+            .or_else(|| sniff_format(path))
     }
 }
 
-fn strip_volume_suffix(name: &str) -> String {
-    if let Some(stripped) = name.strip_suffix(".001") {
-        return stripped.to_string();
+pub(super) fn split_volume_name(name: &str) -> Option<(&str, usize)> {
+    let (base, suffix) = name.rsplit_once('.')?;
+    let index = suffix.parse::<usize>().ok()?;
+    if base.is_empty() || index == 0 || suffix != format!("{index:03}") {
+        return None;
     }
-    name.to_string()
+    Some((base, index))
+}
+
+pub fn first_volume_path(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let (base, index) = split_volume_name(name)?;
+    let first = path.with_file_name(format!("{base}.001"));
+    if index == 1 || ArchiveFormat::from_name(base).is_some() || sniff_format(&first).is_some() {
+        Some(first)
+    } else {
+        None
+    }
 }
 
 pub fn sniff_format(path: &Path) -> Option<ArchiveFormat> {

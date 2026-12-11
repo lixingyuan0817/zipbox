@@ -2,7 +2,7 @@ use std::path::Path;
 
 use gpui_kit::{BackgroundExecutor, Window};
 
-use super::{FormatAssociation, ShellExtraction, ShellMenuLocation};
+use super::{FormatAssociation, ShellMenuAction, ShellMenuLocation};
 
 pub(super) fn is_registered() -> bool {
     false
@@ -27,13 +27,13 @@ pub(super) fn request_default(
     Err("当前平台请通过系统文件管理器设置默认打开方式。".to_string())
 }
 
-pub(super) fn context_menu_present(location: ShellMenuLocation, _action: ShellExtraction) -> bool {
+pub(super) fn context_menu_present(location: ShellMenuLocation, _action: ShellMenuAction) -> bool {
     match location {}
 }
 
 pub(super) async fn set_context_menu(
     location: ShellMenuLocation,
-    _action: ShellExtraction,
+    _action: ShellMenuAction,
     _enabled: bool,
     _executor: &BackgroundExecutor,
 ) -> Result<(), String> {

@@ -3,129 +3,26 @@ use std::path::Path;
 
 use gpui_kit::{App, BackgroundExecutor, Window};
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use raw_window_handle::HasWindowHandle;
 #[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "macos")]
-use macos as backend;
+use zipbox_platform_macos as backend;
 #[cfg(target_os = "windows")]
-mod windows;
-#[cfg(target_os = "windows")]
-use windows as backend;
+use zipbox_platform_windows as backend;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod unsupported;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use unsupported as backend;
 
-pub(crate) const SUPPORTS_FILE_ASSOCIATIONS: bool =
-    cfg!(any(target_os = "macos", target_os = "windows"));
-pub(crate) const DEFAULT_APPS_HINT: Option<&str> = if cfg!(target_os = "windows") {
-    Some("点击格式右侧的「设为默认」。需要 Windows 确认时，请选择 ZipBox 并点击「始终」。")
-} else {
-    None
+pub(crate) use zipbox_platform::{
+    DEFAULT_APPS_HINT, EXTENSIONS, FormatAssociation, MONO_FONT_FAMILY, PRIMARY_SHORTCUT_MODIFIER,
+    SUPPORTS_FILE_ASSOCIATIONS, ShellExtraction, ShellMenuAction, ShellMenuLocation,
 };
+
 pub(crate) const SHOW_ARCHIVE_ON_CREATE: bool = !cfg!(target_os = "macos");
-pub(crate) const PRIMARY_SHORTCUT_MODIFIER: &str = if cfg!(target_os = "macos") {
-    "⌘"
-} else {
-    "Ctrl+"
-};
-pub(crate) const MONO_FONT_FAMILY: &str = if cfg!(target_os = "macos") {
-    "SF Mono"
-} else if cfg!(target_os = "windows") {
-    "Cascadia Mono"
-} else {
-    "JetBrains Mono"
-};
-
-pub(crate) const EXTENSIONS: &[&str] =
-    &["zip", "7z", "rar", "tar", "tgz", "gz", "bz2", "xz", "zst"];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ShellExtraction {
-    Here,
-    InFolder,
-}
-
-impl ShellExtraction {
-    const HERE_FLAG: &str = "--extract-here";
-    const FOLDER_FLAG: &str = "--extract-to-folder";
-
-    pub(crate) fn from_flag(flag: &str) -> Option<Self> {
-        match flag {
-            Self::HERE_FLAG => Some(Self::Here),
-            Self::FOLDER_FLAG => Some(Self::InFolder),
-            _ => None,
-        }
-    }
-
-    pub(crate) const ALL: [Self; 2] = [Self::Here, Self::InFolder];
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Here => "解压到此处",
-            Self::InFolder => "解压到同名文件夹",
-        }
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    fn flag(self) -> &'static str {
-        match self {
-            Self::Here => Self::HERE_FLAG,
-            Self::InFolder => Self::FOLDER_FLAG,
-        }
-    }
-
-    pub(crate) fn supports(path: &Path) -> bool {
-        path.is_file()
-            && path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| {
-                    EXTENSIONS
-                        .iter()
-                        .any(|supported| supported.eq_ignore_ascii_case(ext))
-                })
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ShellMenuLocation {
-    #[cfg(target_os = "macos")]
-    QuickActions,
-    #[cfg(target_os = "macos")]
-    Services,
-    #[cfg(target_os = "windows")]
-    Explorer,
-}
-
-impl ShellMenuLocation {
-    pub(crate) const ALL: &'static [Self] = &[
-        #[cfg(target_os = "macos")]
-        Self::QuickActions,
-        #[cfg(target_os = "macos")]
-        Self::Services,
-        #[cfg(target_os = "windows")]
-        Self::Explorer,
-    ];
-
-    pub(crate) fn section(self) -> (&'static str, &'static str, Option<&'static str>) {
-        match self {
-            #[cfg(target_os = "macos")]
-            Self::QuickActions => ("shell-menu-finder-quick-actions", "Finder 快速操作", None),
-            #[cfg(target_os = "macos")]
-            Self::Services => ("shell-menu-finder-services", "Finder 服务", None),
-            #[cfg(target_os = "windows")]
-            Self::Explorer => (
-                "shell-menu-explorer",
-                "资源管理器",
-                Some("Windows 11 可在「显示更多选项」中查看。"),
-            ),
-        }
-    }
-}
 
 pub(crate) struct ShellMenuState {
-    enabled: Vec<(ShellMenuLocation, ShellExtraction)>,
+    enabled: Vec<(ShellMenuLocation, ShellMenuAction)>,
     pub error: Option<String>,
 }
 
@@ -133,7 +30,7 @@ impl ShellMenuState {
     pub(crate) fn load() -> Self {
         let mut enabled = Vec::new();
         for &location in ShellMenuLocation::ALL {
-            for action in ShellExtraction::ALL {
+            for action in ShellMenuAction::ALL {
                 if backend::context_menu_present(location, action) {
                     enabled.push((location, action));
                 }
@@ -145,15 +42,9 @@ impl ShellMenuState {
         }
     }
 
-    pub(crate) fn enabled(&self, location: ShellMenuLocation, action: ShellExtraction) -> bool {
+    pub(crate) fn enabled(&self, location: ShellMenuLocation, action: ShellMenuAction) -> bool {
         self.enabled.contains(&(location, action))
     }
-}
-
-pub(crate) struct FormatAssociation {
-    pub extension: &'static str,
-    pub application: Option<String>,
-    pub is_default: bool,
 }
 
 pub(crate) struct AssociationState {
@@ -189,23 +80,55 @@ pub(crate) fn register() -> Result<(), String> {
 
 pub(crate) fn request_default(
     extension: &'static str,
-    window: &Window,
+    _window: &Window,
 ) -> Result<impl Future<Output = Result<bool, String>> + use<>, String> {
-    backend::request_default(extension, window)
+    #[cfg(target_os = "macos")]
+    return backend::request_default(extension);
+    #[cfg(target_os = "windows")]
+    {
+        use raw_window_handle::RawWindowHandle;
+
+        let parent = HasWindowHandle::window_handle(_window)
+            .ok()
+            .and_then(|handle| match handle.as_raw() {
+                RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+                _ => None,
+            })
+            .unwrap_or(0);
+        return backend::request_default(extension, parent);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    backend::request_default(extension, _window)
 }
 
 pub(crate) async fn set_context_menu(
     location: ShellMenuLocation,
-    action: ShellExtraction,
+    action: ShellMenuAction,
     enabled: bool,
-    executor: &BackgroundExecutor,
+    _executor: &BackgroundExecutor,
 ) -> Result<(), String> {
-    backend::set_context_menu(location, action, enabled, executor).await
+    #[cfg(target_os = "macos")]
+    return backend::set_context_menu(location, action, enabled, |delay| _executor.timer(delay))
+        .await;
+    #[cfg(target_os = "windows")]
+    return backend::set_context_menu(location, action, enabled);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    backend::set_context_menu(location, action, enabled, _executor).await
 }
+
+pub(crate) fn upgrade_context_menu() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    return backend::upgrade_context_menu();
+    #[cfg(not(target_os = "windows"))]
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) use backend::compression_command_paths;
 
 pub(crate) fn open_default_apps() -> Result<(), String> {
     #[cfg(target_os = "windows")]
-    return windows::open_default_apps();
+    return backend::open_default_apps();
     #[cfg(not(target_os = "windows"))]
     Err("当前平台请通过系统文件管理器设置默认打开方式。".to_string())
 }
@@ -224,7 +147,23 @@ pub(crate) fn titlebar_double_click(_window: &mut Window) {
 
 pub(crate) fn show_archive_window(_window: &mut Window, _cx: &mut App) {
     #[cfg(target_os = "macos")]
-    _window.defer(_cx, macos::show_archive_window_animated);
+    _window.defer(_cx, |window, cx| {
+        let native_window = HasWindowHandle::window_handle(window)
+            .ok()
+            .and_then(backend::ArchiveWindow::from_handle);
+        let Some(native_window) = native_window else {
+            window.activate_window();
+            return;
+        };
+        let animate = !cx.reduce_motion();
+        let handle = Window::window_handle(window);
+        cx.spawn(async move |cx| {
+            if handle.update(cx, |_, _, _| ()).is_ok() {
+                native_window.show(animate);
+            }
+        })
+        .detach();
+    });
 }
 
 pub(crate) fn reveal_in_file_manager(path: &Path) {
@@ -250,10 +189,12 @@ mod tests {
     fn registered_extensions_are_supported_by_the_engine_and_macos_bundle() {
         let plist = include_str!("../../packaging/Info.plist");
         for extension in EXTENSIONS {
-            assert!(
-                ArchiveFormat::from_name(&format!("archive.{extension}")).is_some(),
-                "{extension}"
-            );
+            let filename = if *extension == "001" {
+                "archive.zip.001".to_owned()
+            } else {
+                format!("archive.{extension}")
+            };
+            assert!(ArchiveFormat::from_name(&filename).is_some(), "{extension}");
             assert!(
                 plist.contains(&format!("<string>{extension}</string>")),
                 "{extension}"
@@ -265,7 +206,7 @@ mod tests {
     #[test]
     fn declared_types_are_present_in_the_macos_bundle() {
         let plist = include_str!("../../packaging/Info.plist");
-        for (extension, identifier) in super::macos::DECLARED_TYPES {
+        for (extension, identifier) in super::backend::DECLARED_TYPES {
             assert!(EXTENSIONS.contains(extension), "{extension}");
             assert!(
                 plist.contains(&format!("<string>{extension}</string>")),

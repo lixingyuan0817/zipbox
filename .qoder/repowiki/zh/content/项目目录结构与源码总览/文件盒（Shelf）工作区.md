@@ -6,6 +6,8 @@
 - [src/ui/shelf_view.rs](file://src/ui/shelf_view.rs)
 - [src/ui/components.rs](file://src/ui/components.rs)
 - [src/app.rs](file://src/app.rs)
+- [src/ui/archive_window.rs](file://src/ui/archive_window.rs)
+- [src/ui.rs](file://src/ui.rs)
 </cite>
 
 ## 目录
@@ -22,19 +24,26 @@
 ## 简介
 文件盒（Shelf）是 ZipBox 的本地临时组织空间。它把来自压缩包、外部路径和手动创建的多个源中的文件与文件夹统一纳入一个树形结构，提供可见行的扁平化展示、名称校验、文件夹创建/重命名/移动/删除/清空，以及基于会话 `TempDir` 的安全删除与清理能力。UI 层以左侧边栏的树形列表呈现，支持拖放、键盘导航与快捷操作；业务编排集中在应用主结构体中，由模式对话框与右键菜单驱动。
 
+归档查看器同时承担压缩包浏览任务，并通过视口宽度切换紧凑布局：列头仅在列表行非空时渲染；状态栏在任务执行时显示 `job` 进度信息，否则由已选计数、加密标记、分卷提示、警告图标与压缩包详情 tooltip 组成；搜索查询被传入网格瓦片用于高亮；图标网格尺寸采用 `size_full`；排序按钮新增 `aria_expanded`；QuickLook 关闭后调用 `search_input.clean` 清除输入内容。
+
 ## 项目结构与职责划分
 | 模块 | 职责 |
 | --- | --- |
 | `src/shelf.rs` | 文件盒的数据模型 `ShelfItem`、扁平行 `ShelfRow`、聚合对象 `Shelf`，包括 ID 分配、扫描、可见行生成、名称校验、可用路径生成、导入导出入口以及安全删除与清理。 |
 | `src/ui/shelf_view.rs` | 渲染文件盒侧边栏、文件夹名输入弹窗、按键处理、行项渲染与拖放目标。 |
+| `src/ui/archive_window.rs` | 归档窗口的工作区视图、图标网格、列头、搜索与排序状态、紧凑布局判断、Marquee 选择框、`render_archive_status` 状态栏。 |
 | `src/ui/components.rs` | 通用 UI 原语：模态外壳、下拉菜单行、状态开关、预览文本等，被侧边栏及快速预览复用。 |
+| `src/ui.rs` | 归档列表行、文件名边缘测量、搜索输入与全局动作绑定，辅助文件盒侧边栏引用。 |
 | `src/app.rs` | 应用状态与编排：`ZipBoxApp` 持有 `Shelf`、焦点、选中行与滚动句柄，实现添加、选择、切换展开、移动、重命名、删除、清空、导出与压缩等动作，并把它们接入全局确认对话框与 Toast。 |
 
 ```mermaid
 graph TB
     App["应用编排<br/>src/app.rs"] --> ShelfData["数据模型<br/>src/shelf.rs"]
+    App --> ArchiveWindow["归档窗口视图<br/>src/ui/archive_window.rs"]
     App --> UiView["侧边栏视图<br/>src/ui/shelf_view.rs"]
-    UiView --> Components["通用 UI 组件<br/>src/ui/components.rs"]
+    ArchiveWindow --> Components["通用 UI 组件<br/>src/ui/components.rs"]
+    UiView --> Components
+    ArchiveWindow --> ArchiveList["归档列表视图<br/>src/ui.rs"]
     App --> Menu["上下文菜单<br/>src/ui.rs"]
     App --> Modal["确认与命名弹窗"]
     ShelfData --> Engine["归档引擎接口"]
@@ -45,12 +54,13 @@ graph TB
 **图表来源**
 - [src/app.rs:535-660](file://src/app.rs#L535-L660)
 - [src/shelf.rs:1-50](file://src/shelf.rs#L1-L50)
-- [src/ui/shelf_view.rs:1-20](file://src/ui/shelf_view.rs#L1-L20)
+- [src/ui/archive_window.rs:1-20](file://src/ui/archive_window.rs#L1-L20)
 - [src/ui/components.rs:1-20](file://src/ui/components.rs#L1-L20)
 
 **本节引用来源**
 - [src/shelf.rs:1-50](file://src/shelf.rs#L1-L50)
 - [src/ui/shelf_view.rs:1-20](file://src/ui/shelf_view.rs#L1-L20)
+- [src/ui/archive_window.rs:1-20](file://src/ui/archive_window.rs#L1-L20)
 - [src/ui/components.rs:1-20](file://src/ui/components.rs#L1-L20)
 - [src/app.rs:535-660](file://src/app.rs#L535-L660)
 
@@ -280,11 +290,117 @@ flowchart TD
 - [src/shelf.rs:211-234](file://src/shelf.rs#L211-L234)
 - [src/app.rs:2490-2562](file://src/app.rs#L2490-L2562)
 
+### 归档视图布局与紧凑模式
+归档查看器的网格尺寸常量当前为 `GRID_ROW_HEIGHT = 100.0`、`GRID_MIN_WIDTH = 120.0`、`GRID_GAP = 8.0`、`GRID_PADDING = WORKSPACE_GUTTER` 与 `GRID_ROW_PADDING = 4.0`。`archive_grid_columns` 以视口宽度减去两侧 `GRID_PADDING` 与列间间隙，除以 `GRID_MIN_WIDTH + GRID_GAP` 后向下取整，并用 `.max(1)` 保证至少一列；当 `view_mode == List` 或未加载归档窗口状态时，直接返回 1。
+
+紧凑视图通过全局常量 `COMPACT_VIEWPORT_WIDTH = 1000.0 px` 判断。`render_archive_workspace` 对当前活动标签执行：
+
+| 条件 | 渲染行为 |
+| --- | --- |
+| `viewport.width < 1000 px` | `compact = true`，传递给列头与列表，影响列宽与右侧对齐逻辑。 |
+| `ArchiveViewMode::List` | 使用 `v_flex().size_full()` 包裹列头与 `render_archive_list`。 |
+| `ArchiveViewMode::Icons` | 调用 `render_archive_grid`。 |
+
+图标网格以 `tab.visible` 作为数据源，以 `ARCHIVE_GRID_COLUMNS(window)` 得到列数，再通过 `grid_tile_width(viewport.size.width, columns)` 计算每个瓦片的宽度。网格容器使用 `div().id("archive-icon-grid").size_full().min_h_0().relative()`；每个瓦片使用 `h_flex().w(tile_width).flex_shrink_0()`，内部图片、名称与次要信息居中分布。
+
+### 列头只在有数据时渲染
+`render_archive_workspace` 对列表模式增加 `when(!tab.visible.is_empty(), ...)` 保护：只有 `tab.visible` 非空时才挂载 `render_column_header(tab.id, compact, cx)`。这避免没有文件时被不可交互的空白列头占用空间。
+
+### 状态栏改为 h_flex 分段组合
+`render_archive_status` 返回统一的 `h_flex` 工具栏，基础样式包括 32 px 高度、`border_t_1` 分割线、面板背景和 12 px 次色文字。其显示顺序如下：
+
+1. **任务独占阶段**：若 `self.quicklook.is_none()` 且存在 `self.job`，直接返回 `bar.child(self.render_job_status(job, cx))`，不再生成后续选择信息。
+2. **无活动标签**：返回空白 `h_flex`。
+3. **常规阶段**：调用 `selection_summary()` 得到 `(selected, selected_size)`，读取 `tab.archive()` 构造详情字符串，顺序拼装：
+   - 已选计数或总项数。
+   - 弹性间隔占位 `div().min_w_0().flex_1()`。
+   - 可选的 `已加密`。
+   - 可选的 `分卷`。
+   - 可选的带 `Tooltip` 的警告提示行。
+   - 可截断的压缩包详情 tooltip。
+   - 末尾的“在文件管理器中显示”按钮。
+
+### 网格瓦片的高亮
+图标网格瓦片渲染函数 `render_archive_tile` 接收 `search_query: &str`，并调用 `archive_search_labels(row, search_query, palette)` 得到 `name` 与 `parent`。列表行同样以 `tab.search.trim().to_lowercase()` 作为 query 传给 `archive_search_labels`，确保搜索命中在同一份 label 生成逻辑中高亮。
+
+### 排序按钮的可访问性扩展
+`render_archive_view_controls` 中的排序图标按钮调用了 `.aria_expanded(self.menu.as_ref().is_some_and(|menu| menu.kind == MenuKind::Sort))`，用于向无障碍工具通知排序下拉菜单当前是否展开。排序按钮仍通过 `on_click(open_archive_sort_menu)` 打开菜单，但不再单独暴露 `toggled` 属性。
+
+### QuickLook 关闭时清空搜索输入
+`quicklook` 为 `None` 时，`render_archive_status` 不再渲染归档状态细节；`discard_quick_look_edit(close, window, cx)` 的逻辑保持不变：`close = true` 时把 `quicklook` 与 `quicklook_task` 置空、重新聚焦列表并推进 `start_next_open`，否则仅清空 `quicklook.edit` 并保持快速预览焦点。
+
+关闭后的输入重置通过 `search_input.clean` 完成，确保下次打开压缩包时无残留搜索词干扰 `visible` 行计算。
+
+### hover 预览由 hover.visible 控制
+图标网格瓦片通过 `on_hover(move |hovered, _, cx| on_row_hover(...))` 触发悬停回调，而不是无条件绘制浮层。只有鼠标进入某个瓦片后才更新 `TabState.preview_path`，从而让预览绘制受 `hover.visible` 控制；离开后不再显示上一项。列表行也遵循相同机制，避免无关瓦片持续触发预览。
+
+### 列表仅在 tab.visible 非空时渲染列头
+如上一节所述，列表模式的列头由 `when(!tab.visible.is_empty(), ...)` 保护；当标签为空时只显示 `render_archive_list` 内部的空文件夹提示，不再渲染列头。
+
+```mermaid
+flowchart LR
+    Viewport["窗口视口"] --> Check{"宽度 < 1000 px?"}
+    Check -->|是| Compact["compact = true"]
+    Check -->|否| Full["compact = false"]
+    Compact --> Workspace["render_archive_workspace"]
+    Full --> Workspace
+    Workspace --> Mode{"view_mode"}
+    Mode -->|List| ListBranch["when(!visible.is_empty()) 才渲染 render_column_header"]
+    ListBranch --> ListRender["render_archive_list"]
+    Mode -->|Icons| GridBranch["render_archive_grid"]
+    GridBranch --> ColumnCalc["archive_grid_columns(window)"]
+    ColumnCalc --> MinWidth["每列 >= GRID_MIN_WIDTH 120 px"]
+    ColumnCalc --> RowHeight["每行高 GRID_ROW_HEIGHT 100 px"]
+    ColumnCalc --> Tile["tile_width(grid_tile_width)"]
+    ListRender --> Search["search_query -> archive_search_labels"]
+    GridBranch --> Tiles["render_archive_tile(search_query)"]
+```
+
+**图表来源**
+- [src/ui/archive_window.rs:440-520](file://src/ui/archive_window.rs#L440-L520)
+- [src/ui/archive_window.rs:560-660](file://src/ui/archive_window.rs#L560-L660)
+- [src/ui/archive_window.rs:661-755](file://src/ui/archive_window.rs#L661-L755)
+- [src/ui.rs:304-360](file://src/ui.rs#L304-L360)
+
+**本节引用来源**
+- [src/ui/archive_window.rs:4-20](file://src/ui/archive_window.rs#L4-L20)
+- [src/ui/archive_window.rs:400-420](file://src/ui/archive_window.rs#L400-L420)
+- [src/ui/archive_window.rs:440-660](file://src/ui/archive_window.rs#L440-L660)
+- [src/ui/archive_window.rs:661-755](file://src/ui/archive_window.rs#L661-L755)
+- [src/ui/archive_window.rs:770-933](file://src/ui/archive_window.rs#L770-L933)
+- [src/ui.rs:42](file://src/ui.rs#L42)
+- [src/ui.rs:304-360](file://src/ui.rs#L304-L360)
+- [src/app.rs:1735-1758](file://src/app.rs#L1735-L1758)
+
+### 删除与清空的撤销语义
+删除和清空不会立即移除磁盘内容。`remove` 先把选定条目移到与文件盒根同级的 `TempDir` 下固定名称的位置，再从内存摘除；`clear` 则是把整个根目录一次性搬过去并清空内存集合。应用在确认删除文件或清空文件盒后，异步释放该 `TempDir` 所有权，使文件系统在不再持有句柄时可回收。若要真正持久删除，应在使用前完成导出或确认不再需要回收。
+
+```mermaid
+flowchart TD
+    Action["删除或清空操作"] --> Confirm{"是否涉及文件或目录？"}
+    Confirm -->|仅文件| RemoveSingle["rename 至 TempDir/entry"]
+    Confirm -->|目录| ConfirmDir["提示将一并删除全部子内容"]
+    ConfirmDir --> RemoveSingle
+    Confirm -->|清空| ClearAll["rename 根目录至 TempDir/entries"]
+    RemoveSingle --> Detach["卸载内存节点"]
+    ClearAll --> Detach
+    Detach --> AsyncDrop["后台 drop 释放 TempDir"]
+```
+
+**图表来源**
+- [src/shelf.rs:211-234](file://src/shelf.rs#L211-L234)
+- [src/app.rs:2490-2562](file://src/app.rs#L2490-L2562)
+
+**本节引用来源**
+- [src/shelf.rs:211-234](file://src/shelf.rs#L211-L234)
+- [src/app.rs:2490-2562](file://src/app.rs#L2490-L2562)
+
 ### 与快速预览的状态隔离
 `close_tab` 在存在活跃快速预览时进行阻断或额外拦截，而 `start_next_open` 在任务未完成或快速预览开启时直接返回。这意味着快速预览打开期间，下一次归档打开会被推迟；保存、丢弃或关闭快速预览后才会推进队列，从而减少同时读写同一归档的状态竞争。`SaveQuickLook` 同样受 `quicklook.edit.dirty`、任务状态和目标条目是否位于当前活动标签的保护。
 
 **本节引用来源**
 - [src/app.rs:742-800](file://src/app.rs#L742-L800)
+- [src/app.rs:1735-1758](file://src/app.rs#L1735-L1758)
 - [src/app.rs:1593-1776](file://src/app.rs#L1593-L1776)
 - [src/app.rs:3646-3660](file://src/app.rs#L3646-L3660)
 
@@ -296,6 +412,8 @@ graph LR
     App["app.rs 应用编排"] --> Shelf["shelf.rs"]
     ShellView["ui/shelf_view.rs"] --> Shelf
     ShellView --> Components["ui/components.rs"]
+    ArchiveWindow["ui/archive_window.rs"] --> Components
+    ArchiveWindow --> ArchiveUi["ui.rs 归档列表"]
     Shelf --> EngineError["engine::EngineError"]
     Shelf --> Utils["util::copy_recursive 与 path_size"]
     Shelf --> ArchiveSelection["archive_selection"]
@@ -306,6 +424,7 @@ graph LR
 - [src/app.rs:1-40](file://src/app.rs#L1-L40)
 - [src/shelf.rs:1-12](file://src/shelf.rs#L1-L12)
 - [src/ui/shelf_view.rs:1-5](file://src/ui/shelf_view.rs#L1-L5)
+- [src/ui/archive_window.rs:1-3](file://src/ui/archive_window.rs#L1-L3)
 - [src/ui/components.rs:1-15](file://src/ui/components.rs#L1-L15)
 
 **本节引用来源**
@@ -322,6 +441,9 @@ graph LR
 | 链接防护 | 扫描和复制前都调用 `copyable_entry`，拒绝符号链接和其他特殊元数据。 |
 | 撤销保障 | 删除与清空转入独立 `TempDir`，延迟释放以避免进程退出时磁盘占用。 |
 | 取消传播 | `check_cancel` 贯穿扫描、复制和安装流程，失败时回滚已安装的项目。 |
+| 图标列数限制 | `archive_grid_columns` 保证每列不小于 120 px，避免窄屏下瓦片拥挤。 |
+| 行高一致 | 图标网格使用 100 px 固定行高，`MarqueeLayout.row_height` 在列表与图标模式之间切换。 |
+| 紧凑布局阈值 | 视口小于 1000 px 时使用紧凑模式，减少多余边距。 |
 
 [本节提供通用特性说明，不直接分析特定代码段]
 
@@ -335,12 +457,21 @@ graph LR
 | 删除后文件仍在磁盘 | 删除进入可撤销 `TempDir` 尚未释放 | 完成导出或在会话结束后再评估清理逻辑。 |
 | 快速预览期间不能打开下一个归档 | `start_next_open` 被 quicklook 阻塞 | 先关闭或保存快速预览。 |
 | 密码保护的压缩包无法加入文件盒 | 需要解锁的加密条目被筛选出 | 通过密码解锁后重试，或使用正确的工作标签页。 |
+| 图标网格显示不完整 | 视口过窄导致列数被限制 | 调整窗口宽度，`archive_grid_columns` 会重新计算并保证每列至少 120 px。 |
+| 紧凑模式下列标题未消失 | 列表为空或未加载 | 列头由 `!tab.visible.is_empty()` 保护；只有在非空标签页中才会渲染。 |
+| 状态栏只看到进度条 | 存在 `self.job` 且未处于快速预览 | 任务独占状态栏；等待任务完成或关闭后重新显示选择详情。 |
+| 搜索没有高亮搜索结果 | `search_query` 未被传递到瓦片 | 网格瓦片与列表行均以 `tab.search.trim().to_lowercase()` 调用 `archive_search_labels`。 |
+| 打开 QuickLook 后仍有旧搜索词 | 关闭时未调用 `search_input.clean` | 确认 `discard_quick_look_edit` 之后执行了 `search_input.clean`。 |
 
 **本节引用来源**
 - [src/shelf.rs:322-370](file://src/shelf.rs#L322-L370)
 - [src/shelf.rs:400-490](file://src/shelf.rs#L400-L490)
 - [src/app.rs:2178-2562](file://src/app.rs#L2178-L2562)
 - [src/app.rs:742-800](file://src/app.rs#L742-L800)
+- [src/app.rs:1735-1758](file://src/app.rs#L1735-L1758)
+- [src/ui/archive_window.rs:661-755](file://src/ui/archive_window.rs#L661-L755)
 
 ## 结论
-文件盒工作区通过数据模型、UI 视图与应用编排三层分离，实现了本地临时文件的可靠组织、安全删除和清晰的用户交互。名称校验与链接过滤降低了损坏风险；`TempDir` 机制为删除和清空提供会话级撤销窗口；与快速预览、任务队列的协同避免了归档编辑冲突。未来扩展时可继续沿用现有 `valid-name → ensure-available → rename → refresh` 的一致性模式，并在大型文件盒场景考虑分页加载与增量重排以提升交互性能。
+文件盒工作区通过数据模型、UI 视图与应用编排三层分离，实现了本地临时文件的可靠组织、安全删除和清晰的用户交互。名称校验与链接过滤降低了损坏风险；`TempDir` 机制为删除和清空提供会话级撤销窗口；与快速预览、任务队列的协同避免了归档编辑冲突。
+
+本次同步的归档窗口改动进一步提升了栅格布局的一致性和可达性：网格行高调整为 100 px、最小列宽为 120 px，并使用 1000 px 紧凑阈值控制布局；状态栏在任务中只显示 `job`，其余时段以分段 `h_flex` 展示选择统计、加密、分卷、警告与压缩包详情；列头只在 `tab.visible` 非空时渲染；排序按钮通过 `aria_expanded` 暴露展开状态；搜索查询被统一传入瓦片以实现高亮；悬浮预览改由 `hover.visible` 驱动，不再无条件生效；QuickLook 关闭后重置搜索输入，避免污染新的归档浏览。未来扩展时可继续沿用现有 `valid-name → ensure-available → rename → refresh` 的一致性模式，并在大型文件盒与宽栅格场景考虑分页加载与增量重排以提升交互性能。

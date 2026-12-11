@@ -21,10 +21,8 @@ use crate::app::{RowData, ZipBoxApp};
 use crate::theme::{
     LEADING_CAPTION, MOTION_SNAPPY, Palette, TEXT_BODY, TEXT_CAPTION, morph_spring,
 };
-pub(super) use crate::theme::{
-    RADIUS_CONTROL, RADIUS_GROUP, RADIUS_INNER, RADIUS_POPOVER, RADIUS_SURFACE,
-};
-use crate::util::search_highlight_ranges;
+pub(super) use crate::theme::{RADIUS_CONTROL, RADIUS_INNER, RADIUS_POPOVER, RADIUS_SURFACE};
+use crate::util::{color, search_highlight_ranges};
 
 const WINDOW_CAPSULE_RIGHT: f32 = 6.0;
 const WINDOW_CAPSULE_WIDTH: f32 = 98.0;
@@ -210,7 +208,7 @@ pub(super) fn archive_search_labels(
         background_color: Some(if on_accent {
             palette.control_active
         } else {
-            palette.selected_hover
+            palette.search_highlight
         }),
         ..Default::default()
     };
@@ -296,7 +294,7 @@ pub(super) fn primary_shortcut(key: &str) -> String {
 }
 
 pub(super) fn kit_button(id: impl Into<ElementId>) -> Button {
-    let mut button = Button::new(id).rounded(px(16.0));
+    let mut button = Button::new(id).rounded_full();
     button.style().press_scale = Some((0.97, MOTION_SNAPPY));
     button
 }
@@ -307,6 +305,7 @@ pub(super) fn icon_button(id: &'static str, icon: AppIcon, tip: impl Into<Shared
         .ghost()
         .compact()
         .size(px(28.0))
+        .rounded_full()
         .icon(Icon::new(icon).size(px(16.0)))
         .accessibility_label(tip.clone())
         .tooltip(tip)
@@ -327,9 +326,9 @@ pub(super) fn form_input(
     palette: Palette,
 ) -> Input {
     Input::new(input)
-        .h(px(34.0))
-        .rounded(px(RADIUS_CONTROL))
-        .bg(palette.card)
+        .h(px(30.0))
+        .rounded_full()
+        .bg(palette.background)
         .text_size(px(TEXT_BODY))
         .aria_label(match error {
             Some(message) => format!("{label}，错误：{message}"),
@@ -361,14 +360,22 @@ pub(super) fn settings_section<E: IntoElement>(
     palette: Palette,
 ) -> impl IntoElement {
     v_flex()
-        .gap(px(8.0))
-        .child(section_title(title, palette))
+        .gap(px(7.0))
+        .child(
+            div()
+                .px(px(4.0))
+                .text_size(px(12.0))
+                .font_medium()
+                .text_color(palette.secondary)
+                .child(title.to_owned()),
+        )
         .child(
             div()
                 .rounded(px(RADIUS_SURFACE))
                 .border_1()
                 .border_color(palette.separator)
                 .bg(palette.card)
+                .shadow_sm()
                 .overflow_hidden()
                 .child(div().px(px(16.0)).py(px(12.0)).child(body)),
         )
@@ -401,9 +408,8 @@ pub(super) fn choice_group<T: Copy + PartialEq + 'static, L: Into<SharedString>>
         .position(|(_, value, _)| *value == current)
         .unwrap_or(0);
     let width = px(segment_width);
-    let height = px(28.0);
-    let inset = px(3.0);
-    let radius = height / 2.0;
+    let height = px(26.0);
+    let inset = px(2.0);
     let offset = spring(
         (id, "selection"),
         width * selected as f32,
@@ -422,7 +428,7 @@ pub(super) fn choice_group<T: Copy + PartialEq + 'static, L: Into<SharedString>>
         .flex_shrink_0()
         .w(width * count as f32 + inset * 2.0)
         .p(inset)
-        .rounded(radius + inset)
+        .rounded_full()
         .bg(palette.hover)
         .child(
             div()
@@ -431,10 +437,15 @@ pub(super) fn choice_group<T: Copy + PartialEq + 'static, L: Into<SharedString>>
                 .left(inset + offset)
                 .w(width)
                 .h(height)
-                .rounded(radius)
-                .bg(palette.popover)
+                .rounded_full()
+                .bg(if palette.dark {
+                    color(0x4A4A4C, 1.0)
+                } else {
+                    palette.popover
+                })
                 .border_1()
-                .border_color(palette.separator),
+                .border_color(palette.separator)
+                .shadow_xs(),
         )
         .children(
             options
@@ -454,22 +465,22 @@ pub(super) fn choice_group<T: Copy + PartialEq + 'static, L: Into<SharedString>>
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(radius)
+                        .rounded_full()
                         .border_1()
                         .border_color(transparent_black())
                         .text_size(px(12.0))
                         .font_medium()
                         .text_color(if checked {
-                            palette.selection_indicator
+                            palette.text
                         } else {
                             palette.secondary
                         })
                         .cursor_pointer()
                         .when(!checked, |this| {
-                            this.hover(move |style| style.bg(palette.hover))
+                            this.hover(move |style| style.bg(palette.accent_soft_strong))
                         })
                         .active(move |style| style.bg(palette.selected))
-                        .focus_visible(move |style| style.border_color(palette.selection_indicator))
+                        .focus_visible(move |style| style.bg(palette.hover))
                         .on_change(move |_, _, window, cx| on_change(&value, window, cx))
                         .child(label)
                 }),
@@ -561,9 +572,9 @@ pub(super) fn modal_shell(
             v_flex()
                 .flex_shrink_0()
                 .gap(px(4.0))
-                .px(px(24.0))
-                .pt(px(20.0))
-                .pb(px(16.0))
+                .px(px(20.0))
+                .pt(px(18.0))
+                .pb(px(14.0))
                 .child(
                     h_flex()
                         .gap_2()
@@ -572,7 +583,7 @@ pub(super) fn modal_shell(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(18.0))
+                                .text_size(px(16.0))
                                 .font_medium()
                                 .text_color(palette.text)
                                 .child(title.to_string()),
@@ -597,8 +608,8 @@ pub(super) fn modal_shell(
                 .min_h_0()
                 .flex_1()
                 .overflow_y_scroll()
-                .px(px(24.0))
-                .pb(px(20.0))
+                .px(px(20.0))
+                .pb(px(18.0))
                 .child(body),
         )
         .child(
@@ -607,7 +618,7 @@ pub(super) fn modal_shell(
                 .justify_between()
                 .items_center()
                 .gap_2()
-                .px(px(24.0))
+                .px(px(20.0))
                 .py(px(12.0))
                 .border_t_1()
                 .border_color(palette.separator)
@@ -719,7 +730,7 @@ pub(super) fn context_item(
 impl MenuRow {
     pub(super) fn height(&self) -> Pixels {
         match self {
-            Self::Action { .. } => px(32.0),
+            Self::Action { .. } => px(26.0),
             Self::Decoration { height, .. } => *height,
         }
     }
@@ -732,7 +743,7 @@ impl MenuRow {
         palette: Palette,
         interactive: bool,
     ) -> (AnyElement, Option<FocusHandle>) {
-        let (id, label, icon, shortcut, state, on_click) = match self {
+        let (id, label, _icon, shortcut, state, on_click) = match self {
             Self::Action {
                 id,
                 label,
@@ -765,13 +776,13 @@ impl MenuRow {
             .when(interactive, |this| {
                 this.role(Role::MenuItem).aria_label(label.clone())
             })
-            .h(px(32.0))
-            .mx(px(5.0))
+            .h(px(26.0))
+            .mx(px(4.0))
             .px(px(8.0))
             .gap(px(8.0))
             .items_center()
             .flex_shrink_0()
-            .rounded(px(RADIUS_CONTROL))
+            .rounded_full()
             .text_size(px(13.0))
             .text_color(fg)
             .opacity(if enabled { 1.0 } else { 0.65 })
@@ -779,20 +790,20 @@ impl MenuRow {
                 let this = this
                     .track_focus(&handle)
                     .tab_stop(true)
-                    .focus_visible(move |style| style.bg(palette.selected));
+                    .focus_visible(move |style| {
+                        style
+                            .bg(palette.control)
+                            .text_color(palette.control_foreground)
+                    });
                 this.hover(move |style| {
-                    if danger {
-                        style.bg(palette.danger.alpha(0.12))
-                    } else {
-                        style.bg(palette.hover)
-                    }
+                    style
+                        .bg(palette.control)
+                        .text_color(palette.control_foreground)
                 })
                 .active(move |style| {
-                    if danger {
-                        style.bg(palette.danger.alpha(0.22))
-                    } else {
-                        style.bg(palette.selected)
-                    }
+                    style
+                        .bg(palette.control_active)
+                        .text_color(palette.control_foreground)
                 })
                 .cursor_pointer()
                 .on_click(move |event, window, cx| {
@@ -804,22 +815,13 @@ impl MenuRow {
                     on_click(event, window, cx);
                 })
             })
-            .child(Icon::new(icon).size(px(14.0)).text_color(if enabled {
-                if danger {
-                    palette.error_text
-                } else {
-                    palette.secondary
-                }
-            } else {
-                palette.tertiary
-            }))
             .child(div().flex_1().truncate().child(label.to_string()));
         if let Some(shortcut) = shortcut {
             item = item.child(
                 div()
                     .flex_shrink_0()
+                    .opacity(0.55)
                     .text_size(px(TEXT_CAPTION))
-                    .text_color(palette.tertiary)
                     .child(shortcut.to_string()),
             );
         }

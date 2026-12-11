@@ -8,6 +8,9 @@
 - [src/settings.rs](file://src/settings.rs)
 - [src/util.rs](file://src/util.rs)
 - [src/app.rs](file://src/app.rs)
+- [src/ui/archive_window.rs](file://src/ui/archive_window.rs)
+- [src/ui/configuration_window.rs](file://src/ui/configuration_window.rs)
+- [src/ui/association_view.rs](file://src/ui/association_view.rs)
 </cite>
 
 ## 目录
@@ -25,172 +28,208 @@
 
 ## 简介
 
-`src/ui.rs` 是 ZipBox 的 GPUI 视图实现层，负责窗口根视图、自定义标题栏、侧边导航、工具栏、列头、压缩包文件列表、预览面板、悬停预览、快速预览、上下文菜单和模态弹窗。它不承担压缩算法逻辑，而是把 `app.rs` 中 `TabState`、`ArchiveEntry`、`PreviewPayload` 等状态映射为界面元素，并通过 `theme.rs` 的调色板、`settings.rs` 的用户配置以及 `util.rs` 的文件视觉化工具获得颜色、文本格式、图标语义和辅助行为。
+`src/ui.rs` 是 ZipBox 的 GPUI 视图实现层，负责窗口根视图、标题栏、侧边配置导航、工作区容器、压缩包列表、网格视图、预览面板、悬停预览、快速预览、上下文菜单和模态弹窗。它不承担压缩算法逻辑，而是把 `app.rs` 中的 `TabState`、`ArchiveWindowState`、`ArchiveEntry`、`PreviewPayload`、`HoverPreview` 等状态映射为界面元素，并通过 `theme.rs` 调色板、`settings.rs` 用户设置以及 `util.rs` 的文件视觉化工具获得颜色、文本格式、图标语义和辅助行为。
 
 该文件的当前职责可以概括为：
 
-- 构建自顶向下的视图树，并按覆盖层次叠加任务卡片、Toast、悬停预览、上下文菜单、快速预览和模态框。
-- 通过 `on_action` 把打开压缩包、搜索、切换预览、打开设置、关闭标签页、全选、选择移动、打开选中项、返回父目录、删除、快速预览、退出等动作路由到应用层处理函数。
-- 调用 `uniform_list`、`animate_element`、`spring` 等库能力完成虚拟化列表、入场动画、滑入宽度以及开关弹簧物理。
-- 使用 `Palette` 中的 Token 输出像素级背景、边框、前景、选择、提示区和控件样式。
-- 把用户偏好 `show_preview` 与 `hover_preview` 转换为布局分支与可见性判断。
-- 利用 `row.path`、`row.is_dir`、`format_ratio`、`file_visual_for` 生成统一的图标、色块、中文分类标签和可读比例。
+- 构建自顶向下的视图树，按覆盖层次叠加任务卡片、悬停预览、上下文菜单、快速预览和模态框。
+- 通过 `on_action` 把打开压缩包、搜索、切换预览、打开设置或配置页、关闭标签页、全选、选择移动、打开选中项、返回父目录、删除、快速预览和退出等操作路由到应用层处理函数。
+- 调用 `uniform_list`、`animate_element` 和各处显式创建的弹簧完成虚拟化列表、行入场动画、列头排序方向指示、胶囊菜单展开、分段控件轨道滑动以及开关过渡。
+- 使用 `Palette` Token 输出像素级背景、边框、前景、选择、悬浮、控件、警告和覆盖层颜色。
+- 把用户偏好转换为条件渲染分支；其中 `show_preview` / `hover_preview` 的历史命名已由 JSON 迁移清理，当前有效状态为 `Settings::archive_hover_preview`。
+- 利用 `file_visual_for` 生成统一图标与分类色块，用 `format_ratio`、`format_size`、`format_date`、`glob_or_contains` 完成数值、日期和搜索联动。
 
-模块顶部统一引入 GPUI 组件、引擎类型、主题、设置和应用状态，并声明新的行高、列宽、工作区边距与左右面板间距：
+模块顶部统一引入 `gpui_kit`、引擎类型、`Palette`、`AppearanceMode`、`Settings`、应用状态及本地子模块：
 
 | 类别 | 代表成员 |
 |---|---|
-| 行高 | `ROW_HEIGHT = 40.0` |
-| 列宽度 | `COL_LOCK = 16.0`、`COL_SIZE = 88.0`、`COL_PACKED = 84.0`、`COL_MODIFIED = 122.0`、`COL_RATIO = 54.0` |
-| 布局间距 | `WORKSPACE_PADDING = 12.0`、`PANE_GAP = 12.0` |
-| 面板宽度 | `SIDEBAR_WIDTH = 228.0`、`PREVIEW_WIDTH = 324.0` |
-| 窗口控制圆角 | `WINDOW_CAPSULE_*` |
-
-[无源代码引用]
+| 工作区内边距 | `WORKSPACE_GUTTER = 16.0` |
+| 标题栏高度 | `TITLEBAR_HEIGHT = 40.0` |
+| 工具栏高度 | `TOOLBAR_HEIGHT = 40.0` |
+| 紧凑判定宽度 | `COMPACT_VIEWPORT_WIDTH = 1000.0` |
+| 行高 | `ROW_HEIGHT = 36.0` |
+| 行内边距与边距 | `LIST_ROW_PADDING = 8.0`、`LIST_ROW_MARGIN = 1.0` |
+| 列宽 | `COL_LOCK = 16.0`、`COL_SIZE = 84.0`、`COL_PACKED = 84.0`、`COL_MODIFIED = 120.0`、`COL_RATIO = 48.0` |
+| 共享常量 | `components::RADIUS_CONTROL`、`WINDOW_CAPSULE_*`、`TITLEBAR_RIGHT_PADDING` |
 
 ## 模块结构
 
-当前视图实现由两个子模块组成：
+当前视图实现由主文件和三个子模块组成：
 
 | 模块或区块 | 主要职责 |
 |---|---|
-| `mod components` | 提供动画常量、缓动曲线、`animate_element`、`card_base`、`icon_button`、`section_title`、`tiny_pill`、`toggle_row`、`meta_row`、`modal_backdrop`、`DialogSpec`、`modal_shell`、菜单行类型和 `context_item` 等通用视图部件。 |
-| `mod shelf_view` | 提供“抽屉文档盒”视图渲染，用于从应用状态读取 Shelf 相关条目并展示可点击入口。 |
-| 导入和常量 | 统一引入 `gpui_kit`、引擎类型、`Palette`、`Settings`、`App`，并定义表格列宽、尺寸和窗口控制区计算常量。 |
-| `ZipBoxApp::render` | 挂载根视口、标题栏、主内容和状态栏，按需追加任务卡片、悬停预览、上下文菜单、快速预览、Toast 和模态弹窗，再集中注册全局动作。 |
-| `render_titlebar` | 绘制可拖拽标题栏、应用图标、活动文档标题、文档切换菜单、窗口控制按钮和按 `has_docs` 条件显示的搜索输入区域。 |
-| `render_main` | 根据活跃标签和 `preview_width` 动态计算预览面板弹簧宽度、左右间距与中心区域宽度。 |
-| `render_sidebar` | 渲染左侧侧边栏，其中包含文档切换菜单和“抽屉文档盒”导航入口。 |
-| `render_center` | 无活动标签时渲染欢迎页和外路径拖放目标；有标签页后渲染工具栏、列头、文件行、空文件夹提示。 |
-| `render_column_header` | 输出名称、大小、压缩后、修改日期和比例列，并在搜索活跃时为名称列显示“搜索结果”。 |
-| `render_preview_panel / render_preview_*` | 以 `PREVIEW_WIDTH` 为基础输出头部、滚动主体和底部元信息；内部分派图片、文本、Markdown、Hex、解密和目录行为。 |
-| `render_modal / render_settings_modal` | 使用 `modal_shell` 渲染新建压缩包、解压、密码、重命名、确认和设置六个对话框。 |
-| 悬浮预览与快速预览 | 分别渲染鼠标附近小预览和全屏快速预览，并负责焦点与遮挡层。 |
-| 上下文菜单与工具 | 提供行菜单、更多菜单、抽屉文档菜单、错误态和截断文本预览。 |
+| `src/ui.rs` | 挂载根视口、标题栏、配置文件工作区、压缩包工作区、状态栏、悬停预览、弹出菜单、快速预览、各对话框和全局动作绑定。 |
+| `components` | 提供动画常量、缓动曲线、`animate_element`、胶囊化窗口控件、分段选择 `choice_group`、`toggle_row`、`settings_section`、`modal_shell`、`context_item` 等通用部件。 |
+| `archive_window` | 提供归档窗口的网格尺寸计算、拖拽框选、列表/网格模式切换控制和档案网格渲染。 |
+| `configuration_window` | 提供“通用 / 文件关联 / 右键菜单”配置页的左侧导航、滚动区和具体页面内容。 |
+| `association_view` | 提供文件格式登记、默认应用提示、macOS 上“等待系统确认”和 Windows 上“打开系统默认应用”按钮。 |
 
 ```mermaid
 graph TB
-    Root["ZipBoxApp 根视图"] --> TitleBar["render_titlebar<br/>标题栏与搜索输入"]
-    Root --> Main["render_main<br/>计算预览面板宽度"]
-    Main --> Sidebar["render_sidebar<br/>侧边栏"]
-    Main --> Center["render_center<br/>工具栏、列头、文件行、空态"]
-    Main --> Preview["render_preview_panel<br/>右侧预览面板"]
-    Center --> ColumnHeader["render_column_header<br/>名称/大小/压缩后/修改日期/比例"]
-    Center --> FileList["uniform_list<br/>每行 file_visual_for 与 format_ratio"]
-    Preview --> PreviewBody["预览头部/正文/底部元数据"]
-    Root --> Modal["render_modal<br/>使用 components::modal_shell"]
-    Root --> QuickLook["render_quicklook<br/>全屏快速预览"]
-    Root --> Hover["render_hover_preview<br/>鼠标悬停预览"]
+    Root["ZipBoxApp 根视图"] --> TitleBar["render_titlebar<br/>应用名、文档标题与搜索输入"]
+    Root --> ConfigWorkspace["render_configuration_workspace<br/>通用、文件关联、右键菜单"]
+    Root --> ArchiveWorkspace["render_archive_workspace<br/>工具栏、列头、列表或网格"]
+    Root --> Status["render_archive_status<br/>作业与状态栏"]
+    ArchiveWorkspace --> Sidebar["左侧侧边配置导航"]
+    ArchiveWorkspace --> ColumnHeader["render_column_header<br/>名称/大小/压缩后/修改日期/比例"]
+    ArchiveWorkspace --> FileList["uniform_list 或 grid<br/>RowData 可视化映射"]
+    ArchiveWorkspace --> Preview["render_preview_panel<br/>图片/文本/目录/错误态"]
+    Root --> Menu["render_context_menu<br/>弹簧驱动 reveal"]
+    Root --> QuickLook["render_quicklook"]
+    Root --> Hover["render_hover_preview"]
+    Root --> Modal["render_modal<br/>共享 modal_shell 外壳"]
 ```
 
 **图示来源**
 - [src/ui.rs:70-205](file://src/ui.rs#L70-L205)
-- [src/ui.rs:261-430](file://src/ui.rs#L261-L430)
-- [src/ui.rs:535-610](file://src/ui.rs#L535-L610)
-- [src/ui.rs:625-660](file://src/ui.rs#L625-L660)
-- [src/ui.rs:1258-1325](file://src/ui.rs#L1258-L1325)
-- [src/ui.rs:1700-1740](file://src/ui.rs#L1700-L1740)
-- [src/ui.rs:3774-3960](file://src/ui.rs#L3774-L3960)
-- [src/ui/components.rs:360-430](file://src/ui/components.rs#L360-L430)
+- [src/ui/configuration_window.rs:11-145](file://src/ui/configuration_window.rs#L11-L145)
+- [src/ui/archive_window.rs:411-490](file://src/ui/archive_window.rs#L411-L490)
+- [src/ui.rs:2730-2794](file://src/ui.rs#L2730-L2794)
 
 ### 根视图与覆盖层装配
 
-`ZipBoxApp::render` 先建立垂直布局的根视图，然后依次添加标题栏、占据剩余空间的中心容器和状态栏。随后根据运行期条件加入覆盖层：
+`ZipBoxApp::render` 先建立带 key context 的垂直根视图，并根据 `self.configuration` 是否包含配置页面分派两条主干：
 
-1. 存在任务且未处于快速预览时显示作业卡片。
-2. 当 `hover` 存在、快速预览未激活、无模态和菜单，并且满足没有预览面板、或预览指向不同文件时，显示悬停预览。
-3. 存在菜单时显示上下文菜单。
-4. 存在快速预览时显示全屏预览。
-5. Toast 在不存在编辑型快速预览时显示。
-6. 存在模态时显示模态弹窗。
+1. **配置工作区**：渲染 `render_configuration_workspace`，仅在未处于编辑型快速预览时显示 Toast。
+2. **归档工作区**：以 `flex_1 min_h_0` 包裹 `render_archive_workspace`，随后追加状态栏。
 
-最后统一注册 `OpenFile`、`NewArchive`、`ExtractAction`、`TogglePreview`、`FocusSearch`、`SettingsAction`、`CloseTab`、`SelectAllFiles`、各类选择移动、`OpenSelection`、`GoParent`、`DeleteSelection`、`QuickLookAction`、`EscapeAction` 和 `QuitZipBox` 动作。这些绑定构成了 UI 层与应用层的主要交互接口。
+随后依次加入覆盖层：
+
+- 当 `hover.visible` 为真、快速预览不存在、模态和上下文菜单均不活跃时显示悬停预览。
+- 上下文菜单始终使用 `smooth_spring()` 或 `Spring::new(MOTION_EXIT).with_epsilon(0.002)` 驱动 `menu_progress`，并在退化为 0 时清空 `last_menu`。
+- 全屏快速预览存在时挂载 `render_quicklook`。
+- Toast 在非编辑型快速预览时显示。
+- 模态存在时渲染 `render_modal`。
+
+根视图最后注册 `ExtractAction`、`FocusSearch`、`CloseTab`、`SelectAllFiles`、`MoveSelectionUp/Down/Home/End`、`ExtendSelectionUp/Down`、`OpenSelection`、`GoParent`、`DeleteSelection`、`QuickLookAction`、`EscapeAction`、`SettingsAction`、`QuitZipBox` 等操作。
 
 ```mermaid
 flowchart TD
-    Root["ZIPBOX 根视口"] --> TitleBar["标题栏"]
-    Root --> CenterMain["中央容器"]
-    CenterMain --> StatusBar["状态栏"]
-    Root --> JobCard{"是否存在作业"}
-    JobCard -->|"是"| Card["JobCard"]
-    Root --> HoverLayer{"是否需要悬停预览"}
-    HoverLayer -->|"是"| Hover["悬停预览"]
-    Root --> Menu{"是否存在菜单"}
-    Menu -->|"是"| Context["上下文菜单"]
-    Root --> QL{"是否存在快速预览"}
-    QL -->|"是"| QuickLook["全屏快速预览"]
-    Root --> Toast{"是否存在 Toast"}
-    Toast -->|"是"| ToastView["Toast"]
-    Root --> Modal{"是否存在模态"}
-    Modal -->|"是"| Shell["modal_shell"]
+    Root["ZIPBOX 根视口"] --> Configuration{"是否打开配置页"}
+    Configuration -->|"是"| ConfigPane["配置工作区"]
+    Configuration -->|"否"| ArchivePane["归档工作区 + 状态栏"]
+    ConfigPane --> Toast1{"非编辑快速预览"}
+    Toast1 -->|"是"| T1["Toast"]
+    ArchivePane --> HoverCheck{"需要悬停预览"}
+    HoverCheck -->|"是"| H["悬停预览"]
+    ArchivePane --> MenuProgress["archive-menu-reveal 弹簧"]
+    MenuProgress --> C{"可见"}
+    C -->|"是"| M["上下文菜单"]
+    ArchivePane --> QL{"全屏快速预览"}
+    QL -->|"是"| Q["quicklook"]
+    ArchivePane --> Toast2{"存在 Toast"}
+    Toast2 -->|"是"| T2["Toast"]
+    ArchivePane --> ModalC{"存在模态"}
+    ModalC -->|"是"| S["modal_shell"]
 ```
 
 **图示来源**
 - [src/ui.rs:70-205](file://src/ui.rs#L70-L205)
-- [src/ui.rs:3774-3960](file://src/ui.rs#L3774-L3960)
 
-## 核心组件与常量
+### 标题栏
 
-### 布局常量
+标题栏高度为 `TITLEBAR_HEIGHT`，使用 `window_control_area(Drag)` 声明应用图标和空白中间区域为拖动区域；按住左键并松开前设置 `titlebar_drag_armed`，鼠标位移触发 `start_window_move`。双击在 macOS 走 `titlebar_double_click()`，在 Linux 走 `zoom_window()`。右侧显示应用图标、活动文档标题、搜索输入和胶囊化窗口控件组。
 
-| 常量 | 值 | 用途 |
-|---|---|---|
-| `ROW_HEIGHT` | `40.0` | 文件行基础高度。实际行元素使用 `ROW_HEIGHT - 2.0` 作为内联高度，上下各留约 1 像素外边距。 |
-| `COL_LOCK` | `16.0` | 选择指示条所占空间，避免名称列因选中竖条而偏移。 |
-| `COL_SIZE` | `88.0` | “大小”列固定宽度。 |
-| `COL_PACKED` | `84.0` | “压缩后”列固定宽度。 |
-| `COL_MODIFIED` | `122.0` | “修改日期”列固定宽度。 |
-| `COL_RATIO` | `54.0` | “比例”列固定宽度。 |
-| `WORKSPACE_PADDING` | `12.0` | 左右两侧主内容区的水平安全边距。 |
-| `PANE_GAP` | `12.0` | 侧边栏与中心列表、中心列表与预览面板之间的间距。 |
-| `SIDEBAR_WIDTH` | `228.0` | 左侧侧边栏宽度。 |
-| `PREVIEW_WIDTH` | `324.0` | 右侧预览面板目标宽度。 |
+文档切换菜单中每个标签都包含归档名、嵌套标记和关闭按钮，点击后切换标签或关闭窗口；关闭前如果存在模态则被 `CloseTab` 守卫跳过。搜索输入使用 `Animation::new(MOTION_FAST)` 配合 `ease_enter()`，并把 `cx.reduce_motion()` 结果传给 `animate_element`。
 
-新增列时应优先复用 `COL_*` 常量，不要把宽度字面量复制到多个渲染位置。若某列需要弹性伸缩，应明确说明它是居左、居右还是跟随 `flex_1`。
+窗口控件通过 `spring("window-controls-reveal", ...)` 由 `morph_spring()` 控制展开进度，胶囊容器宽度为 `WINDOW_CAPSULE_WIDTH`，最小宽度占满关闭按钮后的剩余空间；隐藏时使用 `opacity` 和固定宽度同时推进，而不是直接销毁节点。左右方向键可在最小化、最大化与关闭之间切换焦点，`tab_stop` 在胶囊展开后回到 2，收起后仍保留 2 作为初始 tab 顺序。
 
-### 共享组件迁移结果
+#### 窗口控制按钮按压反馈
 
-动画常量、缓动函数、`animate_element`、卡片外壳、对话框外壳、图标按钮、段落标题、徽标小药丸、设置行、元数据行、遮罩和菜单项都已迁移到 `src/ui/components.rs`。`src/ui.rs` 现在只保留具体业务视图组装代码，并通过 `use components::*;` 获取共享部件。
-
-| 组件 | 所在位置 | 作用 |
-|---|---|---|
-| `MOTION_FADE`、`MOTION_FAST`、`MOTION_STANDARD`、`MOTION_ENTER` | `components.rs` | 统一的 120、160、240、280 毫秒时长。 |
-| `ease_enter()`、`ease_standard()` | `components.rs` | 基于 `cubic_bezier` 的快加速与标准过渡曲线。 |
-| `animate_element(animate, id, animation, element, animator)` | `components.rs` | 当 `reduce_motion()` 为真时退化为静默渲染。 |
-| `card_base(palette)` | `components.rs` | `RADIUS_SURFACE`、面板背景、边框和裁剪外壳。 |
-| `dialog_surface(palette)` | `components.rs` | 对话框表面、`RADIUS_SURFACE`、阴影和边框。 |
-| `icon_button(id, icon, tip)` | `components.rs` | 幽灵按钮 + 16 像素图标 + tooltip + `accessibility_label`。 |
-| `toggle_row(id, title, description, enabled, palette, on_change)` | `components.cs` | 使用 `Switch` 的双行设置项。 |
-| `meta_row(label, value, palette)` | `components.rs` | 预览底部的键值元数据行。 |
-| `modal_backdrop()` | `components.rs` | 覆盖全屏透明遮罩。 |
-| `modal_shell(...)` | `components.rs` | 接收 `viewport_h`，限制对话框最大高度并包装淡入上移动画。 |
-| `menu_separator`、`MenuRow`、`MenuClick`、`MenuItemState`、`context_item` | `components.rs` | 行上下文菜单与抽屉菜单的统一渲染项。 |
+窗口按钮使用 `kit_button(id).ghost().size(px(26.0)).rounded_full()`，关闭按钮额外使用红色自定义变体：默认 `palette.danger` + `error_text`，hover 为 `danger.opacity(0.24)`，active 为 `danger.opacity(0.35)`。这样保持原生危险语义的同时提供统一的按下缩放反馈。
 
 **章节来源**
-- [src/ui.rs:1-30](file://src/ui.rs#L1-L30)
-- [src/ui.rs:36-48](file://src/ui.rs#L36-L48)
-- [src/ui/components.rs:35-60](file://src/ui/components.rs#L35-L60)
-- [src/ui/components.rs:63-105](file://src/ui/components.rs#L63-L105)
-- [src/ui/components.rs:180-235](file://src/ui/components.rs#L180-L235)
-- [src/ui/components.rs:238-315](file://src/ui/components.rs#L238-L315)
-- [src/ui/components.rs:360-430](file://src/ui/components.rs#L360-L430)
+- [src/ui.rs:230-320](file://src/ui.rs#L230-L320)
+- [src/ui/components.rs:50-220](file://src/ui/components.rs#L50-L220)
 
-### 列头与行布局
+### 侧边栏与配置导航
 
-`render_column_header` 以 32 像素高横轴布局输出四列排序头，并根据紧凑模式隐藏“压缩后”，然后在末尾输出 54 像素宽的“比例”文本标签。名称列为 16 像素锁位占位加上 `sort_header`；大小、修改日期带固定宽度；搜索活跃时，“名称”会被替换为“搜索结果”，因此对名称列执行排序实际上是在切换搜索结果排序顺序。
+配置窗口通过 `render_configuration_workspace` 渲染宽度为 144 像素的左侧导航，并分别加载“通用”“文件关联”“右键菜单”三个滚动区。当前主归档工作区的渲染位于 `render_archive_workspace`，其内部使用 `archive_grid_columns(window)` 决定列表或网格布局。若未来在主视图恢复独立的侧边栏，应复用 `SIDEBAR_WIDTH` 风格常量；目前左侧 228 像素旧占位已不再参与主工作区布局。
 
-行渲染通过均匀列表分配范围。每个单元格使用 `ElementId::Name` 组合 `tab_id` 和 `path`。行高度为 `ROW_HEIGHT - 2.0`，左右内边距 8 像素，垂直边距 1 像素。选中状态会插入一个左侧绝对定位、宽度 3 像素的 `selection_indicator` 竖条；其余状态下行内不填充底色，但 hover 时使用 `palette.hover`，active 时使用 `palette.selected`，已选行则在 hover 与 active 之间回退到对应的高亮 Token。
+“右键菜单”页面根据目标平台只渲染对应位置：
+
+- macOS：Finder 快速操作、Finder 服务。
+- Windows：资源管理器。
+
+每种位置的每项提取操作使用 `toggle_row` 展示，Windows 额外附加“Windows 11 可在「显示更多选项」中查看”提示。
 
 **章节来源**
-- [src/ui.rs:625-660](file://src/ui.rs#L625-L660)
-- [src/ui.rs:1258-1325](file://src/ui.rs#L1258-L1325)
-- [src/ui.rs:700-845](file://src/ui.rs#L700-L845)
+- [src/ui/configuration_window.rs:11-172](file://src/ui/configuration_window.rs#L11-L172)
 
-### 预览面板
+### 文件列表、RowData 映射与 RowData 扩展
 
-`render_main` 会根据活跃标签决定 `preview_target`：有活动标签时使用 `px(PREVIEW_WIDTH)`，否则使用 0。随后用 `spring("preview-panel-width", ...)` 驱动平滑展开或收起，并使用 `.clamp(px(0.0), px(PREVIEW_WIDTH))` 防止越界。真实渲染宽度仍落在 `render_preview_panel` 内的 `div.w(width)`，外层容器同时以 `preview_width + preview_gap` 和 `pl(preview_gap)` 保持间隔。
+行数据来源是 `tab.visible`，每个 `RowData` 携带 `path`、`name`、`is_dir`、`entry_index`、`size`、`compressed`、`modified`、`encrypted`、`is_archive`、`parent_hint` 和可选的 `parent_hint`，视图还会根据 `is_archive` 决定是否进入内部压缩包模式。
 
-预览头部包含眼睛图标、截断文件名、“快速预览”按钮和关闭按钮。主体依次检查是否有活动预览、加载态、需要密码态、错误态、目录标志和 `payload`，最后输出底部元数据，如类型、大小、压缩后大小、修改时间、CRC 以及解压或浏览内部压缩包的操作。
+视觉映射关系为：
+
+| 视觉区域 | 数据来源 | 辅助函数 |
+|---|---|---|
+| 图标方块 | `file_visual_for(row.path, row.is_dir, palette.accent, palette.dark)` | `util.rs` |
+| 名称 | `row.name` | 行文本，支持搜索高亮 |
+| 大小 | `row.size` | `format_size` |
+| 压缩后 | `row.compressed` | `format_size_opt` |
+| 修改时间 | `row.modified` | `format_date` |
+| 比例 | `row.size` 与 `row.compressed` | `format_ratio` |
+| 选择状态 | `selection.contains(&row.path)` | `BTreeSet<String>` |
+| 行 ID | `tab_id` 和 `path` | ElementId |
+
+行使用 `Role::ListItem`、`aria_selected`、拼接后的 `aria_label`、`aria_position_in_set` 和 `aria_size_of_set`，使列表可以被读屏软件识别为有计数的列表项。行还实现了点击、右键菜单、悬停、鼠标移动、外部拖放负载、Shift/Ctrl 选择和 Shift 多选跳转。
+
+新增一行显示的步骤是：在 `RowData` 补齐字段 → 在 `compute_rows` 构造行时赋值 → 在 `render_archive_list` 的行元素中插入列 → 如需要排序则在 `app.rs` 的 `SortKey` 与 `sort_rows` 添加分支 → 如用户可阅读，则把结果加入 `aria_label`。不要直接复制现有列的 `px(...)` 字面量，而应让数值参与 `h_flex()` 的 gap、`w(px(N))` 或 `truncate`。
+
+**章节来源**
+- [src/app.rs:120-160](file://src/app.rs#L120-L160)
+- [src/app.rs:185-250](file://src/app.rs#L185-L250)
+- [src/ui.rs:350-600](file://src/ui.rs#L350-L600)
+- [src/util.rs:28-57](file://src/util.rs#L28-L57)
+- [src/util.rs:98-195](file://src/util.rs#L98-L195)
+
+### 搜索过滤与排序
+
+搜索由输入框驱动的变更事件触发。典型流程读取活动标签、清空选择、清空上次点击路径、清理预览路径、调用 `rebuild()`、重置滚动偏移、清理预览与悬停状态，然后刷新并通知更新。
+
+`app.rs` 的 `compute_rows` 区分两种场景：
+
+1. 搜索为空：先构造目录树和目录行，再对文件集合执行 `sort_rows`。
+2. 搜索非空：跳过目录分组，直接使用 `glob_or_contains(entry.path, query) || glob_or_contains(entry.name(), query)` 匹配路径与名称。
+
+`util.rs` 的 `glob_or_contains` 会把查询和目标全部转为小写；包含 `*` 或 `?` 时走 `glob_match`，否则使用 `contains`。搜索高亮通过 `search_highlight_ranges` 生成非重叠 `Range<usize>`，再由 `archive_search_labels` 转换为 `StyledText`。
+
+当前四列排序键如下：
+
+| 列 | SortKey | 特点 |
+|---|---|---|
+| 名称 | `Name` | 忽略大小写，搜索时列头改为“搜索结果” |
+| 大小 | `Size` | 按原始字节排序 |
+| 压缩后 | `Compressed` | 缺失时使用 0 |
+| 修改日期 | `Modified` | 缺失时使用 0 |
+
+`render_column_header` 输出名称、大小、压缩后、修改日期和比例；搜索非空时名称列显示“搜索结果”，这是产品体验和可读屏行为都需要保持一致的关键联动点。
+
+```mermaid
+flowchart TD
+    Change["搜索输入变更"] --> Read["读取 activity tab.search"]
+    Read --> Match{"与当前搜索相同"}
+    Match -->|"相同"| Stop["提前返回"]
+    Match -->|"不同"| Update["更新搜索并清空选择/预览"]
+    Update --> Rebuild["tab.rebuild()"]
+    Rebuild --> Filter["glob_or_contains 匹配路径与名称"]
+    Filter --> Sort["sort_rows 目录优先并排序"]
+    Sort --> Reset["重置 UniformList 滚动"]
+    Reset --> Clean["清空预览与悬停"]
+    Clean --> Notify["notify 触发视图刷新"]
+```
+
+**图示来源**
+- [src/ui.rs:350-600](file://src/ui.rs#L350-L600)
+- [src/app.rs:185-250](file://src/app.rs#L185-L250)
+- [src/util.rs:196-245](file://src/util.rs#L196-L245)
+
+### 预览面板与快速预览
+
+预览面板由 `render_main` 中的活跃标签决定 `preview_width`；没有活跃标签时为 0，有标签时为 `PREVIEW_WIDTH`。实际实现使用 `spring("preview-panel-width", ...)` 平滑过渡并用 `.clamp(px(0.0), px(PREVIEW_WIDTH))` 限制范围。外层容器以 `preview_width + preview_gap` 占据横向空间并使用 `pl(preview_gap)` 留出间隔，真实宽度仍在 `render_preview_panel` 的 `div.w(width)` 中确定。
+
+预览头部通过眼睛图标和非目录判断控制“快速预览”按钮。预览主体依次检查 `loading`、`password_needed`、`error`、目录标志和 `payload`，不支持的内容、二进制数据和解密失败进入错误态，成功则输出文本、Markdown、Hex 或图片。底部元数据使用 `meta_row` 显示类型、大小、压缩后大小、修改时间和 CRC。
 
 **章节来源**
 - [src/ui.rs:535-610](file://src/ui.rs#L535-L610)
@@ -199,22 +238,265 @@ flowchart TD
 
 ### 模态外壳与设置页
 
-`render_modal` 根据 `Modal` 枚举分发至新建、解压、密码、重命名、确认和设置对话框。所有对话框共享 `modal_backdrop`、`modal_shell`、对话框焦点、点击遮罩停止传播、Esc 关闭处理和动画参数。
+`render_modal` 统一处理新建、解压、密码、重命名、确认和设置六个对话框，所有对话框共享 `modal_backdrop`、`modal_shell`、对话框焦点、点击遮罩停止传播、Esc 关闭处理和动画参数。
 
-`modal_shell` 现在接收 `viewport_h: Pixels`，并计算 `max_h = (viewport_h - px(76.0)).max(px(300.0))`。这意味着无论对话框体如何增长，其最大高度都不会超出视口减 76 像素，最小也有 300 像素。外壳使用 `dialog_surface`，宽度由传入的 `DialogSpec.width` 确定，头部承载 `title`、可选 `subtitle` 和关闭按钮，中间是可纵向滚动的 `#modal-body`，底部是带分隔线的页脚区域。
+`modal_shell` 接收 `viewport_h: Pixels`，计算 `max_h = (viewport_h - px(76.0)).max(px(300.0))`，因此对话框不会超出视口减去 76 像素，且至少保留 300 像素高度。外壳使用 `dialog_surface`，宽度由 `DialogSpec.width` 指定，头部承载标题、副标题和关闭按钮，中间是可纵向滚动的 `#modal-body`，页脚区域使用顶部分隔线。
 
-设置页通过 `TogglePreview` 和 `hover_preview` 开关驱动界面行为：
+设置内容位于 `render_settings_content`，现在分为“外观”“交互”“关于”三部分：
 
 | 设置项 | 默认值 | 视图副作用 |
 |---|---:|---|
-| `appearance` | `System` | 通过应用层重新应用深色主题和标题栏外观 |
-| `show_preview` | `true` | 决定是否渲染右侧预览面板；当 `preview_width` 非零时，主容器会把预览面板加入布局 |
-| `hover_preview` | `true` | 作为设置页开关，影响鼠标悬停预览功能的可用性 |
+| `appearance` | `System` | 通过 `set_appearance` 重新应用深色主题和标题栏外观 |
+| `archive_hover_preview` | `false` | 新打开的压缩包窗口沿用该值；`Settings::initialize` 会清理过期的 `show_preview` 与 `hover_preview` |
+
+`交互` 部分使用 `toggle_row("setting-hover", "默认悬浮预览", ...)`，调用 `set_hover_preview(enabled, cx)`。旧的 `show_preview`、`hover_preview` JSON 键在 `merge_value` 中被移除，不会继续写入配置文件。
 
 **章节来源**
 - [src/settings.rs:1-77](file://src/settings.rs#L1-L77)
+- [src/ui.rs:2730-2794](file://src/ui.rs#L2730-L2794)
+- [src/ui/components.rs:360-430](file://src/ui/components.rs#L<docs>
+# 视图层（ui.rs）
+
+<cite>
+**本文引用的文件**
+- [src/ui.rs](file://src/ui.rs)
+- [src/ui/components.rs](file://src/ui/components.rs)
+- [src/theme.rs](file://src/theme.rs)
+- [src/settings.rs](file://src/settings.rs)
+- [src/util.rs](file://src/util.rs)
+- [src/app.rs](file://src/app.rs)
+- [src/ui/archive_window.rs](file://src/ui/archive_window.rs)
+- [src/ui/configuration_window.rs](file://src/ui/configuration_window.rs)
+- [src/ui/association_view.rs](file://src/ui/association_view.rs)
+</cite>
+
+## 目录
+
+1. [简介](#简介)
+2. [模块结构](#模块结构)
+3. [核心组件与常量](#核心组件与常量)
+4. [架构总览](#架构总览)
+5. [关键渲染流程](#关键渲染流程)
+6. [依赖关系分析](#依赖关系分析)
+7. [性能考量](#性能考量)
+8. [排障指南](#排障指南)
+9. [结论](#结论)
+10. [附录：扩展字段、布局与响应式实操](#附录扩展字段布局与响应式实操)
+
+## 简介
+
+`src/ui.rs` 是 ZipBox 的 GPUI 视图实现层，负责窗口根视图、自定义标题栏、配置工作区、压缩包工作区、侧边导航、工具栏、列头、文件列表、网格视图、预览面板、悬停预览、快速预览、上下文菜单和模态弹窗。它不承担压缩算法逻辑，而是把 `app.rs` 中的 `TabState`、`ArchiveWindowState`、`ArchiveEntry`、`PreviewPayload`、`HoverPreview` 等状态映射为界面元素，并通过 `theme.rs` 调色板、`settings.rs` 用户设置以及 `util.rs` 的文件视觉化工具获得颜色、文本格式、图标语义和辅助行为。
+
+该文件的当前职责可以概括为：
+
+- 构建自顶向下的视图树，按覆盖层次叠加任务卡片、悬停预览、上下文菜单、快速预览和模态框。
+- 通过 `on_action` 把打开压缩包、搜索、切换预览、打开设置或配置页、关闭标签页、全选、选择移动、打开选中项、返回父目录、删除、快速预览、退出等操作路由到应用层处理函数。
+- 调用 `uniform_list`、`animate_element` 和各处显式创建的弹簧完成虚拟化列表、入场动画、胶囊菜单展开、分段控件轨道滑动以及开关过渡。
+- 使用 `Palette` Token 输出像素级背景、边框、前景、选择、悬浮、控件、警告和覆盖层颜色。
+- 把用户偏好转换为条件渲染分支；其中旧键 `show_preview` / `hover_preview` 已被 JSON 迁移清理，当前有效值为 `Settings::archive_hover_preview`。
+- 利用 `file_visual_for` 生成统一图标与分类色块，并用 `format_ratio`、`format_size`、`format_date`、`glob_or_contains` 完成数值、日期和搜索高亮。
+
+## 模块结构
+
+当前视图实现由主文件和三个子模块组成：
+
+| 模块或区块 | 主要职责 |
+|---|---|
+| `src/ui.rs` | 挂载根视口、标题栏、配置文件工作区、压缩包工作区、状态栏、悬停预览、弹出菜单、快速预览、各对话框和全局动作绑定。 |
+| `components` | 提供动画常量、缓动曲线、`animate_element`、胶囊化窗口控件、分段选择 `choice_group`、`toggle_row`、`settings_section`、`modal_shell`、`context_item` 等通用部件。 |
+| `archive_window` | 提供归档窗口的网格尺寸计算、拖拽框选、列表/网格模式切换控制和档案网格渲染。 |
+| `configuration_window` | 提供“通用 / 文件关联 / 右键菜单”配置页左侧导航、滚动区和具体页面内容。 |
+| `association_view` | 提供文件格式登记、默认应用提示、macOS 上“等待系统确认”和 Windows 上“打开系统默认应用”按钮。 |
+
+```mermaid
+graph TB
+    Root["ZipBoxApp 根视图"] --> TitleBar["render_titlebar<br/>应用名、文档标题与搜索输入"]
+    Root --> ConfigWorkspace["render_configuration_workspace<br/>通用、文件关联、右键菜单"]
+    Root --> ArchiveWorkspace["render_archive_workspace<br/>工具栏、列头、列表或网格"]
+    Root --> Status["render_archive_status<br/>作业与状态栏"]
+    ArchiveWorkspace --> ColumnHeader["render_column_header<br/>名称/大小/压缩后/修改日期/比例"]
+    ArchiveWorkspace --> FileList["uniform_list 或 grid<br/>RowData 可视化映射"]
+    ArchiveWorkspace --> Preview["render_preview_panel<br/>图片/文本/目录/错误态"]
+    Root --> Menu["render_context_menu<br/>archive-menu-reveal 弹簧"]
+    Root --> QuickLook["render_quicklook"]
+    Root --> Hover["render_hover_preview"]
+    Root --> Modal["render_modal<br/>共享 modal_shell 外壳"]
+```
+
+**图示来源**
+- [src/ui.rs:70-205](file://src/ui.rs#L70-L205)
+- [src/ui/configuration_window.rs:11-145](file://src/ui/configuration_window.rs#L11-L145)
+- [src/ui/archive_window.rs:411-490](file://src/ui/archive_window.rs#L411-L490)
+- [src/ui.rs:2730-2794](file://src/ui.rs#L2730-L2794)
+
+### 根视图与覆盖层装配
+
+`ZipBoxApp::render` 先建立带 key context 的垂直根视图，并根据 `self.configuration` 是否包含配置页面分派两条主干：
+
+1. **配置工作区**：渲染 `render_configuration_workspace`，仅在未处于编辑型快速预览时显示 Toast。
+2. **归档工作区**：以 `flex_1 min_h_0` 包裹 `render_archive_workspace`，随后追加状态栏。
+
+随后依次加入覆盖层：
+
+- 当 `hover.visible` 为真、快速预览不存在、模态和上下文菜单均不活跃时显示悬停预览。
+- 上下文菜单始终使用 `smooth_spring()` 或 `Spring::new(MOTION_EXIT).with_epsilon(0.002)` 驱动 `menu_progress`，并在退化为 0 时清空 `last_menu`。
+- 全屏快速预览存在时挂载 `render_quicklook`。
+- Toast 在非编辑型快速预览时显示。
+- 模态存在时渲染 `render_modal`。
+
+根视图最后注册 `ExtractAction`、`FocusSearch`、`CloseTab`、`SelectAllFiles`、`MoveSelectionUp/Down/Home/End`、`ExtendSelectionUp/Down`、`OpenSelection`、`GoParent`、`DeleteSelection`、`QuickLookAction`、`EscapeAction`、`SettingsAction`、`QuitZipBox` 等操作。
+
+```mermaid
+flowchart TD
+    Root["ZIPBOX 根视口"] --> Configuration{"是否打开配置页"}
+    Configuration -->|"是"| ConfigPane["配置工作区"]
+    Configuration -->|"否"| ArchivePane["归档工作区 + 状态栏"]
+    ConfigPane --> Toast1{"非编辑快速预览"}
+    Toast1 -->|"是"| T1["Toast"]
+    ArchivePane --> HoverCheck{"需要悬停预览"}
+    HoverCheck -->|"是"| H["悬停预览"]
+    ArchivePane --> MenuProgress["archive-menu-reveal 弹簧"]
+    MenuProgress --> C{"可见"}
+    C -->|"是"| M["上下文菜单"]
+    ArchivePane --> QL{"全屏快速预览"}
+    QL -->|"是"| Q["quicklook"]
+    ArchivePane --> Toast2{"存在 Toast"}
+    Toast2 -->|"是"| T2["Toast"]
+    ArchivePane --> ModalC{"存在模态"}
+    ModalC -->|"是"| S["modal_shell"]
+```
+
+**图示来源**
+- [src/ui.rs:70-205](file://src/ui.rs#L70-L205)
+
+### 标题栏
+
+标题栏高度为 `TITLEBAR_HEIGHT`，使用 `window_control_area(Drag)` 声明应用图标和空白中间区域为拖动区域；按住左键并松开前设置 `titlebar_drag_armed`，鼠标位移触发 `start_window_move`。双击在 macOS 走 `titlebar_double_click()`，在 Linux 走 `zoom_window()`。右侧显示应用图标、活动文档标题、搜索输入和胶囊化窗口控件组。
+
+文档切换菜单中每个标签都包含归档名、嵌套标记和关闭按钮，点击后切换标签或关闭窗口；关闭前如果存在模态则被 `CloseTab` 守卫跳过。搜索输入使用 `Animation::new(MOTION_FAST)` 配合 `ease_enter()`，并把 `cx.reduce_motion()` 结果传给 `animate_element`。
+
+窗口控件通过 `spring("window-controls-reveal", ...)` 由 `morph_spring()` 控制展开进度，胶囊容器宽度为 `WINDOW_CAPSULE_WIDTH`，最小宽度占满关闭按钮后的剩余空间；隐藏时使用 `opacity` 和固定宽度同时推进，而不是直接销毁节点。左右方向键可在最小化、最大化与关闭之间切换焦点，`tab_stop` 在胶囊展开后回到 2，收起后仍保留 2 作为初始 tab 顺序。
+
+#### 窗口控制按钮按压反馈
+
+窗口按钮使用 `kit_button(id).ghost().size(px(26.0)).rounded_full()`，关闭按钮额外使用红色自定义变体：默认 `palette.danger` + `error_text`，hover 为 `danger.opacity(0.24)`，active 为 `danger.opacity(0.35)`。这样保持原生危险语义的同时提供统一的按下缩放反馈。
+
+**章节来源**
+- [src/ui.rs:230-320](file://src/ui.rs#L230-L320)
+- [src/ui/components.rs:50-220](file://src/ui/components.rs#L50-L220)
+
+### 侧边栏与配置导航
+
+配置窗口通过 `render_configuration_workspace` 渲染宽度为 144 像素的左侧导航，并分别加载“通用”“文件关联”“右键菜单”三个滚动区。当前主归档工作区的渲染位于 `render_archive_workspace`，其内部使用 `archive_grid_columns(window)` 决定列表或网格布局。若未来在主视图恢复独立的侧边栏，应复用 `SIDEBAR_WIDTH` 风格常量；目前侧边 228 像素旧占位已不再参与主工作区布局。
+
+“右键菜单”页面根据目标平台只渲染对应位置：
+
+- macOS：Finder 快速操作、Finder 服务。
+- Windows：资源管理器。
+
+每种位置的每项提取操作使用 `toggle_row` 展示，Windows 额外附加“Windows 11 可在「显示更多选项」中查看”提示。
+
+**章节来源**
+- [src/ui/configuration_window.rs:11-172](file://src/ui/configuration_window.rs#L11-L172)
+
+### 文件列表、RowData 映射与 RowData 扩展
+
+行数据来源是 `tab.visible`，每个 `RowData` 携带 `path`、`name`、`is_dir`、`entry_index`、`size`、`compressed`、`modified`、`encrypted`、`is_archive`、`parent_hint`，视图还会根据 `is_archive` 决定是否进入内部压缩包模式。
+
+视觉映射关系为：
+
+| 视觉区域 | 数据来源 | 辅助函数 |
+|---|---|---|
+| 图标方块 | `file_visual_for(row.path, row.is_dir, palette.accent, palette.dark)` | `util.rs` |
+| 名称 | `row.name` | 行文本，支持搜索高亮 |
+| 大小 | `row.size` | `format_size` |
+| 压缩后 | `row.compressed` | `format_size_opt` |
+| 修改时间 | `row.modified` | `format_date` |
+| 比例 | `row.size` 与 `row.compressed` | `format_ratio` |
+| 选择状态 | `selection.contains(&row.path)` | `BTreeSet<String>` |
+| 行 ID | `tab_id` 和 `path` | ElementId |
+
+行使用 `Role::ListItem`、`aria_selected`、拼接后的 `aria_label`、`aria_position_in_set` 和 `aria_size_of_set`，使列表可以被读屏软件识别为有计数的列表项。行还实现了点击、右键菜单、悬停、鼠标移动、外部拖放负载、Shift/Ctrl 选择和 Shift 多选跳转。
+
+新增一行显示的步骤是：在 `RowData` 补齐字段 → 在 `compute_rows` 构造行时赋值 → 在 `render_archive_list` 的行元素中插入列 → 如需要排序则在 `SortKey` 与 `sort_rows` 添加分支 → 如用户可阅读，则把结果加入 `aria_label`。不要直接复制现有列的 `px(...)` 字面量，而应让数值参与 `h_flex()` 的 gap、固定宽度和截断策略。
+
+**章节来源**
+- [src/app.rs:120-160](file://src/app.rs#L120-L160)
+- [src/app.rs:185-250](file://src/app.rs#L185-L250)
+- [src/ui.rs:350-600](file://src/ui.rs#L350-L600)
+- [src/util.rs:28-57](file://src/util.rs#L28-L57)
+- [src/util.rs:98-195](file://src/util.rs#L98-L195)
+
+### 搜索过滤与排序
+
+搜索由输入框驱动的变更事件触发。典型流程读取活动标签、清空选择、清空上次点击路径、清理预览路径、调用 `rebuild()`、重置滚动偏移、清理预览与悬停状态，然后刷新并通知更新。
+
+`app.rs` 的 `compute_rows` 区分两种场景：
+
+1. 搜索为空：先构造目录树和目录行，再对文件集合执行 `sort_rows`。
+2. 搜索非空：跳过目录分组，直接使用 `glob_or_contains(entry.path, query) || glob_or_contains(entry.name(), query)` 匹配路径与名称。
+
+`util.rs` 的 `glob_or_contains` 会把查询和目标全部转为小写；包含 `*` 或 `?` 时走 `glob_match`，否则使用 `contains`。搜索高亮通过 `search_highlight_ranges` 生成非重叠 `Range<usize>`，再由 `archive_search_labels` 转换为 `StyledText`。
+
+当前四列排序键如下：
+
+| 列 | SortKey | 特点 |
+|---|---|---|
+| 名称 | `Name` | 忽略大小写，搜索时列头改为“搜索结果” |
+| 大小 | `Size` | 按原始字节排序 |
+| 压缩后 | `Compressed` | 缺失时使用 0 |
+| 修改日期 | `Modified` | 缺失时使用 0 |
+
+`render_column_header` 输出名称、大小、压缩后、修改日期和比例；搜索非空时名称列显示“搜索结果”，这是产品体验和可读屏行为都需要保持一致的关键联动点。
+
+```mermaid
+flowchart TD
+    Change["搜索输入变更"] --> Read["读取 activity tab.search"]
+    Read --> Match{"与当前搜索相同"}
+    Match -->|"相同"| Stop["提前返回"]
+    Match -->|"不同"| Update["更新搜索并清空选择/预览"]
+    Update --> Rebuild["tab.rebuild()"]
+    Rebuild --> Filter["glob_or_contains 匹配路径与名称"]
+    Filter --> Sort["sort_rows 目录优先并排序"]
+    Sort --> Reset["重置 UniformList 滚动"]
+    Reset --> Clean["清空预览与悬停"]
+    Clean --> Notify["notify 触发视图刷新"]
+```
+
+**图示来源**
+- [src/ui.rs:350-600](file://src/ui.rs#L350-L600)
+- [src/app.rs:185-250](file://src/app.rs#L185-L250)
+- [src/util.rs:196-245](file://src/util.rs#L196-L245)
+
+### 预览面板与快速预览
+
+预览面板由活跃标签决定预览宽度；没有活跃标签时为 0，有标签时为 `PREVIEW_WIDTH`。实际实现使用 `spring("preview-panel-width", ...)` 平滑过渡并用 `.clamp(px(0.0), px(PREVIEW_WIDTH))` 限制范围。外层容器以 `preview_width + preview_gap` 占据横向空间并使用内边距留出间隔，真实宽度仍在 `render_preview_panel` 的宽度样式中确定。
+
+预览头部通过眼睛图标和非目录判断控制“快速预览”按钮。预览主体依次检查 `loading`、`password_needed`、`error`、目录标志和 `payload`，不支持的内容、二进制数据和解密失败进入错误态，成功则输出文本、Markdown、Hex 或图片。底部元数据使用 `meta_row` 显示类型、大小、压缩后大小、修改时间和 CRC。
+
+**章节来源**
 - [src/ui.rs:535-610](file://src/ui.rs#L535-L610)
-- [src/ui.rs:3774-3960](file://src/ui.rs#L3774-L3960)
+- [src/ui.rs:1375-1420](file://src/ui.rs#L1375-L1420)
+- [src/ui.rs:1700-1740](file://src/ui.rs#L1700-L1740)
+
+### 模态外壳与设置页
+
+`render_modal` 统一处理新建、解压、密码、重命名、确认和设置六个对话框，所有对话框共享 `modal_backdrop`、`modal_shell`、对话框焦点、点击遮罩停止传播、Esc 关闭处理和动画参数。
+
+`modal_shell` 接收 `viewport_h: Pixels`，计算 `max_h = (viewport_h - px(76.0)).max(px(300.0))`，因此对话框不会超出视口减去 76 像素，且至少保留 300 像素高度。外壳使用 `dialog_surface`，宽度由 `DialogSpec.width` 指定，头部承载标题、副标题和关闭按钮，中间是可纵向滚动的 `#modal-body`，页脚区域使用顶部分隔线。
+
+设置内容位于 `render_settings_content`，现在分为“外观”“交互”“关于”三部分：
+
+| 设置项 | 默认值 | 视图副作用 |
+|---|---:|---|
+| `appearance` | `System` | 通过 `set_appearance` 重新应用深色主题和标题栏外观 |
+| `archive_hover_preview` | `false` | 新打开的压缩包窗口沿用该值；JSON 初始化会清理旧键 |
+
+`交互` 部分使用 `toggle_row("setting-hover", "默认悬浮预览", ...)`，回调调用 `set_hover_preview(enabled, cx)`。旧的 `show_preview` 与 `hover_preview` JSON 键在 `merge_value` 中被移除，不会继续写入配置文件。
+
+**章节来源**
+- [src/settings.rs:1-77](file://src/settings.rs#L1-L77)
+- [src/ui.rs:2730-2794](file://src/ui.rs#L2730-L2794)
 - [src/ui/components.rs:360-430](file://src/ui/components.rs#L360-L430)
 
 ### 文件视觉化与工具协作
@@ -224,20 +506,20 @@ flowchart TD
 | 返回值 | 含义 |
 |---|---|
 | `icon` | `gpui_kit::assets::IconName`，包括 `Folder`、`FileArchive`、`FileImage`、`FileVideoCamera`、`FileMusic`、`FileCode`、`FileBraces`、`FileSpreadsheet`、`FileText`、`FileBox` 或兜底的 `File`。 |
-| `color` | 针对浅色主题做了明度上限处理后的图标前景色。 |
+| `color` | 针对浅色主题做了明度上限处理的分类色。 |
 | `label` | “文件夹”“压缩包”“图像”“视频”“音频”“代码”“配置”“表格”“PDF”“文本”“文稿”“演示文稿”“安装包”“文件”。 |
 
-配套函数还包括 `format_size`、`format_size_opt`、`format_ratio`、`format_date`、`format_date_full` 和 `glob_or_contains`。前者用于行大小、预览底部信息和比例显示；后者支持简单 glob 和普通子串匹配。
+配套函数还包括 `format_size`、`format_size_opt`、`format_count`、`format_ratio`、`format_date`、`glob_or_contains`、`search_highlight_ranges`、`archive_stem` 和 `unique_dir`。前者用于行大小、预览底部信息和比例显示；后者支持简单 glob 和普通子串匹配，并为搜索高亮提供基于字符编码的安全偏移映射。
 
 **章节来源**
 - [src/util.rs:28-57](file://src/util.rs#L28-L57)
-- [src/util.rs:76-97](file://src/util.rs#L76-L97)
-- [src/util.rs:98-195](file://src/util.rs#L98-L195)
-- [src/ui.rs:725-750](file://src/ui.rs#L725-L750)
+- [src/util.rs:58-120](file://src/util.rs#L58-L120)
+- [src/util.rs:121-195](file://src/util.rs#L121-L195)
+- [src/ui.rs:350-600](file://src/ui.rs#L350-L600)
 
 ## 架构总览
 
-视图层仍然遵循单向数据流：状态变化来自 `app.rs`，UI 只转发事件；真正排序、重建可见列表和清理任务由模型层承担。典型流程如下：
+视图层遵循单向数据流：状态变化来自 `app.rs`，UI 只转发事件；真正排序、重建可见列表、处理拖拽框选和清理任务由模型层承担。典型流程如下：
 
 ```mermaid
 sequenceDiagram
@@ -248,19 +530,19 @@ sequenceDiagram
     participant Util as "util.rs 工具"
     participant Theme as "theme.rs Palette"
 
-    User->>View: "点击列头或输入搜索"
-    View->>Model: "set_sort / rebuild / search"
-    Model->>Util: "sort_rows、glob_or_contains"
+    User->>View: "点击列头、输入搜索或切换预设"
+    View->>Model: "set_sort / rebuild / search / set_appearance"
+    Model->>Util: "sort_rows、glob_or_contains、file_visual_for"
     Model-->>View: "visible 更新并触发 notify"
     View->>Components: "card_base、animate_element、modal_shell"
-    View->>Util: "file_visual_for、format_ratio、format_size"
+    View->>Util: "format_ratio、format_size、search_highlight_ranges"
     View->>Theme: "palette.* 输出颜色"
     View-->>User: "新列表、排序方向或弹窗"
 ```
 
 **图示来源**
 - [src/ui.rs:70-205](file://src/ui.rs#L70-L205)
-- [src/ui.rs:625-660](file://src/ui.rs#L625-L660)
+- [src/ui.rs:350-600](file://src/ui.rs#L350-L600)
 - [src/ui.rs:700-845](file://src/ui.rs#L700-L845)
 - [src/ui/components.rs:360-430](file://src/ui/components.rs#L360-L430)
 
@@ -268,35 +550,25 @@ sequenceDiagram
 
 ### 标题栏
 
-标题栏高度固定为 `px(40.0)`，圆角依据全屏或最大化切换为 0 或 10 像素。左上角应用图标通过 `window_control_area(Drag)` 声明窗口拖动区域；整个标题栏在按住左键后启动 `start_window_move`，双击在非 Windows 平台调用原生双单击或 Linux 缩放窗口。右上角显示应用图标、活动文档标题、标签下拉按钮，并只在 `has_docs` 为真时渲染搜索输入。
+标题栏高度固定为 `TITLEBAR_HEIGHT`，并在无活动文档时对底部增加分割线。左上角应用图标通过 `window_control_area(Drag)` 声明窗口拖动区域；整个标题栏在按住左键后启动 `start_window_move`，双击在非 Windows 平台调用原生双单击或 Linux 缩放窗口。右上角显示应用图标、活动文档标题、标签下拉按钮，并只在 `has_docs` 为真时渲染搜索输入。
 
 文档切换菜单中的每个标签都包含归档名、嵌套标记和关闭按钮，点击时切换活跃标签或关闭标签。窗口控制区还通过 `pointer_over_window_controls(window)` 判断鼠标是否位于右侧圆角胶囊区域内，用于显示和关闭系统式窗口菜单。
 
 #### 窗口控制按钮按压反馈
 
-窗口最小化、最大化等操作按钮直接使用 `opacity` 变化作为 hover 和 active 视觉差异：默认 1.0，hover 降到 0.82，按下降到 0.66。这保持了原生色彩的同时提供一致的按压反馈。
+窗口最小化、最大化等操作按钮直接使用 `kit_button` + ghost 样式；关闭按钮则以 `ButtonCustomVariant` 显式定义 `danger` 色系及其 hover、active 不透明度，从而避免仅用 opacity 造成对比度不一致。
 
 #### 搜索输入的减少动效与入场
 
-搜索框宽度以 `Animation::new(MOTION_FAST).with_easing(ease_enter())` 驱动，并把 `cx.reduce_motion()` 的结果传递给 `animate_element`。当 `focus_search` 在无活动标签时提前返回，可以避免把焦点注入空的标题栏搜索区域。
+搜索框宽度以 `Animation::new(MOTION_FAST).with_easing(ease_enter())` 驱动，并把 `cx.reduce_motion()` 的结果传递给 `animate_element`。当无活动标签时提前返回，可以避免把焦点注入空的标题栏搜索区域。
 
 **章节来源**
-- [src/ui.rs:261-430](file://src/ui.rs#L261-L430)
-- [src/ui.rs:36-60](file://src/ui.rs#L36-L60)
-
-### 侧边栏
-
-`render_main` 中始终渲染一个宽度为 `SIDEBAR_WIDTH = 228.0` 的侧边栏。它紧跟在标题栏下方，并与中心列表之间通过 `PANE_GAP` 留出间隙。当前代码中存在 `render_sidebar` 占位，实际主布局由 `h_flex()` 中的“侧边栏 + 中心 + 预览面板”三段组成。
-
-如果侧边栏未来承载“已打开文档”和“抽屉文档盒”，应保持它的宽度常量受控，并在宽度缩减时优先考虑隐藏次级信息，而不是让中心文件列表被挤压到不可用。
-
-**章节来源**
-- [src/ui.rs:36-48](file://src/ui.rs#L36-L48)
-- [src/ui.rs:535-610](file://src/ui.rs#L535-L610)
+- [src/ui.rs:230-320](file://src/ui.rs#L230-L320)
+- [src/ui/components.rs:50-220](file://src/ui/components.rs#L50-L220)
 
 ### 文件列表行与 RowData 映射
 
-行数据来源是 `tab.visible`。每个 `RowData` 包含路径、名称、目录标志、原始大小、压缩大小、修改时间和加密标志，视图还会根据 `is_archive` 决定预览是否进入内部压缩包模式。
+行数据来源是 `tab.visible`。每个 `RowData` 包含路径、名称、目录标志、索引、原始大小、压缩大小、修改时间和加密标志，视图还会根据 `is_archive` 决定预览是否进入内部压缩包模式。
 
 视觉映射关系为：
 
@@ -314,14 +586,14 @@ sequenceDiagram
 每行都会构造以下无障碍属性：
 
 - `aria_selected`
-- `aria_label`，内容为名称、目录描述、格式化大小和格式化日期
+- `aria_label`，内容为名称、目录描述、加密标志、格式化大小和格式化日期
 - `aria_position_in_set`
 - `aria_size_of_set`
 
 此外，行还实现了点击、右键菜单、悬停、鼠标移动、外部拖放负载和基于 Shift/Ctrl 的选择跳转逻辑。
 
 **章节来源**
-- [src/ui.rs:625-845](file://src/ui.rs#L625-L845)
+- [src/ui.rs:350-600](file://src/ui.rs#L350-L600)
 
 ### 搜索过滤与排序
 
@@ -355,15 +627,15 @@ flowchart TD
 ```
 
 **图示来源**
-- [src/ui.rs:625-660](file://src/ui.rs#L625-L660)
+- [src/ui.rs:350-600](file://src/ui.rs#L350-L600)
 - [src/ui.rs:1258-1325](file://src/ui.rs#L1258-L1325)
 - [src/util.rs:196-245](file://src/util.rs#L196-L245)
 
 ### 预览面板与快速预览
 
-预览面板由 `render_main` 中的弹簧宽度决定宽度；`render_preview_panel` 接受 `Pixels` 作为面板宽度，再用 `w(width)` 输出外层容器，并用 `card_base` 包裹预览体。头部通过“眼睛”图标和非目录判断控制“快速预览”按钮；点击后会切换到 `quick_look` 状态，使 `ZipBoxApp::render` 不再显示悬停预览，并把 `quicklook` 作为覆盖层挂载。
+预览面板由活跃标签决定预览宽度；没有活跃标签时为 0，有活动标签时以 `PREVIEW_WIDTH` 为目标，并通过弹簧平滑过渡。真实渲染宽度落在 `render_preview_panel` 内的 `div.w(width)`，外层容器同时以 `preview_width + preview_gap` 和 `pl(preview_gap)` 保持间距。
 
-预览主体对 `preview.loading`、`preview.password_needed`、`preview.error`、目录标志和 `payload` 做分支处理。不支持的内容、二进制数据和解密失败会进入错误态；成功则输出文本、Markdown、Hex 或图片。底部元数据行使用 `meta_row`，类型、大小、压缩后大小、修改时间和 CRC32 分别呈现。
+预览头部包含眼睛图标、截断文件名、“快速预览”按钮和关闭按钮。主体依次检查是否有活动预览、加载态、需要密码态、错误态、目录标志和 `payload`，最后输出底部元数据，如类型、大小、压缩后大小、修改时间、CRC 以及解压或浏览内部压缩包的操作。
 
 **章节来源**
 - [src/ui.rs:535-610](file://src/ui.rs#L535-L610)
@@ -374,16 +646,17 @@ flowchart TD
 
 `render_modal` 统一处理六个弹窗，并以 `modal_shell(palette, animate, viewport_h, spec, body, footer, on_close)` 创建外壳。新增对话框应复用这一结构，不要自行实现遮罩、滚动体边界或淡入上移动画。
 
-设置页是 `show_preview` 与 `hover_preview` 的直接消费处。新增布尔设置时，推荐做法是：
+设置页由 `render_settings_content` 提供，分为三部分：
 
-1. 在 `Settings` 增加字段、默认值和 JSON 序列化键。
-2. 在 `render_main` 或列布局中加入可见性判断。
-3. 在设置页中添加 `toggle_row`，并把回调写入 `Settings.save()`。
-4. 为标题和描述提供中文朗读标签，避免只有图标而无语义。
+1. **外观**：通过 `choice_group` 展示 `AppearanceMode`，`segment_width` 为 104 像素，回调调用 `set_appearance(appearance, window, cx)`。
+2. **交互**：通过 `toggle_row` 暴露 `archive_hover_preview`，回调调用 `set_hover_preview(enabled, cx)`。
+3. **关于**：展示应用图标、版本、运行平台和受支持格式数量。
+
+新增布尔设置时应先在 `Settings` 增加字段、默认值和 JSON 序列化键，再通过 `toggle_row` 绑定保存逻辑，并把过时键加入 `merge_value` 的废弃字段列表。
 
 **章节来源**
 - [src/settings.rs:1-77](file://src/settings.rs#L1-L77)
-- [src/ui.rs:3774-3960](file://src/ui.rs#L3774-L3960)
+- [src/ui.rs:2730-2794](file://src/ui.rs#L2730-L2794)
 - [src/ui/components.rs:180-235](file://src/ui/components.rs#L180-L235)
 
 ### 无障碍访问
@@ -392,50 +665,53 @@ flowchart TD
 
 | 项 | 当前实现 |
 |---|---|
-| 角色 | 列表、`ListItem`、`Button`、`MenuItem`、`Dialog` |
-| 可访问标签 | 图标按钮、切换开关、关闭按钮、菜单行、预览容器、快速预览和列表本身都有 `accessibility_label` 或 `aria_label` |
+| 角色 | 列表、`ListItem`、`Button`、`MenuItem`、`Dialog`、`Status`、`Toolbar`、`RadioGroup` |
+| 可访问标签 | 图标按钮、切换开关、关闭按钮、菜单行、预览容器、快速预览、列表本身、窗口控件组和段落标题都有 `accessibility_label` 或 `aria_label` |
 | 选择 | 行上设置 `aria_selected` |
 | 列表计数 | 行上设置 `aria_position_in_set` 与 `aria_size_of_set` |
 | 焦点上下文 | 根视图、`FileList`、输入框、模态体和快速预览各自拥有焦点句柄 |
-| 语言 | 设置行、行标签和菜单行输出中文 |
+| 语言 | 设置行、行标签、菜单行和平台相关提示均为中文 |
+| 键盘导航 | 窗口控件组支持左右方向键和 home/end，模态菜单支持 tab stop |
 
-需要注意的风险是：列头箭头和静态标签并不是独立焦点元素；行只是整行拼出 `aria_label`，没有逐列的可聚焦节点。若未来要提升读屏体验，应为关键列值增加更清晰的无障碍描述策略，而不是继续仅依靠拼接字符串。
+需要注意的风险是：列头箭头和静态标签并不是独立焦点元素；行只是整行拼出 `aria_label`，没有逐列的可聚焦节点。Segmented control 虽然使用 `RadioGroup` 并设置 `aria_label`，但选中轨道和指示器本身不参与读屏语义。若未来要提升读屏体验，应为关键列值增加更清晰的无障碍描述策略，不要让选择状态完全依赖颜色或轨道偏移。
 
 **章节来源**
-- [src/ui.rs:700-845](file://src/ui.rs#L700-L845)
+- [src/ui.rs:350-600](file://src/ui.rs#L350-L600)
 - [src/ui.rs:1258-1325](file://src/ui.rs#L1258-L1325)
-- [src/ui/components.rs:180-315](file://src/ui/components.rs#L180-L315)
+- [src/ui/components.rs:387-450](file://src/ui/components.rs#L387-L450)
+- [src/ui/components.rs:700-830](file://src/ui/components.rs#L700-L830)
 
 ### 响应式布局
 
-当前响应式规则主要由三个条件构成：
+当前响应式规则主要由多个条件构成：
 
 1. **预览面板宽度**：没有活动标签时为 0，有活动标签时以 `PREVIEW_WIDTH` 为上限，并通过弹簧平滑过渡。
-2. **紧凑布局判定**：`center_width` 是从窗口宽度减去两端工作区边距、侧边栏宽度、`PANE_GAP`、预览宽度及预览间距推导出来的。小于 `640.0` 时 `compact` 为真，列头隐藏“压缩后”列，并为末尾的“比例”预留固定空间。
-3. **全屏/最大化标题栏**：圆角从 10 像素变为 0。
+2. **紧凑布局判定**：`center_width` 是从窗口宽度减去两端工作区边距、侧边栏宽度、`PANE_GAP`、预览宽度及预览间距推导出来的；小于 `COMPACT_VIEWPORT_WIDTH` 即 1000 像素时启用更宽松的紧凑分支。
+3. **全屏/最大化标题栏**：圆角从 10 像素变为 0，并可能显示底部分割线。
+4. **平台相关功能**：macOS 显示 Finder 快速操作和服务，Windows 显示资源管理器和“打开系统默认应用”按钮。
+5. **快速预览裁剪**：最大宽高取“视口减固定留白”与硬编码最大值的较小者。
+6. **模态高度**：由 `viewport_h - 76` 与 300 的最小值决定。
 
-快速预览的最大宽高也做了裁剪：宽度取“视口宽减 92”与 980 的最小值，高度取“视口高减 112”与 760 的最小值。模态框最大高度则由 `viewport_h - 76` 和 300 的最小值决定。
-
-若要适配更大或更小窗口，应扩展宽度分支，而不是无限缩小字号或固定列宽。
+若要适配更大或更小窗口，应扩展宽度分支或隐藏次要列，而不是无限缩小字号或固定列宽。
 
 **章节来源**
 - [src/ui.rs:535-610](file://src/ui.rs#L535-L610)
-- [src/ui.rs:1258-1325](file://src/ui.rs#L1258-L1325)
+- [src/ui/configuration_window.rs:110-172](file://src/ui/configuration_window.rs#L110-L172)
 
 ### 跨平台视觉一致性
 
 跨平台一致性主要由三处保障：
 
-1. 字体族在 `theme.rs` 的 `apply` 中按 macOS、Windows 和 Linux 指定 `SF Mono`、`Cascadia Mono`、`JetBrains Mono`。
+1. 字体族在 `theme.rs` 的 `apply` 中按 `cfg!(target_os = ...)` 指定 `SF Mono`、`Cascadia Mono`、`JetBrains Mono`。
 2. 颜色由 `Palette::new(dark)` 给出，视图只读取 Token。
 3. `app.rs` 监听系统窗口外观，当 `AppearanceMode::System` 时自动切换 `system_dark` 并重新应用主题。
 
-标题栏双击行为在不同平台上确实不同：macOS 走原生逻辑，Windows 主要通过拖拽区域配合系统按钮，Linux 显式调用 `zoom_window`。这是符合平台习惯的差异，不是视觉缺陷。
+标题栏双击行为在不同平台上确实不同：macOS 走原生逻辑，Windows 主要通过拖拽区域配合系统按钮，Linux 显式调用 `zoom_window()`。这是符合平台习惯的差异，不是视觉缺陷。
 
 **章节来源**
 - [src/theme.rs:200-223](file://src/theme.rs#L200-L223)
-- [src/settings.rs:1-20](file://src/settings.rs#L1-L20)
-- [src/ui.rs:261-430](file://src/ui.rs#L261-L430)
+- [src/theme.rs:295-317](file://src/theme.rs#L295-L317)
+- [src/ui.rs:230-320](file://src/ui.rs#L230-L320)
 
 ## 依赖关系分析
 
@@ -455,6 +731,9 @@ graph LR
     Theme --> Kit
     Components --> Theme
     Components --> Util
+    Association["association_view.rs"] --> ConfigWindow["configuration_window.rs"]
+    ConfigWindow --> Ui
+    Archive["archive_window.rs"] --> Ui
 ```
 
 **图示来源**
@@ -473,6 +752,7 @@ graph LR
 | `ui.rs` → `util.rs` | 低 | 纯函数和轻量结构，适合在多个视图中复用 |
 | `ui.rs` → `settings.rs` | 低 | 当前视图只读取配置，持久化由应用层触发 |
 | `ui.rs` → `engine` | 中 | 引用 `ArchiveEntry`、`PreviewPayload`、`CreateFormat` 等类型，不应在此层解析归档 |
+| `ui.rs` → `configuration_window` / `archive_window` / `association_view` | 中 | 子模块依赖主模块导出的常量与 `Palette`，应避免让主模块反向依赖页面状态的具体字段 |
 
 `theme.rs` 和 `util.rs` 都不依赖 UI 层，是最干净的下游依赖。`components.rs` 对外部只暴露共享组件 API，不再散开动画常量、卡片基类和模态壳实现。
 
@@ -492,16 +772,18 @@ graph LR
 - 动画通过 `animate_element` 包裹，并在 `cx.reduce_motion()` 为真时退化为静默渲染。
 - 预览面板宽度通过弹簧动画平滑过渡，避免硬切引起的频繁完整重排。
 - 悬停预览和快速预览任务调度避免了阻塞主线程。
+- 窗口控制菜单使用 `menu_progress` 与 `last_menu` 同步，避免内存泄漏。
 
 需要关注的问题：
 
 - 每行调用 `file_visual_for` 和 `format_ratio`。对于大归档会产生字符串分配、哈希比较和十六进制解析；必要时可在 `RowData` 或行构建阶段缓存可视化结果。
 - `compute_rows` 每次搜索或排序都重建整个可见行数组，属于线性重建。
 - 行闭包捕获了大量弱引用和行副本；极端数量下应监控内存增长。
-- `switch_control` 与 `switch_thumb_x` 相关的滑动已由 `components.rs` 中的 `Switch` 或共享开关组件接管，应在新增设置时沿用现有弹簧控制器，而不要在视图内再次无谓求值。
+- 选择条高度使用绝对定位，与行高 `ROW_HEIGHT - 2 * LIST_ROW_MARGIN` 强耦合；调整任一高度时都应同步校验。
+- `switch_control` 与 `switch_thumb_x` 相关的滑动已由 `components.rs` 中的 `Switch` 或共享开关组件接管，应在新增设置时沿用现有弹簧控制器。
 
 **章节来源**
-- [src/ui.rs:700-845](file://src/ui.rs#L700-L845)
+- [src/ui.rs:350-600](file://src/ui.rs#L350-L600)
 - [src/ui.rs:535-610](file://src/ui.rs#L535-L610)
 - [src/ui/components.rs:360-430](file://src/ui/components.rs#L360-L430)
 
@@ -509,7 +791,7 @@ graph LR
 
 | 现象 | 可能原因 | 排查位置 |
 |---|---|---|
-| 预览面板不出现 | `show_preview` 为假，或活动标签不存在 | `settings.rs` 与 `render_main` |
+| 预览面板不出现 | `preview_width` 为 0 或活动标签不存在 | `render_main` 与 `render_preview_panel` |
 | 搜索无结果 | 路径与名称都不匹配，或搜索值未触发 `rebuild()` | `app.rs` 的搜索处理与 `compute_rows` |
 | 排序无变化 | 列头点击未命中活动标签 | `render_column_header` 与 `sort_header` |
 | 文件大小为零 | 条目未提供大小或处于目录聚合阶段 | `RowData` 与 `compute_rows` |
@@ -521,7 +803,9 @@ graph LR
 | 设置修改无效 | 视图未读取最新配置或未保存 | `settings.rs` 的 `load` 与 `save` |
 | 搜索框始终不出现 | `has_docs` 为假 | `render_titlebar` |
 | 模态高度异常 | 未传入有效 `viewport_h` 或 `max_h` 被 clamp 到 300 | `components.rs` 的 `modal_shell` |
-| 开关滑块位移异常 | 使用了错误的开关组件或缺少焦点 ID | `components.rs` 的 `toggle_row` 和 `Switch` |
+| 窗口控件未随键盘导航 | 未设置正确的 `tab_stop` | `components.rs` 的 `window_controls` |
+| 预设选中轨道偏移错误 | 段宽、段数和 offset clamp 不一致 | `components.rs` 的 `choice_group` |
+| 归档预览无法恢复 | 内部压缩包层缺少 `index`，导致 `preview_path` 定位失败 | `src/engine/read.rs` |
 
 修复优先级通常为：工具函数 → 模型重建与通知 → 主题 Token → 视图条件 → 共享组件外壳 → 动作路由。
 
@@ -533,16 +817,18 @@ graph LR
 
 ## 结论
 
-`src/ui.rs` 完成了从单一大文件向“业务视图 + 共享组件模块”的结构收敛。`components.rs` 承担了动画常量、缓动曲线、`animate_element`、卡片与对话框外壳、图标按钮、设置行、元数据行、遮罩和菜单行等通用视觉职责；`ui.rs` 专注于 ZipBox 的行布局、列头映射、预览面板、搜索联动和模态分发。
+`src/ui.rs` 完成了从单一大文件向“业务视图 + 子模块 + 共享组件模块”的结构收敛。`components.rs` 承担了动画常量、缓动曲线、`animate_element`、卡片与对话框外壳、图标按钮、切换行、段落标题、元数据行、遮罩、菜单行、窗口控件和 segmented control 等通用视觉职责；`archive_window.rs`、`configuration_window.rs` 和 `association_view.rs` 把复杂的网格交互、配置页内容和平台相关设置剥离出去；主文件专注于 ZipBox 的行布局、列头映射、预览面板、搜索联动和模态分发。
 
 这次重构带来四个主要改进：
 
-1. **尺寸与布局常量集中**。`ROW_HEIGHT` 调整为 40.0，并新增 `COL_LOCK`、`COL_SIZE`、`COL_PACKED`、`COL_MODIFIED`、`COL_RATIO`、`WORKSPACE_PADDING` 和 `PANE_GAP`，使文件行、列头和两侧面板具备统一度量基准。
-2. **共享组件统一入口**。`card_base`、`modal_shell`、`meta_row`、`toggle_row`、`icon_button`、`menu_separator`、`context_item`、`DialogSpec` 和动画封装集中到 `components.rs`，避免在业务视图中重复实现相同的圆角、阴影、对话框高度和动画开关。
+1. **尺寸与布局常量集中**。`ROW_HEIGHT` 调整为 36 像素，并新增 `WORKSPACE_GUTTER`、`TOOLBAR_HEIGHT`、`COMPACT_VIEWPORT_WIDTH`、`LIST_ROW_PADDING`、`LIST_ROW_MARGIN` 以及 `COL_*` 系列列宽，使文件行、列头和两侧面板具备统一度量基准。
+2. **共享组件统一入口**。`card_base`、`modal_shell`、`meta_row`、`toggle_row`、`icon_button`、`menu_separator`、`context_item`、`DialogSpec`、`section_title`、`kit_button`、`settings_section`、`choice_group`、`form_input`、`field_error`、`error_state` 和动画封装集中到 `components.rs`，避免在业务视图中重复实现相同的圆角、阴影、对话框高度、预设轨道和压感动画。
 3. **模态高度可控**。`modal_shell` 现在接收 `viewport_h`，确保对话框在任意屏幕分辨率下最多占据 `viewport_h - 76`，并至少有 300 像素。
-4. **设置页使用标准控件**。通用设置行改用 `Switch`，配合 `toggle_row` 的标题、描述、ID 和 `on_change` 回调，使 `show_preview`、`hover_preview` 等开关行为更接近库标准。
+4. **预设控件轨道对齐**。`choice_group` 通过 `spring((id, "selection"), width * selected, morph_spring())`、`clamp(Pixels::ZERO, width * count.saturating_sub(1))` 和固定 `inset` 保证指示器精确居中于选项；`segment_width` 由调用方指定，避免硬编码 104 像素扩散到解压范围、同名文件等其他预设。
 
-后续仍应重点完善的地方包括：为每列补充明确的无障碍描述；缓存每行的视觉分类以降低大规模列表成本；扩展响应式分支让预览面板和列宽平滑过渡；以及持续把遗留的内联样式迁移为 `Palette` 或 `components.rs` 提供的共享组件。
+此外，`title_bar_segmented`、`scrollbar`、`slider_bar`、`link_active`、`table_active_border`、`description_list_label`、`group_box`、`caret`、`popovers`、`tooltip`、`tab_bar`、`status_bar`、`overlay`、`window_border`、`progress_bar`、`drop_target` 和 `drag_border` 等调色板 token 都已映射到 `gpui-kit` 的 `theme.colors.*`，使组件库、表格、开关、滑块、链接、标签页和覆盖层都能一致反映当前 `Palette`。
+
+后续仍应重点完善的地方包括：为每列补充明确的无障碍描述；缓存每行的视觉分类以降低大规模列表成本；扩展响应式分支让预览面板和列宽平滑过渡；持续把遗留的内联样式迁移为 `Palette` 或 `components.rs` 提供的共享组件；并在归档恢复场景中验证内部压缩包的 `index`、预览路径和文件列表能保持同步。
 
 ## 附录：扩展字段、布局与响应式实操
 
@@ -550,57 +836,60 @@ graph LR
 
 ### 新增一列显示字段
 
-1. 先在 `RowData` 中补齐字段；若引擎尚未提供，需在 `compute_rows` 或 `archive` 读取路径生成。
-   - 数据结构位于 [src/app.rs:75-115](file://src/app.rs#L75-L115)。
-   - 行构造位于 [src/app.rs:196-215](file://src/app.rs#L196-L215)。
+1. 在 `RowData` 中补齐字段；若引擎尚未提供，需在 `compute_rows` 或 `archive` 读取路径生成。
+   - 数据结构位于 [src/app.rs:120-160](file://src/app.rs#L120-L160)。
+   - 行构造位于 [src/app.rs:185-250](file://src/app.rs#L185-L250)。
 
 2. 在 `render_column_header` 中加入新的 `sort_header` 或静态列。如果需要固定宽度，请使用 `COL_*` 常量；如果希望按比例伸缩，请让它继承 Flex 主轴上的剩余空间。
    - 列头位于 [src/ui.rs:1258-1325](file://src/ui.rs#L1258-L1325)。
 
-3. 在行元素中插入该列。行本身是 `h_flex()`，建议使用 `gap`、固定宽度、`truncate` 或 `flex_1` 管理排版，不要把无关对齐逻辑下沉到深层嵌套。
-   - 行元素位于 [src/ui.rs:700-845](file://src/ui.rs#L700-L845)。
+3. 在行元素中插入该列。行本身是 `h_flex()`，建议使用 `gap`、固定宽度、`truncate` 或 `flex_1` 管理排版。
+   - 行元素位于 [src/ui.rs:350-600](file://src/ui.rs#L350-L600)。
 
 4. 如果列参与排序，请在 `sort_rows` 中添加分支，并确保目录仍排在文件前面。
-   - 排序逻辑位于 [src/app.rs:196-215](file://src/app.rs#L196-L215)。
+   - 排序逻辑位于 [src/app.rs:185-250](file://src/app.rs#L185-L250)。
 
 5. 若该列对用户阅读重要，请把结果加入行的 `aria_label`，不要只靠悬浮提示。
-   - 无障碍标签拼接位于 [src/ui.rs:760-805](file://src/ui.rs#L760-L805)。
+   - 无障碍标签拼接位于 [src/ui.rs:350-600](file://src/ui.rs#L350-L600)。
 
 ### 新增一行行高以外的尺寸变化
 
 如果只需要调整单行列高，不要改动 `ROW_HEIGHT`，因为它是列表整体高度基准。如果整行视觉都需要抬高，应先评估：
 
 1. 图标是否仍是 18 像素。
-2. 行高度是否同步使用 `ROW_HEIGHT - 2.0`。
-3. 行内 `my(px(1.0))` 和选中竖条高度是否仍能对齐。
+2. 行高度是否同步使用 `ROW_HEIGHT - 2.0 * LIST_ROW_MARGIN`。
+3. 行内 `my(px(LIST_ROW_MARGIN))` 和选中竖条高度是否仍能对齐。
 4. 列表滚动偏移是否仍按 `ROW_HEIGHT * index` 估算坐标。
 5. 快速预览或弹出菜单是否假设了行高。
 
 **章节来源**
-- [src/ui.rs:36-48](file://src/ui.rs#L36-L48)
-- [src/ui.rs:700-845](file://src/ui.rs#L700-L845)
+- [src/ui.rs:20-40](file://src/ui.rs#L20-L40)
+- [src/ui.rs:350-600](file://src/ui.rs#L350-L600)
 
-### 调整侧边栏、中心列表和预览面板布局
+### 调整主工作区与预览面板布局
 
-当前主容器宽度为：
+主容器宽度大致为：
 
 ```
-窗口宽度 - 2 × WORKSPACE_PADDING - SIDEBAR_WIDTH - PANE_GAP - preview_width - preview_gap
+窗口宽度 - 2 × WORKSPACE_GUTTER - SIDEBAR_WIDTH - PANE_GAP - preview_width - preview_gap
 ```
 
 若要让面板随窗口自动缩放或隐藏次要列：
 
-1. 先把所有 `12.0`、`228.0`、`324.0`、`122.0`、`88.0` 这类数字改为对应的 `WORKSPACE_PADDING`、`SIDEBAR_WIDTH`、`PREVIEW_WIDTH`、`COL_*` 常量。
+1. 先把 `16.0`、`1000.0`、`36.0`、`8.0`、`120.0`、`84.0` 这类数字改为对应的 `WORKSPACE_GUTTER`、`COMPACT_VIEWPORT_WIDTH`、`ROW_HEIGHT`、`LIST_ROW_PADDING`、`COL_MODIFIED`、`COL_SIZE` 常量。
 2. 在 `render_main` 中基于窗口宽度和预设阈值切换紧凑分支，不要直接比较 `preview_width == 0`。
-3. 在 `render_column_header` 中使用 `compact` 控制“压缩后”列，让“比例”只在足够空间时显示。
+3. 在 `render_column_header` 中使用紧凑分支控制“压缩后”列，让“比例”只在足够空间时显示。
 4. 检查预览底部元数据在窄面板下是否换行异常。
 5. 如需进一步缩小宽度，优先隐藏次要列，而不是继续压缩圆角和间距。
 
-相关常量位于 [src/ui.rs:36-48](file://src/ui.rs#L36-L48)，主容器位于 [src/ui.rs:535-610](file://src/ui.rs#L535-L610)，列头位于 [src/ui.rs:1258-1325](file://src/ui.rs#L1258-L1325)。
+**章节来源**
+- [src/ui.rs:20-40](file://src/ui.rs#L20-L40)
+- [src/ui.rs:535-610](file://src/ui.rs#L535-L610)
+- [src/ui.rs:1258-1325](file://src/ui.rs#L1258-L1325)
 
 ### 新增设置开关并双向联动
 
-1. 在 `Settings` 中增加字段、默认值和 `serde` 标签。
+1. 在 `Settings` 中增加字段、默认值和 `serde` 标签；如有历史旧键，加入 `merge_value` 的废弃字段列表。
    - 配置结构位于 [src/settings.rs:1-77](file://src/settings.rs#L1-L77)。
 
 2. 在 `render_main`、列头、预览或悬停预览中读取该字段。
@@ -612,15 +901,44 @@ graph LR
 
 4. 为开关添加标题、描述和键盘焦点语义。
 
+**章节来源**
+- [src/settings.rs:40-77](file://src/settings.rs#L40-L77)
+- [src/ui.rs:2730-2794](file://src/ui.rs#L2730-L2794)
+- [src/ui/components.rs:180-235](file://src/ui/components.rs#L180-L235)
+
+### 调整预设组件（Segmented Control）轨道与选择指示器
+
+`choice_group` 已经通过 `spring((id, "selection"), width * selected, morph_spring())`、`clamp(Pixels::ZERO, width * count.saturating_sub(1))` 和固定 `inset` 实现轨道对齐。新增选项时应优先改变 `options` 而非手写 left/margin。
+
+操作步骤：
+
+1. 检查 `ChoiceGroupSpec.segment_width` 是否能容纳最长 label，必要时增大而不是缩小 `width`。
+2. 确认 `options.len()` 大于 0，否则 `selected` 定位可能出现越界。
+3. 若某预设宽度差异较大，改用各自的 `ChoiceGroupSpec`，不要把 104 像素复制到所有预设。
+4. 保持 `offset.clamp(Pixels::ZERO, width * count.saturating_sub(1) as f32)`，使首项和第 N 项都能对齐到容器内边缘。
+5. 保持 `border_1` 与 `separator` 配色，避免选中轨道与分组底色混淆。
+
+示例用法见解压范围的“全部项 / 选中项”和“覆盖 / 跳过 / 自动重命名”两个 `ChoiceGroupSpec`：
+
+- 范围预设：`segment_width = 144.0`，位于 [src/ui.rs:2358-2410](file://src/ui.rs#L2358-L2410)。
+- 冲突策略预设：`segment_width = 88.0`，位于 [src/ui.rs:2432-2490](file://src/ui.rs#L2432-L2490)。
+- 基础实现：[src/ui/components.rs:387-450](file://src/ui/components.rs#L387-L450)。
+
+**章节来源**
+- [src/ui/components.rs:387-450](file://src/ui/components.rs#L387-L450)
+- [src/ui.rs:2358-2490](file://src/ui.rs#L2358-L2490)
+
 ### 新增文件分类或扩展名
 
 1. 在 `file_visual_for` 的扩展名 match 分支中添加后缀。
 2. 若需要全新图标，请先确认 `gpui_kit::assets::IconName` 中是否存在可用资源。
 3. 若需要新语义颜色，先在 `Palette` 中扩展 Token，再由 `apply` 映射到 `gpui-kit` 的 `theme.colors.*`。
-4. 中文标签必须与已有分类风格保持一致，例如“压缩包”“图像”“配置”“文稿”。
+4. 中文标签必须与已有分类风格保持一致。
 5. 在行列表、预览底部、快速预览和 Tooltip 中校验显示一致性。
 
-相关实现位于 [src/util.rs:98-195](file://src/util.rs#L98-L195)，主题 token 位于 [src/theme.rs:20-120](file://src/theme.rs#L20-L120)，主题应用到组件库位于 [src/theme.rs:170-223](file://src/theme.rs#L170-L223)。
+**章节来源**
+- [src/util.rs:98-195](file://src/util.rs#L98-L195)
+- [src/theme.rs:20-223](file://src/theme.rs#L20-L223)
 
 ### 使用共享动画与入口示例
 
@@ -633,8 +951,8 @@ graph LR
 5. 若动画涉及 DOM 层级变化，请确认 `ElementId` 保持不变，避免 GPUI 重建整棵树。
 
 **章节来源**
+- [src/ui/components.rs:63-105](file://src/ui/components.rs#L63-L105)
 - [src/ui/components.rs:35-60](file://src/ui/components.rs#L35-L60)
-- [src/ui/components.rs:63-75](file://src/ui/components.rs#L63-L75)
 
 ### 修改或新增按钮与开关的交互动词表
 
@@ -652,4 +970,24 @@ graph LR
 **章节来源**
 - [src/ui/components.rs:108-118](file://src/ui/components.rs#L108-L118)
 - [src/ui/components.rs:180-235](file://src/ui/components.rs#L180-L235)
-- [src/ui.rs:450-560](file://src/ui.rs#L450-L560)
+- [src/ui.rs:230-320](file://src/ui.rs#L230-L320)
+
+### 新增 macOS 与 Windows 平台相关视图
+
+1. 在 `configuration_window.rs` 的 `render_configuration_workspace` 中追加平台相关的导航项和滚动区。
+2. 在 `association_view.rs` 中对同一扩展名行做差异化渲染：
+   - macOS：当 `state.pending == Some(extension)` 时按钮显示“等待系统确认…”，并把可访问标签改为等待确认语义。
+   - Windows：当格式已登记时显示“打开系统默认应用”主按钮，点击调用 `open_default_apps(cx)`。
+3. 保持 `disabled(pending)` 防止系统在后台确认期间重复提交。
+4. 为按钮附加 `accessibility_label` 和 Tooltip，使非直观操作对读屏用户仍有意义。
+
+**章节来源**
+- [src/ui/configuration_window.rs:11-172](file://src/ui/configuration_window.rs#L11-L172)
+- [src/ui/association_view.rs:1-207](file://src/ui/association_view.rs#L1-L207)
+
+### 归档恢复与键盘导航要点
+
+行列表在 `F10+Shift` 时定位到当前预览所在行或第一行，再把坐标传回 `open_row_menu`。若新增列改变了水平起始坐标，应同步调整菜单定位的 `x`，例如 `bounds.left() + px(28.0)`。若归档预览路径失效，应通过 `tab.preview_path` 重新匹配 `tab.visible`，而不能只依赖行下标。
+
+**章节来源**
+- [src/ui.rs:350-460](file://src/ui.rs#L350-L460)

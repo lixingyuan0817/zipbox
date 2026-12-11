@@ -7,6 +7,7 @@ mod types;
 
 pub use create::{
     CompressionLevel, CreateFormat, CreateOptions, CreateResult, ZipMethod, create_archive,
+    create_archive_noclobber,
 };
 pub use edit::{EditResult, ZipEdits, replace_zip_entry, save_zip_edits};
 pub use extract::{
@@ -18,7 +19,7 @@ pub use preview::{
 pub use read::{open_archive, prepare_source};
 pub use types::{
     ArchiveEntry, ArchiveFormat, EngineError, EngineResult, OpenedArchive, ProgressCallback,
-    ProgressUpdate, normalize_entry_path, system_time_to_unix,
+    ProgressUpdate, first_volume_path, normalize_entry_path, system_time_to_unix,
 };
 #[cfg(test)]
 mod tests;
