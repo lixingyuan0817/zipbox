@@ -1,6 +1,9 @@
 #![cfg(target_os = "windows")]
 
 mod compression_command;
+mod island;
+
+pub use island::{attach_island, hide_island, present_island, start_drag_monitor};
 
 use std::ffi::c_void;
 use std::io;

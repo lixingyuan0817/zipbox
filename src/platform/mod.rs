@@ -15,8 +15,9 @@ mod unsupported;
 use unsupported as backend;
 
 pub(crate) use zipbox_platform::{
-    DEFAULT_APPS_HINT, EXTENSIONS, FormatAssociation, MONO_FONT_FAMILY, PRIMARY_SHORTCUT_MODIFIER,
-    SUPPORTS_FILE_ASSOCIATIONS, ShellExtraction, ShellMenuAction, ShellMenuLocation,
+    DEFAULT_APPS_HINT, EXTENSIONS, FormatAssociation, IslandDragEvent, MONO_FONT_FAMILY,
+    PRIMARY_SHORTCUT_MODIFIER, SUPPORTS_FILE_ASSOCIATIONS, ShellExtraction, ShellMenuAction,
+    ShellMenuLocation,
 };
 
 pub(crate) const SHOW_ARCHIVE_ON_CREATE: bool = !cfg!(target_os = "macos");
@@ -164,6 +165,71 @@ pub(crate) fn show_archive_window(_window: &mut Window, _cx: &mut App) {
         })
         .detach();
     });
+}
+
+#[cfg(target_os = "windows")]
+fn island_handle(window: &Window) -> Option<isize> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        raw_window_handle::RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn island_handle(window: &Window) -> Option<usize> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        raw_window_handle::RawWindowHandle::AppKit(handle) => {
+            Some(handle.ns_view.as_ptr() as usize)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn island_attach(window: &Window) {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if let Some(handle) = island_handle(window) {
+        backend::attach_island(handle);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = window;
+    }
+}
+
+pub(crate) fn island_present(window: &Window, visible: bool, on_cursor_monitor: bool) {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if let Some(handle) = island_handle(window) {
+        backend::present_island(handle, visible, on_cursor_monitor);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (window, visible, on_cursor_monitor);
+    }
+}
+
+pub(crate) fn island_hide(window: &Window) {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if let Some(handle) = island_handle(window) {
+        backend::hide_island(handle);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = window;
+    }
+}
+
+pub(crate) fn start_island_drag_monitor(
+    callback: Box<dyn Fn(IslandDragEvent) + Send + Sync>,
+) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    return backend::start_drag_monitor(callback);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = callback;
+        Err("当前平台暂不支持全局拖动监听".to_string())
+    }
 }
 
 pub(crate) fn reveal_in_file_manager(path: &Path) {

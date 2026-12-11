@@ -616,3 +616,7 @@ pub fn reveal_in_file_manager(path: &Path) {
         .arg(path)
         .spawn();
 }
+
+mod island;
+
+pub use island::{attach_island, hide_island, present_island, start_drag_monitor};

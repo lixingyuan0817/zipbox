@@ -1229,6 +1229,7 @@ fn render_archive_tile(
     let right = weak.clone();
     let hover = weak.clone();
     let mouse_move = weak.clone();
+    let drag_stage = weak.clone();
     let row_click = row.clone();
     let row_right = row.clone();
     let row_hover = row.clone();
@@ -1289,6 +1290,9 @@ fn render_archive_tile(
             });
         })
         .on_drag(payload, move |payload, _, _, cx| {
+            let _ = drag_stage.update(cx, |this, cx| {
+                this.begin_staging_drag(payload, cx);
+            });
             cx.new(|_| DragGhost {
                 label: payload.label.clone(),
                 count: payload.count(),

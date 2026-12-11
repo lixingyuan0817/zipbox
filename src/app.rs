@@ -3692,6 +3692,25 @@ impl ZipBoxApp {
         cx.notify();
     }
 
+    pub fn begin_staging_drag(&mut self, payload: &ArchiveDragPayload, cx: &mut Context<Self>) {
+        if !crate::staging::enabled(cx) {
+            return;
+        }
+        let Some(tab) = self.tab_by_id(payload.tab_id) else {
+            return;
+        };
+        let level = tab.level();
+        if level.archive.encrypted && level.password.is_none() {
+            return;
+        }
+        let session = crate::staging::DragSession {
+            archive: level.archive.clone(),
+            paths: payload.paths.clone(),
+            password: level.password.clone(),
+        };
+        crate::staging::internal_drag_started(cx, payload.paths.len(), session);
+    }
+
     pub fn external_payload_for_drag(
         &mut self,
         payload: &ArchiveDragPayload,

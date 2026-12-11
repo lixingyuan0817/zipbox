@@ -4,6 +4,7 @@
 mod app;
 mod platform;
 mod settings;
+mod staging;
 mod theme;
 mod ui;
 mod util;
@@ -43,6 +44,10 @@ use settings::AppearanceMode;
 
 struct ConfigurationWindowHandle(AnyWindowHandle);
 impl Global for ConfigurationWindowHandle {}
+
+#[allow(dead_code)]
+struct WindowClosedSubscription(Subscription);
+impl Global for WindowClosedSubscription {}
 
 fn main() {
     let arguments = std::env::args_os().skip(1).peekable();
@@ -132,6 +137,14 @@ fn main() {
         );
         theme::apply(cx, appearance.resolve_dark(system_dark));
         register_keys(cx);
+        staging::init(cx);
+        staging::start(cx);
+        cx.set_quit_mode(QuitMode::Explicit);
+        let window_closed = cx.on_window_closed(|cx, _| staging::on_window_closed(cx));
+        cx.set_global(WindowClosedSubscription(window_closed));
+        if staging::enabled(cx) {
+            open_island_window(cx);
+        }
         #[cfg(target_os = "macos")]
         let initial_paths = {
             let mut paths = initial_paths;
@@ -266,6 +279,40 @@ fn open_archive_windows(paths: Vec<PathBuf>, extraction: Option<ShellExtraction>
         })
         .detach_and_log_err(cx);
     }
+}
+
+fn open_island_window(cx: &mut App) {
+    let window_size = size(px(staging::FEED_WIDTH), px(staging::FEED_HEIGHT));
+    let bounds = cx
+        .displays()
+        .first()
+        .map(|display| {
+            let visible = display.visible_bounds();
+            let x = visible.origin.x + (visible.size.width - px(staging::FEED_WIDTH)) / 2.0;
+            let y = visible.origin.y + px(staging::TOP_MARGIN);
+            WindowBounds::Windowed(Bounds::new(point(x, y), window_size))
+        })
+        .unwrap_or_else(|| WindowBounds::centered(None, window_size, cx));
+    let options = WindowOptions {
+        window_bounds: Some(bounds),
+        kind: WindowKind::PopUp,
+        window_background: WindowBackgroundAppearance::Transparent,
+        focus: false,
+        show: false,
+        is_resizable: false,
+        is_movable: false,
+        is_minimizable: false,
+        titlebar: None,
+        app_id: Some("zipbox".to_string()),
+        ..Default::default()
+    };
+    cx.open_window(options, |window, cx| {
+        let view = cx.new(|cx| ui::island::IslandView::new(window, cx));
+        staging::register_island_window(cx, window.window_handle());
+        platform::island_attach(window);
+        cx.new(|cx| gpui_kit::base::Root::new(view, window, cx).bg(transparent_black()))
+    })
+    .detach_and_log_err(cx);
 }
 
 fn register_keys(cx: &mut App) {

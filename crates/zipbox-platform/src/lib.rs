@@ -195,3 +195,21 @@ fn shell_menu_flags_round_trip() {
     }
     assert_eq!(ShellMenuAction::from_flag("--compress-rar"), None);
 }
+
+/// Events produced by the system-wide monitor that backs the staging island.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum IslandDragEvent {
+    /// A drag that carries files has started anywhere on the desktop.
+    FileDragStarted,
+    /// The pointer moved while a button is held. `eye_x`/`eye_y` are the
+    /// normalized (-1..=1) cursor position relative to the island window center,
+    /// so the island's pet can follow the pointer.
+    PointerMoved {
+        over_island: bool,
+        eye_x: f32,
+        eye_y: f32,
+    },
+    /// The left mouse button was released. `over_island` reports whether the
+    /// cursor was over the staging island when it happened.
+    PointerUp { over_island: bool },
+}

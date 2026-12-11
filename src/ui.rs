@@ -34,6 +34,7 @@ mod archive_window;
 mod association_view;
 mod components;
 mod configuration_window;
+pub(crate) mod island;
 pub(crate) use components::pointer_over_window_controls;
 use components::*;
 
@@ -510,6 +511,7 @@ impl ZipBoxApp {
                                     let weak_right = weak.clone();
                                     let weak_click = weak.clone();
                                     let weak_drag_ext = weak.clone();
+                                    let weak_drag_stage = weak.clone();
                                     let row_for_click = row.clone();
                                     let row_for_hover = row.clone();
                                     let row_for_right = row.clone();
@@ -635,6 +637,9 @@ impl ZipBoxApp {
                                             });
                                         })
                                         .on_drag(drag_payload, move |payload, _, _, cx| {
+                                            let _ = weak_drag_stage.update(cx, |this, cx| {
+                                                this.begin_staging_drag(payload, cx);
+                                            });
                                             cx.new(|_| DragGhost {
                                                 label: payload.label.clone(),
                                                 count: payload.count(),

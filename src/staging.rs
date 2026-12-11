@@ -1,0 +1,1012 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::StreamExt as _;
+use gpui_kit::*;
+use zipbox_engine::{self as engine, EngineError, OverwriteMode, ProgressUpdate};
+
+use crate::platform::{self, IslandDragEvent};
+
+fn debug_log(_message: impl AsRef<str>) {
+    #[cfg(debug_assertions)]
+    {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(std::env::temp_dir().join("zipbox-island.log"))
+        {
+            let _ = write!(
+                file,
+                "[app] {}
+",
+                _message.as_ref()
+            );
+        }
+    }
+}
+
+pub(crate) const FEED_WIDTH: f32 = 228.0;
+pub(crate) const FEED_HEIGHT: f32 = 80.0;
+pub(crate) const PANEL_WIDTH: f32 = 448.0;
+pub(crate) const PANEL_HEIGHT: f32 = 264.0;
+pub(crate) const TOP_MARGIN: f32 = 8.0;
+static ISLAND_VISIBLE: AtomicBool = AtomicBool::new(false);
+pub(crate) const MAX_ITEMS: usize = 200;
+
+const EXTRACT_SETTLE_DELAY: Duration = Duration::from_millis(140);
+const DROP_FALLBACK_DELAY: Duration = Duration::from_millis(700);
+const FEED_OPEN_DELAY: Duration = Duration::from_millis(240);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IslandPresentation {
+    Hidden,
+    Feeding,
+    Panel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HintKind {
+    External,
+    Internal { count: usize },
+}
+
+pub(crate) struct StagingJob {
+    pub id: u64,
+    pub title: String,
+    pub progress: Arc<Mutex<ProgressUpdate>>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+pub(crate) struct StagingResult {
+    pub success: bool,
+    pub message: String,
+    pub path: Option<PathBuf>,
+}
+
+pub(crate) struct StagingItem {
+    pub id: u64,
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub size: u64,
+    pub extracted: bool,
+    pub missing: bool,
+}
+
+pub(crate) struct DragSession {
+    pub archive: Arc<engine::OpenedArchive>,
+    pub paths: Vec<String>,
+    pub password: Option<String>,
+}
+
+pub(crate) struct StagingStore {
+    temp: Arc<tempfile::TempDir>,
+    pub items: Vec<StagingItem>,
+    next_id: u64,
+    next_job_id: u64,
+    pub presentation: IslandPresentation,
+    pub hint: Option<HintKind>,
+    pub drag_active: bool,
+    pub confirm_clear: bool,
+    pub compress_menu: bool,
+    pub job: Option<StagingJob>,
+    pub result: Option<StagingResult>,
+    pub session: Option<DragSession>,
+    pub feed_hover: bool,
+    pub feed_chomp: bool,
+    pub feed_generation: u64,
+    pub container_hover: bool,
+    pub eye_x: f32,
+    pub eye_y: f32,
+}
+
+struct GlobalStaging(Entity<StagingStore>);
+impl Global for GlobalStaging {}
+
+struct IslandEnabled(bool);
+impl Global for IslandEnabled {}
+
+#[derive(Clone)]
+pub(crate) struct IslandWindowHandle {
+    pub window: AnyWindowHandle,
+}
+impl Global for IslandWindowHandle {}
+
+pub(crate) fn init(cx: &mut App) -> Entity<StagingStore> {
+    cx.set_global(IslandEnabled(false));
+    let store = cx.new(StagingStore::new);
+    cx.set_global(GlobalStaging(store.clone()));
+    store
+}
+
+pub(crate) fn enabled(cx: &App) -> bool {
+    cx.try_global::<IslandEnabled>()
+        .is_some_and(|state| state.0)
+}
+
+pub(crate) fn store(cx: &App) -> Entity<StagingStore> {
+    cx.global::<GlobalStaging>().0.clone()
+}
+
+pub(crate) fn register_island_window(cx: &mut App, window: AnyWindowHandle) {
+    cx.set_global(IslandWindowHandle { window });
+}
+
+pub(crate) fn start(cx: &mut App) {
+    let (sender, receiver) = futures::channel::mpsc::unbounded::<IslandDragEvent>();
+    match platform::start_island_drag_monitor(Box::new(move |event| {
+        let _ = sender.unbounded_send(event);
+    })) {
+        Ok(()) => {
+            cx.set_global(IslandEnabled(true));
+            cx.spawn(async move |cx| {
+                debug_log("app event receiver started");
+                let mut receiver = receiver;
+                while let Some(event) = receiver.next().await {
+                    match event {
+                        IslandDragEvent::FileDragStarted => {
+                            debug_log("event FileDragStarted");
+                            cx.update(file_drag_started);
+                        }
+                        IslandDragEvent::PointerUp { over_island } => {
+                            debug_log(format!("event PointerUp over={over_island}"));
+                            cx.update(|cx| pointer_up(cx, over_island));
+                        }
+                        IslandDragEvent::PointerMoved {
+                            over_island,
+                            eye_x,
+                            eye_y,
+                        } => {
+                            cx.update(|cx| pointer_moved(cx, over_island, eye_x, eye_y));
+                        }
+                    }
+                }
+            })
+            .detach();
+        }
+        Err(error) => {
+            eprintln!("ZipBox 暂存区未启用：{error}");
+            cx.set_global(IslandEnabled(false));
+        }
+    }
+}
+
+pub(crate) fn file_drag_started(cx: &mut App) {
+    if !enabled(cx) {
+        return;
+    }
+    let store = store(cx);
+    let presentation = store.read(cx).presentation;
+    debug_log(format!("file_drag_started presentation={presentation:?}"));
+    store.update(cx, |store, cx| {
+        store.drag_active = true;
+        store.hint = Some(HintKind::External);
+        if presentation != IslandPresentation::Panel {
+            store.presentation = IslandPresentation::Feeding;
+            store.feed_hover = false;
+            store.feed_chomp = false;
+            store.container_hover = false;
+            store.eye_x = 0.0;
+            store.eye_y = 0.0;
+            store.feed_generation = store.feed_generation.wrapping_add(1);
+        }
+        cx.notify();
+    });
+    if presentation != IslandPresentation::Panel {
+        sync_island(cx, true);
+    }
+}
+
+pub(crate) fn internal_drag_started(cx: &mut App, count: usize, session: DragSession) {
+    if !enabled(cx) {
+        return;
+    }
+    let store = store(cx);
+    let presentation = store.read(cx).presentation;
+    store.update(cx, |store, cx| {
+        store.session = Some(session);
+        store.drag_active = true;
+        store.hint = Some(HintKind::Internal { count });
+        if presentation != IslandPresentation::Panel {
+            store.presentation = IslandPresentation::Feeding;
+            store.feed_hover = false;
+            store.feed_chomp = false;
+            store.container_hover = false;
+            store.feed_generation = store.feed_generation.wrapping_add(1);
+        }
+        cx.notify();
+    });
+    if presentation != IslandPresentation::Panel {
+        sync_island(cx, true);
+    }
+}
+
+pub(crate) fn pointer_moved(cx: &mut App, over_island: bool, eye_x: f32, eye_y: f32) {
+    if !enabled(cx) {
+        return;
+    }
+    let store = store(cx);
+    store.update(cx, |store, cx| {
+        let eye_x = eye_x.clamp(-1.0, 1.0);
+        let eye_y = eye_y.clamp(-1.0, 1.0);
+        let eye_changed = (store.eye_x - eye_x).abs() > 0.02 || (store.eye_y - eye_y).abs() > 0.02;
+        store.eye_x = eye_x;
+        store.eye_y = eye_y;
+        let over_island = over_island && store.drag_active;
+        let changed = match store.presentation {
+            IslandPresentation::Feeding => {
+                let hover_changed = store.feed_hover != over_island;
+                store.feed_hover = over_island;
+                hover_changed || eye_changed
+            }
+            IslandPresentation::Panel => {
+                let hover_changed = store.container_hover != over_island;
+                store.container_hover = over_island;
+                hover_changed || eye_changed
+            }
+            IslandPresentation::Hidden => false,
+        };
+        if changed {
+            cx.notify();
+        }
+    });
+}
+
+pub(crate) fn pointer_up(cx: &mut App, over_island: bool) {
+    if !enabled(cx) {
+        return;
+    }
+    let store = store(cx);
+    let (presentation, has_session) = {
+        let store = store.read(cx);
+        if !store.drag_active {
+            return;
+        }
+        (store.presentation, store.session.is_some())
+    };
+
+    store.update(cx, |store, cx| {
+        store.eye_x = 0.0;
+        store.eye_y = 0.0;
+        store.drag_active = false;
+        store.hint = None;
+        store.feed_hover = false;
+        store.container_hover = false;
+        cx.notify();
+    });
+
+    match presentation {
+        IslandPresentation::Hidden => {}
+        IslandPresentation::Feeding => {
+            if over_island {
+                if has_session {
+                    store.update(cx, |store, cx| {
+                        store.feed_chomp = true;
+                        store.feed_generation = store.feed_generation.wrapping_add(1);
+                        cx.notify();
+                    });
+                    schedule_pending_extract(store.clone(), cx);
+                } else {
+                    schedule_drop_fallback(store.clone(), cx);
+                }
+                sync_island(cx, false);
+            } else {
+                store.update(cx, |store, cx| {
+                    store.presentation = IslandPresentation::Hidden;
+                    store.session = None;
+                    store.feed_chomp = false;
+                    store.feed_generation = store.feed_generation.wrapping_add(1);
+                    cx.notify();
+                });
+                sync_island(cx, false);
+                quit_if_alone(cx);
+            }
+        }
+        IslandPresentation::Panel => {
+            if over_island && has_session {
+                schedule_pending_extract(store.clone(), cx);
+            } else {
+                store.update(cx, |store, cx| {
+                    store.session = None;
+                    store.compress_menu = false;
+                    cx.notify();
+                });
+            }
+        }
+    }
+}
+
+pub(crate) fn drop_paths(cx: &mut App, paths: Vec<PathBuf>) {
+    if !enabled(cx) || paths.is_empty() {
+        return;
+    }
+    let store = store(cx);
+    if store.read(cx).job.is_some() {
+        return;
+    }
+    let had_session = store.update(cx, |store, _| store.session.take().is_some());
+    let was_feeding = store.read(cx).presentation == IslandPresentation::Feeding;
+    store.update(cx, |store, cx| {
+        if had_session {
+            store.add_extracted_paths(paths, cx);
+        } else {
+            store.add_reference_paths(paths, cx);
+        }
+        store.drag_active = false;
+        store.hint = None;
+        store.feed_hover = false;
+        store.container_hover = false;
+        if was_feeding {
+            store.begin_feed_open(cx);
+        } else {
+            store.presentation = IslandPresentation::Panel;
+            cx.notify();
+        }
+    });
+    if !was_feeding {
+        sync_island(cx, false);
+    }
+}
+
+fn schedule_pending_extract(store: Entity<StagingStore>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(EXTRACT_SETTLE_DELAY).await;
+        let pending = cx.update(|cx| {
+            let store = store.read(cx);
+            store.session.is_some() && store.job.is_none()
+        });
+        if pending {
+            let _ = store.update(cx, |store, cx| {
+                if let Some(session) = store.session.take() {
+                    store.begin_extract(session, cx);
+                }
+            });
+            cx.update(|cx| sync_island(cx, false));
+        }
+    })
+    .detach();
+}
+
+fn schedule_drop_fallback(store: Entity<StagingStore>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(DROP_FALLBACK_DELAY).await;
+        let hide = cx.update(|cx| {
+            let store = store.read(cx);
+            store.presentation == IslandPresentation::Feeding
+                && store.items.is_empty()
+                && !store.drag_active
+                && store.job.is_none()
+                && store.session.is_none()
+        });
+        if hide {
+            let _ = store.update(cx, |store, cx| {
+                store.presentation = IslandPresentation::Hidden;
+                store.feed_chomp = false;
+                store.feed_generation = store.feed_generation.wrapping_add(1);
+                cx.notify();
+            });
+            cx.update(|cx| {
+                sync_island(cx, false);
+                quit_if_alone(cx);
+            });
+        }
+    })
+    .detach();
+}
+
+pub(crate) fn close_island(cx: &mut App) {
+    let store = store(cx);
+    store.update(cx, |store, cx| store.clear(cx));
+    sync_island(cx, false);
+    maybe_quit(cx);
+}
+
+pub(crate) fn on_window_closed(cx: &mut App) {
+    if !enabled(cx) {
+        maybe_quit(cx);
+        return;
+    }
+    if has_real_windows(cx) {
+        return;
+    }
+    let store = store(cx);
+    if store.read(cx).presentation == IslandPresentation::Hidden {
+        maybe_quit(cx);
+    } else {
+        store.update(cx, |_, cx| cx.notify());
+    }
+}
+
+pub(crate) fn quit_if_alone(cx: &mut App) {
+    let store = store(cx);
+    if store.read(cx).presentation == IslandPresentation::Hidden && !has_real_windows(cx) {
+        maybe_quit(cx);
+    }
+}
+
+fn maybe_quit(cx: &mut App) {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    if !has_real_windows(cx) {
+        cx.quit();
+    }
+}
+
+fn has_real_windows(cx: &App) -> bool {
+    let island = cx
+        .try_global::<IslandWindowHandle>()
+        .map(|handle| handle.window.window_id());
+    cx.windows()
+        .iter()
+        .any(|window| Some(window.window_id()) != island)
+}
+
+pub(crate) fn sync_island(cx: &mut App, at_cursor: bool) {
+    let Some(handle) = cx.try_global::<IslandWindowHandle>().cloned() else {
+        return;
+    };
+    let presentation = store(cx).read(cx).presentation;
+    debug_log(format!(
+        "sync presentation={presentation:?} at_cursor={at_cursor}"
+    ));
+    let (size, visible) = match presentation {
+        IslandPresentation::Hidden => (size(px(FEED_WIDTH), px(FEED_HEIGHT)), false),
+        IslandPresentation::Feeding => (size(px(FEED_WIDTH), px(FEED_HEIGHT)), true),
+        IslandPresentation::Panel => (size(px(PANEL_WIDTH), px(PANEL_HEIGHT)), true),
+    };
+    let window_handle = handle.window;
+    let _ = window_handle.update(cx, |_root, window, app| {
+        let resized = window.viewport_size() != size;
+        if resized {
+            window.resize(size);
+        }
+        if visible {
+            platform::island_present(window, true, at_cursor);
+            window.refresh();
+            if !ISLAND_VISIBLE.load(Ordering::SeqCst) || resized {
+                let handle = Window::window_handle(window);
+                app.spawn(async move |cx| {
+                    for delay in [60u64, 180] {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(delay))
+                            .await;
+                        let _ = handle.update(cx, |_, window, _| window.refresh());
+                    }
+                })
+                .detach();
+            }
+            ISLAND_VISIBLE.store(true, Ordering::SeqCst);
+        } else {
+            platform::island_hide(window);
+            ISLAND_VISIBLE.store(false, Ordering::SeqCst);
+        }
+    });
+}
+impl StagingStore {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let _ = cx;
+        let temp = tempfile::Builder::new()
+            .prefix("zipbox-staging-")
+            .tempdir()
+            .unwrap_or_else(|_| tempfile::tempdir().expect("staging temp directory"));
+        Self {
+            temp: Arc::new(temp),
+            items: Vec::new(),
+            next_id: 1,
+            next_job_id: 1,
+            presentation: IslandPresentation::Hidden,
+            hint: None,
+            drag_active: false,
+            confirm_clear: false,
+            compress_menu: false,
+            job: None,
+            result: None,
+            session: None,
+            feed_hover: false,
+            feed_chomp: false,
+            feed_generation: 1,
+            container_hover: false,
+            eye_x: 0.0,
+            eye_y: 0.0,
+        }
+    }
+
+    fn push_item(&mut self, path: PathBuf, extracted: bool) {
+        if self.items.len() >= MAX_ITEMS {
+            return;
+        }
+        if self.items.iter().any(|item| item.path == path) {
+            return;
+        }
+        let metadata = std::fs::metadata(&path).ok();
+        let is_dir = metadata
+            .as_ref()
+            .map(|meta| meta.is_dir())
+            .unwrap_or_default();
+        self.next_id += 1;
+        self.items.push(StagingItem {
+            id: self.next_id,
+            name: path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+            path,
+            is_dir,
+            size: if is_dir {
+                0
+            } else {
+                metadata.map(|meta| meta.len()).unwrap_or_default()
+            },
+            extracted,
+            missing: false,
+        });
+    }
+
+    fn prepare_panel(&mut self) {
+        self.presentation = IslandPresentation::Panel;
+        self.hint = None;
+        self.drag_active = false;
+        self.confirm_clear = false;
+        self.compress_menu = false;
+        self.feed_hover = false;
+        self.feed_chomp = false;
+        self.container_hover = false;
+    }
+
+    pub(crate) fn add_reference_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        for path in paths {
+            self.push_item(path, false);
+        }
+        self.result = None;
+        cx.notify();
+    }
+
+    pub(crate) fn add_extracted_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.next_id += 1;
+        let group = self.temp.path().join(format!("drop-{}", self.next_id));
+        if std::fs::create_dir_all(&group).is_ok() {
+            for path in paths {
+                let Some(name) = path.file_name() else {
+                    continue;
+                };
+                let destination = group.join(name);
+                if std::fs::rename(&path, &destination).is_err()
+                    && std::fs::copy(&path, &destination).is_err()
+                {
+                    continue;
+                }
+                self.push_item(destination, true);
+            }
+        }
+        self.result = None;
+        cx.notify();
+    }
+
+    pub(crate) fn remove_item(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(index) = self.items.iter().position(|item| item.id == id) else {
+            return;
+        };
+        let item = self.items.remove(index);
+        if item.extracted {
+            remove_path(&item.path);
+        }
+        if self.items.is_empty() {
+            self.result = None;
+            self.confirm_clear = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = &self.job {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.job = None;
+        self.items.clear();
+        self.session = None;
+        self.hint = None;
+        self.drag_active = false;
+        self.confirm_clear = false;
+        self.compress_menu = false;
+        self.result = None;
+        self.presentation = IslandPresentation::Hidden;
+        self.feed_hover = false;
+        self.feed_chomp = false;
+        self.feed_generation = self.feed_generation.wrapping_add(1);
+        self.container_hover = false;
+        self.eye_x = 0.0;
+        self.eye_y = 0.0;
+        if let Ok(entries) = std::fs::read_dir(self.temp.path()) {
+            for entry in entries.flatten() {
+                remove_path(&entry.path());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn begin_extract(&mut self, session: DragSession, cx: &mut Context<Self>) {
+        if self.job.is_some() {
+            self.result = Some(StagingResult {
+                success: false,
+                message: "请等待当前任务完成".to_string(),
+                path: None,
+            });
+            cx.notify();
+            return;
+        }
+        let available = MAX_ITEMS.saturating_sub(self.items.len());
+        let mut paths = session.paths;
+        if paths.len() > available {
+            paths.truncate(available);
+        }
+        if paths.is_empty() {
+            self.result = Some(StagingResult {
+                success: false,
+                message: "暂存区已满，请先清理".to_string(),
+                path: None,
+            });
+            cx.notify();
+            return;
+        }
+
+        self.next_id += 1;
+        let dest = self.temp.path().join(format!("archive-{}", self.next_id));
+        let archive = session.archive;
+        let password = session.password;
+        let title = format!("正在解压 {} 项", paths.len());
+        self.prepare_panel();
+        self.result = None;
+        let progress = Arc::new(Mutex::new(ProgressUpdate {
+            current: "准备解压…".to_string(),
+            ..Default::default()
+        }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.next_job_id += 1;
+        let job_id = self.next_job_id;
+        self.job = Some(StagingJob {
+            id: job_id,
+            title: title.clone(),
+            progress: progress.clone(),
+            cancel: cancel.clone(),
+        });
+
+        let thread_dest = dest.clone();
+        let thread_paths = paths.clone();
+        let thread_progress = progress.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut update = |update: ProgressUpdate| {
+                if let Ok(mut slot) = thread_progress.lock() {
+                    *slot = update;
+                }
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine::extract_archive(
+                    &archive,
+                    &thread_dest,
+                    Some(&thread_paths),
+                    OverwriteMode::Rename,
+                    password.as_deref(),
+                    &mut update,
+                    &cancel,
+                )
+            }))
+            .unwrap_or_else(|_| Err(EngineError::message("解压意外中止")));
+            let _ = sender.send(result);
+        });
+
+        let store = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(90))
+                    .await;
+                match receiver.try_recv() {
+                    Ok(result) => {
+                        let _ = store.update(cx, |store, cx| {
+                            if store.job.as_ref().map(|job| job.id) != Some(job_id) {
+                                return;
+                            }
+                            store.finish_extract(dest.clone(), paths.clone(), result, cx);
+                        });
+                        cx.update(|cx| sync_island(cx, false));
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        let _ = store.update(cx, |store, cx| {
+                            if store.job.as_ref().map(|job| job.id) == Some(job_id) {
+                                cx.notify();
+                            }
+                        });
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn finish_extract(
+        &mut self,
+        dest: PathBuf,
+        paths: Vec<String>,
+        result: engine::EngineResult<engine::ExtractReport>,
+        cx: &mut Context<Self>,
+    ) {
+        self.job = None;
+        match result {
+            Ok(_) => {
+                let mut added = 0;
+                for path in paths {
+                    let extracted = dest.join(&path);
+                    if extracted.exists() {
+                        self.push_item(extracted, true);
+                        added += 1;
+                    }
+                }
+                self.prepare_panel();
+                if added == 0 {
+                    self.result = Some(StagingResult {
+                        success: false,
+                        message: "没有可加入暂存区的文件".to_string(),
+                        path: None,
+                    });
+                }
+            }
+            Err(EngineError::Cancelled) => {
+                self.result = Some(StagingResult {
+                    success: false,
+                    message: "解压已取消".to_string(),
+                    path: None,
+                });
+            }
+            Err(error) => {
+                self.result = Some(StagingResult {
+                    success: false,
+                    message: format!("解压失败：{error}"),
+                    path: None,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn start_compression(
+        &mut self,
+        format: engine::CreateFormat,
+        dest: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if self.job.is_some() {
+            return;
+        }
+        for item in &mut self.items {
+            item.missing = !item.path.exists();
+        }
+        let missing = self.items.iter().filter(|item| item.missing).count();
+        let sources: Vec<PathBuf> = self
+            .items
+            .iter()
+            .filter(|item| !item.missing)
+            .map(|item| item.path.clone())
+            .collect();
+        if sources.is_empty() {
+            self.result = Some(StagingResult {
+                success: false,
+                message: "暂存区没有可用文件".to_string(),
+                path: None,
+            });
+            cx.notify();
+            return;
+        }
+
+        let extension = format.extension();
+        let mut final_dest = dest;
+        if final_dest.extension().is_none() {
+            final_dest.set_extension(extension);
+        }
+        let options = engine::CreateOptions {
+            sources,
+            dest: final_dest.clone(),
+            format,
+            level: engine::CompressionLevel::Normal,
+            zip_method: engine::ZipMethod::Deflate,
+            password: None,
+            split_bytes: None,
+            include_hidden: true,
+            exclude_junk: false,
+        };
+        let title = format!("正在压缩为 {}", format.label());
+        self.result = None;
+        self.compress_menu = false;
+        let progress = Arc::new(Mutex::new(ProgressUpdate {
+            current: "准备压缩…".to_string(),
+            ..Default::default()
+        }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.next_job_id += 1;
+        let job_id = self.next_job_id;
+        self.job = Some(StagingJob {
+            id: job_id,
+            title,
+            progress: progress.clone(),
+            cancel: cancel.clone(),
+        });
+
+        let thread_progress = progress.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut update = |update: ProgressUpdate| {
+                if let Ok(mut slot) = thread_progress.lock() {
+                    *slot = update;
+                }
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine::create_archive_noclobber(&options, &mut update, &cancel)
+            }))
+            .unwrap_or_else(|_| Err(EngineError::message("压缩意外中止")));
+            let _ = sender.send(result);
+        });
+
+        let store = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(90))
+                    .await;
+                match receiver.try_recv() {
+                    Ok(result) => {
+                        let _ = store.update(cx, |store, cx| {
+                            if store.job.as_ref().map(|job| job.id) != Some(job_id) {
+                                return;
+                            }
+                            store.finish_compression(final_dest.clone(), missing, result, cx);
+                        });
+                        cx.update(|cx| sync_island(cx, false));
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        let _ = store.update(cx, |store, cx| {
+                            if store.job.as_ref().map(|job| job.id) == Some(job_id) {
+                                cx.notify();
+                            }
+                        });
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn finish_compression(
+        &mut self,
+        dest: PathBuf,
+        missing: usize,
+        result: engine::EngineResult<engine::CreateResult>,
+        cx: &mut Context<Self>,
+    ) {
+        self.job = None;
+        match result {
+            Ok(created) => {
+                let mut message = format!("已创建 {}", created.path.display());
+                if missing > 0 {
+                    message.push_str(&format!("（跳过 {missing} 个失效项）"));
+                }
+                self.result = Some(StagingResult {
+                    success: true,
+                    message,
+                    path: Some(if created.path.as_os_str().is_empty() {
+                        dest
+                    } else {
+                        created.path
+                    }),
+                });
+            }
+            Err(EngineError::Cancelled) => {
+                self.result = Some(StagingResult {
+                    success: false,
+                    message: "压缩已取消".to_string(),
+                    path: None,
+                });
+            }
+            Err(error) => {
+                self.result = Some(StagingResult {
+                    success: false,
+                    message: format!("压缩失败：{error}"),
+                    path: None,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn begin_feed_open(&mut self, cx: &mut Context<Self>) {
+        self.feed_chomp = true;
+        self.feed_generation = self.feed_generation.wrapping_add(1);
+        let generation = self.feed_generation;
+        cx.notify();
+        let store = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(FEED_OPEN_DELAY).await;
+            let opened = store
+                .update(cx, |store, cx| {
+                    if store.feed_generation == generation
+                        && store.presentation == IslandPresentation::Feeding
+                    {
+                        store.presentation = IslandPresentation::Panel;
+                        store.feed_chomp = false;
+                        store.feed_hover = false;
+                        store.container_hover = false;
+                        cx.notify();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if opened {
+                cx.update(|cx| sync_island(cx, false));
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn cancel_job(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = &self.job {
+            job.cancel.store(true, Ordering::Relaxed);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn request_clear(&mut self, cx: &mut Context<Self>) {
+        if self.items.is_empty() {
+            self.presentation = IslandPresentation::Hidden;
+            self.feed_chomp = false;
+            self.feed_hover = false;
+            self.feed_generation = self.feed_generation.wrapping_add(1);
+            cx.notify();
+            return;
+        }
+        self.confirm_clear = true;
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_clear(&mut self, cx: &mut Context<Self>) {
+        self.confirm_clear = false;
+        cx.notify();
+    }
+}
+
+fn remove_path(path: &Path) {
+    if path.is_dir() {
+        let _ = std::fs::remove_dir_all(path);
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+pub(crate) fn suggested_destination(cx: &App) -> (PathBuf, String) {
+    let store = store(cx);
+    let store = store.read(cx);
+    let parent = store
+        .items
+        .iter()
+        .find(|item| !item.extracted)
+        .and_then(|item| item.path.parent().map(Path::to_path_buf))
+        .or_else(dirs::download_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let name = match store.items.as_slice() {
+        [item] if !item.is_dir => item
+            .path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "归档".to_string()),
+        _ => "暂存文件".to_string(),
+    };
+    (parent, name)
+}
