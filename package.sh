@@ -48,6 +48,15 @@ resources="$contents/Resources"
 mkdir -p "$contents/MacOS" "$resources"
 cp -p "$executable" "$contents/MacOS/zipbox"
 cp packaging/Info.plist "$contents/Info.plist"
+version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c '
+import json
+import sys
+
+packages = json.load(sys.stdin)["packages"]
+print(next(package["version"] for package in packages if package["name"] == "zipbox"))
+')
+plutil -replace CFBundleShortVersionString -string "$version" "$contents/Info.plist"
+plutil -replace CFBundleVersion -string "${GITHUB_RUN_NUMBER:-1}" "$contents/Info.plist"
 cp assets/AppIcon.icns LICENSE README.md "$resources/"
 for crate in gpui-pre gpui-pre-apple gpui-pre-d3d11; do
     vendor="vendor/$crate"
