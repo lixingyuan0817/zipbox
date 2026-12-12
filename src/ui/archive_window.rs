@@ -474,6 +474,16 @@ impl ZipBoxApp {
             .as_ref()
             .map_or(ArchiveViewMode::List, |state| state.view_mode);
         let palette = self.palette;
+        let sort_tip = self
+            .active_tab()
+            .map(|tab| {
+                format!(
+                    "排序：按{}，{}",
+                    tab.sort_key.label(),
+                    if tab.sort_asc { "升序" } else { "降序" }
+                )
+            })
+            .unwrap_or_else(|| "排序方式".to_string());
         let target = if mode == ArchiveViewMode::List {
             0.0
         } else {
@@ -532,7 +542,7 @@ impl ZipBoxApp {
                     )),
             )
             .child(
-                icon_button("archive-sort", AppIcon::ArrowUpDown, "排序方式")
+                icon_button("archive-sort", AppIcon::ArrowUpDown, sort_tip)
                     .size(px(26.0))
                     .aria_expanded(
                         self.menu
@@ -727,6 +737,80 @@ impl ZipBoxApp {
                         )
                     }),
             )
+    }
+
+    pub(super) fn render_file_drop_overlay(&self) -> AnyElement {
+        let palette = self.palette;
+        let count = self.file_drop_count.unwrap_or(0);
+        let active = self.active_tab();
+        let editable = active.is_some_and(|tab| tab.editable());
+        let current_dir = active
+            .map(|tab| tab.current_dir.clone())
+            .unwrap_or_default();
+        let location = if current_dir.is_empty() {
+            "根目录".to_string()
+        } else {
+            format!("“{current_dir}”")
+        };
+        let (icon, label, border, icon_color) = if active.is_none() {
+            (
+                AppIcon::CircleAlert,
+                "没有可添加文件的压缩包".to_string(),
+                palette.border,
+                palette.secondary,
+            )
+        } else if editable {
+            (
+                AppIcon::FolderPlus,
+                if count > 1 {
+                    format!("松开以将 {count} 个项目添加到{location}")
+                } else {
+                    format!("松开以添加到{location}")
+                },
+                palette.control,
+                palette.control,
+            )
+        } else {
+            (
+                AppIcon::Lock,
+                "此压缩包不支持编辑，无法添加文件".to_string(),
+                palette.warning,
+                palette.warning_text,
+            )
+        };
+        div()
+            .absolute()
+            .top(px(TITLEBAR_HEIGHT + 8.0))
+            .left(px(8.0))
+            .right(px(8.0))
+            .bottom(px(8.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(12.0))
+            .border_2()
+            .border_dashed()
+            .border_color(border)
+            .child(
+                h_flex()
+                    .px(px(14.0))
+                    .h(px(36.0))
+                    .gap(px(7.0))
+                    .items_center()
+                    .rounded_full()
+                    .bg(palette.popover)
+                    .border_1()
+                    .border_color(border)
+                    .shadow_lg()
+                    .child(Icon::new(icon).size(px(15.0)).text_color(icon_color))
+                    .child(
+                        div()
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(palette.text)
+                            .child(label),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_preview_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1024,7 +1108,7 @@ impl ZipBoxApp {
                 window.prevent_default();
             }))
             .when(count == 0, |this| {
-                this.child(self.render_empty_folder(tab_id, !tab.search.trim().is_empty(), cx))
+                this.child(self.render_empty_folder(tab_id, cx))
             })
             .when(count > 0, |this| {
                 this.child(
@@ -1103,6 +1187,12 @@ impl ZipBoxApp {
         };
         let tab_id = tab.id;
         let (selected, selected_size) = self.selection_summary();
+        let filter_summary = match (tab.files_only, tab.encrypted_only) {
+            (true, true) => "筛选：仅文件、仅加密",
+            (true, false) => "筛选：仅文件",
+            (false, true) => "筛选：仅加密",
+            (false, false) => "",
+        };
         let archive = tab.archive();
         let details = format!(
             "{} · {} 文件，{} 文件夹 · 原始 {}，压缩包 {} · 压缩率 {}",
@@ -1132,6 +1222,17 @@ impl ZipBoxApp {
                     format!("{} 项", format_count(tab.visible.len()))
                 }),
         )
+        .when(!filter_summary.is_empty(), |this| {
+            this.child(
+                h_flex()
+                    .id("archive-filter-status")
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(Icon::new(AppIcon::Funnel).size(px(12.0)))
+                    .child(filter_summary),
+            )
+        })
         .child(div().min_w_0().flex_1())
         .when(archive.encrypted, |this| {
             this.child(div().flex_shrink_0().child("已加密"))

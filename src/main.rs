@@ -37,8 +37,8 @@ impl AssetSource for ZipBoxAssets {
 use app::{
     CloseTab, DeleteSelection, EscapeAction, ExtendSelectionDown, ExtendSelectionUp, ExtractAction,
     FocusSearch, GoParent, MoveSelectionDown, MoveSelectionEnd, MoveSelectionHome, MoveSelectionUp,
-    OpenSelection, QuickLookAction, QuitZipBox, SaveQuickLook, SelectAllFiles, SettingsAction,
-    ZipBoxApp,
+    NewFolderShortcut, OpenArchiveShortcut, OpenSelection, QuickLookAction, QuitZipBox,
+    RenameSelection, SaveQuickLook, SelectAllFiles, SettingsAction, UndoEdit, ZipBoxApp,
 };
 use platform::{ShellExtraction, ShellMenuAction};
 use settings::AppearanceMode;
@@ -205,7 +205,7 @@ pub(crate) fn open_compression_window(
     quick_format: Option<zipbox_engine::CreateFormat>,
     cx: &mut App,
 ) {
-    let height = if quick_format.is_none() { 490.0 } else { 240.0 };
+    let height = if quick_format.is_none() { 620.0 } else { 240.0 };
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::centered(
             None,
@@ -409,10 +409,19 @@ fn register_keys(cx: &mut App) {
         KeyBinding::new("ctrl-a", SelectAllFiles, list_context),
         KeyBinding::new("delete", DeleteSelection, list_context),
         KeyBinding::new("backspace", DeleteSelection, list_context),
+        KeyBinding::new("f2", RenameSelection, list_context),
+        KeyBinding::new("cmd-z", UndoEdit, list_context),
+        KeyBinding::new("ctrl-z", UndoEdit, list_context),
+        KeyBinding::new("cmd-shift-n", NewFolderShortcut, list_context),
+        KeyBinding::new("ctrl-shift-n", NewFolderShortcut, list_context),
         KeyBinding::new("cmd-up", GoParent, list_context),
         KeyBinding::new("ctrl-up", GoParent, list_context),
         KeyBinding::new("cmd-down", OpenSelection, list_context),
         KeyBinding::new("ctrl-down", OpenSelection, list_context),
+    ]);
+    bindings.extend([
+        KeyBinding::new("cmd-o", OpenArchiveShortcut, context),
+        KeyBinding::new("ctrl-o", OpenArchiveShortcut, context),
     ]);
     cx.bind_keys(bindings);
 }

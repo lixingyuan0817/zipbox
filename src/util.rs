@@ -166,6 +166,54 @@ pub fn unique_dir(path: &Path) -> PathBuf {
     parent.join(format!("{stem}-copy"))
 }
 
+/// Case-insensitive comparison that orders embedded digit runs numerically,
+/// so "file2" sorts before "file10" and "01" ties with "1".
+pub(crate) fn natural_cmp(left: &str, right: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    fn take_digits(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+        let mut digits = String::new();
+        while let Some(&c) = chars.peek() {
+            if !c.is_ascii_digit() {
+                break;
+            }
+            digits.push(c);
+            chars.next();
+        }
+        digits
+    }
+
+    let left = left.to_lowercase();
+    let right = right.to_lowercase();
+    let mut left = left.chars().peekable();
+    let mut right = right.chars().peekable();
+    loop {
+        match (left.peek().copied(), right.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(lc), Some(rc)) if lc.is_ascii_digit() && rc.is_ascii_digit() => {
+                let lrun = take_digits(&mut left);
+                let rrun = take_digits(&mut right);
+                let lrun = lrun.trim_start_matches('0');
+                let rrun = rrun.trim_start_matches('0');
+                let ordering = lrun.len().cmp(&rrun.len()).then_with(|| lrun.cmp(rrun));
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
+            (Some(lc), Some(rc)) => {
+                let ordering = lc.cmp(&rc);
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+                left.next();
+                right.next();
+            }
+        }
+    }
+}
+
 pub fn glob_or_contains(haystack: &str, query: &str) -> bool {
     let haystack = haystack.to_lowercase();
     let query = query.to_lowercase();
@@ -280,7 +328,18 @@ pub fn supported_formats_text() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::search_highlight_ranges;
+    use super::{natural_cmp, search_highlight_ranges};
+    use std::cmp::Ordering;
+
+    #[test]
+    fn natural_cmp_orders_digit_runs_numerically() {
+        assert_eq!(natural_cmp("file2", "file10"), Ordering::Less);
+        assert_eq!(natural_cmp("File10", "file2"), Ordering::Greater);
+        assert_eq!(natural_cmp("a1b10", "a1b2"), Ordering::Greater);
+        assert_eq!(natural_cmp("version01", "version1"), Ordering::Equal);
+        assert_eq!(natural_cmp("readme", "readme2"), Ordering::Less);
+        assert_eq!(natural_cmp("报告10", "报告2"), Ordering::Greater);
+    }
 
     #[test]
     fn search_highlights_use_original_utf8_boundaries() {

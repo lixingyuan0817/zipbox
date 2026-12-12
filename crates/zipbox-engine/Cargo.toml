@@ -7,6 +7,7 @@ license = "MIT"
 
 [dependencies]
 thiserror = "2"
+serde = { version = "1", features = ["derive"] }
 chrono = "0.4"
 zip = { version = "9.9", default-features = false, features = ["aes-crypto", "bzip2", "deflate", "time", "zstd", "lzma", "xz"] }
 sevenz-rust2 = { version = "0.27", features = ["compress", "aes256", "bzip2", "zstd"] }

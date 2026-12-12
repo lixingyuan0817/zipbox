@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zipbox_engine::{CompressionLevel, CreateFormat, ZipMethod};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -39,6 +40,24 @@ pub enum SortKey {
     Size,
     Modified,
     Compressed,
+    Kind,
+}
+
+impl SortKey {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "名称",
+            Self::Size => "大小",
+            Self::Compressed => "压缩后大小",
+            Self::Modified => "修改日期",
+            Self::Kind => "类型",
+        }
+    }
+
+    // Dates are most useful newest-first, every other key reads naturally ascending.
+    pub fn default_asc(self) -> bool {
+        !matches!(self, Self::Modified)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -62,6 +81,11 @@ pub struct Settings {
     pub sort_asc: bool,
     pub extract_overwrite: ExtractOverwrite,
     pub extract_open_after: bool,
+    pub compression_format: CreateFormat,
+    pub compression_level: CompressionLevel,
+    pub compression_method: ZipMethod,
+    pub compression_include_hidden: bool,
+    pub compression_exclude_junk: bool,
 }
 
 impl Default for Settings {
@@ -76,6 +100,11 @@ impl Default for Settings {
             sort_asc: true,
             extract_overwrite: ExtractOverwrite::Rename,
             extract_open_after: false,
+            compression_format: CreateFormat::Zip,
+            compression_level: CompressionLevel::Normal,
+            compression_method: ZipMethod::Deflate,
+            compression_include_hidden: true,
+            compression_exclude_junk: true,
         }
     }
 }
@@ -133,6 +162,26 @@ impl Settings {
                 .get("extract_open_after")
                 .and_then(Value::as_bool)
                 .unwrap_or(defaults.extract_open_after),
+            compression_format: value
+                .get("compression_format")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .unwrap_or(defaults.compression_format),
+            compression_level: value
+                .get("compression_level")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .unwrap_or(defaults.compression_level),
+            compression_method: value
+                .get("compression_method")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .unwrap_or(defaults.compression_method),
+            compression_include_hidden: value
+                .get("compression_include_hidden")
+                .and_then(Value::as_bool)
+                .unwrap_or(defaults.compression_include_hidden),
+            compression_exclude_junk: value
+                .get("compression_exclude_junk")
+                .and_then(Value::as_bool)
+                .unwrap_or(defaults.compression_exclude_junk),
         }
     }
 
@@ -226,6 +275,11 @@ mod tests {
         assert!(settings.sort_asc);
         assert_eq!(settings.extract_overwrite, ExtractOverwrite::Rename);
         assert!(!settings.extract_open_after);
+        assert_eq!(settings.compression_format, CreateFormat::Zip);
+        assert_eq!(settings.compression_level, CompressionLevel::Normal);
+        assert_eq!(settings.compression_method, ZipMethod::Deflate);
+        assert!(settings.compression_include_hidden);
+        assert!(settings.compression_exclude_junk);
         assert_eq!(std::fs::read(&path).unwrap(), original);
         settings.staging_monitor = true;
         settings.save_at(&path).unwrap();
@@ -234,6 +288,27 @@ mod tests {
         assert_eq!(value["staging_monitor"], true);
         assert_eq!(value["extract_overwrite"], "rename");
         assert_eq!(value["custom"], 42);
+    }
+
+    #[test]
+    fn compression_defaults_roundtrip() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let settings = Settings {
+            compression_format: CreateFormat::SevenZ,
+            compression_level: CompressionLevel::Ultra,
+            compression_method: ZipMethod::Zstd,
+            compression_include_hidden: false,
+            compression_exclude_junk: false,
+            ..Settings::default()
+        };
+        settings.save_at(&path).unwrap();
+        let loaded = Settings::load_at(&path);
+        assert_eq!(loaded.compression_format, CreateFormat::SevenZ);
+        assert_eq!(loaded.compression_level, CompressionLevel::Ultra);
+        assert_eq!(loaded.compression_method, ZipMethod::Zstd);
+        assert!(!loaded.compression_include_hidden);
+        assert!(!loaded.compression_exclude_junk);
     }
 
     #[test]

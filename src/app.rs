@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -45,7 +46,11 @@ actions!(
         ExtendSelectionDown,
         OpenSelection,
         GoParent,
-        DeleteSelection
+        DeleteSelection,
+        RenameSelection,
+        UndoEdit,
+        NewFolderShortcut,
+        OpenArchiveShortcut
     ]
 );
 
@@ -147,8 +152,8 @@ pub(crate) struct TabState {
     pub content_matches: Arc<BTreeSet<String>>,
     pub content_loading: bool,
     pub content_error: Option<String>,
-    pub search_files_only: bool,
-    pub search_encrypted_only: bool,
+    pub files_only: bool,
+    pub encrypted_only: bool,
     pub preview_path: Option<String>,
     pub undo_backup: Option<PathBuf>,
 }
@@ -182,8 +187,8 @@ impl TabState {
             content_matches: Arc::new(BTreeSet::new()),
             content_loading: false,
             content_error: None,
-            search_files_only: false,
-            search_encrypted_only: false,
+            files_only: false,
+            encrypted_only: false,
             preview_path: None,
             undo_backup: None,
         };
@@ -239,12 +244,6 @@ impl TabState {
         if !self.search.trim().is_empty() {
             let query = self.search.trim();
             for entry in entries {
-                if self.search_files_only && entry.is_dir {
-                    continue;
-                }
-                if self.search_encrypted_only && !entry.encrypted {
-                    continue;
-                }
                 if glob_or_contains(&entry.path, query)
                     || glob_or_contains(entry.name(), query)
                     || (self.search_content && self.content_matches.contains(&entry.path))
@@ -263,67 +262,66 @@ impl TabState {
                     });
                 }
             }
-            sort_rows(&mut rows, self.sort_key, self.sort_asc);
-            return rows;
-        }
-
-        let prefix = if self.current_dir.is_empty() {
-            String::new()
         } else {
-            format!("{}/", self.current_dir)
-        };
-        let mut dirs: BTreeMap<String, Option<usize>> = BTreeMap::new();
-        let mut files: Vec<RowData> = Vec::new();
-        for entry in entries {
-            if !entry.path.starts_with(&prefix) {
-                continue;
-            }
-            let rest = &entry.path[prefix.len()..];
-            if rest.is_empty() {
-                continue;
-            }
-            if let Some(slash) = rest.find('/') {
-                let child = rest[..slash].to_string();
-                dirs.entry(child).or_insert(None);
-            } else if entry.is_dir {
-                dirs.insert(rest.to_string(), Some(entry.index));
+            let prefix = if self.current_dir.is_empty() {
+                String::new()
             } else {
-                files.push(RowData {
-                    path: entry.path.clone(),
-                    name: entry.name().to_string(),
-                    is_dir: false,
-                    entry_index: Some(entry.index),
-                    size: entry.size,
-                    compressed: entry.compressed_size,
-                    modified: entry.modified,
-                    encrypted: entry.encrypted,
-                    is_archive: entry.is_archive(),
+                format!("{}/", self.current_dir)
+            };
+            let mut dirs: BTreeMap<String, Option<usize>> = BTreeMap::new();
+            for entry in entries {
+                if !entry.path.starts_with(&prefix) {
+                    continue;
+                }
+                let rest = &entry.path[prefix.len()..];
+                if rest.is_empty() {
+                    continue;
+                }
+                if let Some(slash) = rest.find('/') {
+                    let child = rest[..slash].to_string();
+                    dirs.entry(child).or_insert(None);
+                } else if entry.is_dir {
+                    dirs.insert(rest.to_string(), Some(entry.index));
+                } else {
+                    rows.push(RowData {
+                        path: entry.path.clone(),
+                        name: entry.name().to_string(),
+                        is_dir: false,
+                        entry_index: Some(entry.index),
+                        size: entry.size,
+                        compressed: entry.compressed_size,
+                        modified: entry.modified,
+                        encrypted: entry.encrypted,
+                        is_archive: entry.is_archive(),
+                        parent_hint: None,
+                    });
+                }
+            }
+            for (name, index) in dirs {
+                let path = if self.current_dir.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{}/{}", self.current_dir, name)
+                };
+                let entry = index.and_then(|index| entries.get(index));
+                rows.push(RowData {
+                    path,
+                    name,
+                    is_dir: true,
+                    entry_index: index,
+                    size: entry.map(|e| e.size).unwrap_or(0),
+                    compressed: entry.and_then(|e| e.compressed_size),
+                    modified: entry.and_then(|e| e.modified),
+                    encrypted: entry.map(|e| e.encrypted).unwrap_or(false),
+                    is_archive: false,
                     parent_hint: None,
                 });
             }
         }
-        for (name, index) in dirs {
-            let path = if self.current_dir.is_empty() {
-                name.clone()
-            } else {
-                format!("{}/{}", self.current_dir, name)
-            };
-            let entry = index.and_then(|index| entries.get(index));
-            rows.push(RowData {
-                path,
-                name,
-                is_dir: true,
-                entry_index: index,
-                size: entry.map(|e| e.size).unwrap_or(0),
-                compressed: entry.and_then(|e| e.compressed_size),
-                modified: entry.and_then(|e| e.modified),
-                encrypted: entry.map(|e| e.encrypted).unwrap_or(false),
-                is_archive: false,
-                parent_hint: None,
-            });
-        }
-        sort_rows(&mut files, self.sort_key, self.sort_asc);
-        rows.extend(files);
+        rows.retain(|row| {
+            (!self.files_only || !row.is_dir) && (!self.encrypted_only || row.encrypted)
+        });
+        sort_rows(&mut rows, self.sort_key, self.sort_asc);
         rows
     }
 }
@@ -334,14 +332,34 @@ fn sort_rows(rows: &mut [RowData], key: SortKey, asc: bool) {
         if dir_order != std::cmp::Ordering::Equal {
             return dir_order;
         }
+        let name_order = || natural_cmp(&a.name, &b.name);
         let ordering = match key {
-            SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            SortKey::Size => a.size.cmp(&b.size),
-            SortKey::Modified => a.modified.unwrap_or(0).cmp(&b.modified.unwrap_or(0)),
-            SortKey::Compressed => a.compressed.unwrap_or(0).cmp(&b.compressed.unwrap_or(0)),
+            SortKey::Name => name_order(),
+            SortKey::Kind => kind_label(a).cmp(&kind_label(b)).then_with(name_order),
+            SortKey::Size => a.size.cmp(&b.size).then_with(name_order),
+            SortKey::Modified => a
+                .modified
+                .unwrap_or(0)
+                .cmp(&b.modified.unwrap_or(0))
+                .then_with(name_order),
+            SortKey::Compressed => a
+                .compressed
+                .unwrap_or(0)
+                .cmp(&b.compressed.unwrap_or(0))
+                .then_with(name_order),
         };
         if asc { ordering } else { ordering.reverse() }
     });
+}
+
+fn kind_label(row: &RowData) -> String {
+    if row.is_dir {
+        return String::new();
+    }
+    row.path
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default()
 }
 
 pub(crate) fn initial_dir(archive: &OpenedArchive) -> String {
@@ -594,6 +612,19 @@ fn top_level_archive_paths(paths: &[String]) -> Vec<String> {
     top_level
 }
 
+fn filter_self_drop_sources(paths: Vec<PathBuf>, archive_path: &Path) -> Vec<PathBuf> {
+    let archive = archive_path
+        .canonicalize()
+        .unwrap_or_else(|_| archive_path.to_path_buf());
+    paths
+        .into_iter()
+        .filter(|path| {
+            let source = path.canonicalize().unwrap_or_else(|_| path.clone());
+            source != archive && !archive.starts_with(&source)
+        })
+        .collect()
+}
+
 fn join_archive_path(dir: &str, name: &str) -> String {
     if dir.is_empty() {
         name.to_string()
@@ -804,7 +835,12 @@ pub(crate) struct CompressionDraft {
     pub(crate) volume_mib: Entity<InputState>,
     pub(crate) folder: PathBuf,
     pub(crate) format: engine::CreateFormat,
+    pub(crate) format_touched: bool,
     pub(crate) level: engine::CompressionLevel,
+    pub(crate) method: engine::ZipMethod,
+    pub(crate) include_hidden: bool,
+    pub(crate) exclude_junk: bool,
+    pub(crate) overwrite: bool,
     pub(crate) error: Option<String>,
 }
 
@@ -813,6 +849,7 @@ pub(crate) struct ZipBoxApp {
     pub(crate) active: Option<usize>,
     pub(crate) settings: Settings,
     pub(crate) archive_window: Option<ArchiveWindowState>,
+    pub(crate) file_drop_count: Option<usize>,
     pub(crate) configuration: Option<ConfigurationPage>,
     pub(crate) compression: Option<CompressionWindowState>,
     pub(crate) shell_menu_busy: bool,
@@ -923,6 +960,7 @@ impl ZipBoxApp {
             active: None,
             settings,
             archive_window: None,
+            file_drop_count: None,
             configuration: None,
             compression: None,
             shell_menu_busy: false,
@@ -1006,13 +1044,23 @@ impl ZipBoxApp {
         let mut app = Self::new(window, cx);
         let draft = custom.then(|| {
             let (folder, name) = compression_target(&sources);
+            let format = if app.settings.compression_format.supports_sources(&sources) {
+                app.settings.compression_format
+            } else {
+                engine::CreateFormat::Zip
+            };
             CompressionDraft {
                 name: new_input(cx, window, "压缩包名称", &name, false),
                 password: new_input(cx, window, "不加密时留空", "", true),
                 volume_mib: new_input(cx, window, "不分卷时留空", "", false),
                 folder,
-                format: engine::CreateFormat::Zip,
-                level: engine::CompressionLevel::Normal,
+                format,
+                format_touched: false,
+                level: app.settings.compression_level,
+                method: app.settings.compression_method,
+                include_hidden: app.settings.compression_include_hidden,
+                exclude_junk: app.settings.compression_exclude_junk,
+                overwrite: false,
                 error: None,
             }
         });
@@ -1136,7 +1184,7 @@ impl ZipBoxApp {
         cx.notify();
     }
 
-    pub(crate) fn set_search_filters(
+    pub(crate) fn set_list_filters(
         &mut self,
         tab_id: u64,
         files_only: bool,
@@ -1146,12 +1194,17 @@ impl ZipBoxApp {
         let Some(tab) = self.tab_by_id_mut(tab_id) else {
             return;
         };
-        if tab.search_files_only == files_only && tab.search_encrypted_only == encrypted_only {
+        if tab.files_only == files_only && tab.encrypted_only == encrypted_only {
             return;
         }
-        tab.search_files_only = files_only;
-        tab.search_encrypted_only = encrypted_only;
+        tab.files_only = files_only;
+        tab.encrypted_only = encrypted_only;
+        tab.selection = Arc::new(BTreeSet::new());
+        tab.preview_path = None;
+        tab.last_clicked = None;
         tab.rebuild();
+        tab.scroll.set_offset(Default::default());
+        self.hover = None;
         cx.notify();
     }
 
@@ -1337,7 +1390,7 @@ impl ZipBoxApp {
             }
         })
         .detach();
-        let path_focus = path_input.read(cx).focus_handle(cx);
+        let name_focus = name_input.read(cx).focus_handle(cx);
         self.file_picker = Some(FilePickerState {
             purpose,
             current_dir,
@@ -1353,7 +1406,11 @@ impl ZipBoxApp {
             scroll: UniformListScrollHandle::new(),
         });
         self.reload_picker_entries(window, cx, true);
-        window.focus(&path_focus, cx);
+        if purpose.needs_filename() {
+            window.focus(&name_focus, cx);
+        } else {
+            self.file_picker_focus.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -1401,7 +1458,7 @@ impl ZipBoxApp {
         entries.sort_by(|a, b| {
             b.is_dir
                 .cmp(&a.is_dir)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| natural_cmp(&a.name, &b.name))
         });
         if let Some(picker) = &mut self.file_picker {
             if clear_selection {
@@ -1515,6 +1572,7 @@ impl ZipBoxApp {
         if click_count >= 2 {
             if row.is_dir {
                 self.load_picker_dir(row.path, window, cx);
+                self.file_picker_focus.focus(window, cx);
             } else if purpose.allows_files() {
                 if let Some(picker) = &mut self.file_picker {
                     picker.selected.clear();
@@ -1552,7 +1610,128 @@ impl ZipBoxApp {
             picker.selected.insert(row.path.clone());
             picker.anchor = Some(row.path);
         }
+        if self.file_picker.is_some() {
+            self.file_picker_focus.focus(window, cx);
+        }
         cx.notify();
+    }
+
+    pub(crate) fn on_picker_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_picker.is_none() || !self.file_picker_focus.is_focused(window) {
+            return;
+        }
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "up" | "down" | "home" | "end" => {
+                self.move_picker_selection(event.keystroke.key.as_str(), cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            "enter" => {
+                self.activate_picker_selection(window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            "backspace" => {
+                self.picker_up(window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
+    fn move_picker_selection(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(picker) = self.file_picker.as_ref() else {
+            return;
+        };
+        let count = picker.entries.len();
+        if count == 0 {
+            return;
+        }
+        let current =
+            picker
+                .anchor
+                .as_ref()
+                .and_then(|path| picker.entries.iter().position(|entry| &entry.path == path))
+                .or_else(|| {
+                    picker.selected.iter().next().and_then(|path| {
+                        picker.entries.iter().position(|entry| &entry.path == path)
+                    })
+                })
+                .unwrap_or(0);
+        let next = match key {
+            "up" => current.saturating_sub(1),
+            "down" => (current + 1).min(count - 1),
+            "home" => 0,
+            "end" => count - 1,
+            _ => current,
+        };
+        let path = picker.entries[next].path.clone();
+        let Some(picker) = &mut self.file_picker else {
+            return;
+        };
+        picker.selected.clear();
+        picker.selected.insert(path.clone());
+        picker.anchor = Some(path);
+        picker.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn activate_picker_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = self.file_picker.as_ref() else {
+            return;
+        };
+        let path = picker
+            .anchor
+            .clone()
+            .or_else(|| picker.selected.iter().next().cloned());
+        let Some(path) = path else {
+            if let Some(first) = picker.entries.first().map(|entry| entry.path.clone()) {
+                if let Some(picker) = &mut self.file_picker {
+                    picker.selected.clear();
+                    picker.selected.insert(first.clone());
+                    picker.anchor = Some(first);
+                }
+                cx.notify();
+            }
+            return;
+        };
+        let is_dir = picker
+            .entries
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| entry.is_dir)
+            .unwrap_or_else(|| path.is_dir());
+        let allows_files = picker.purpose.allows_files();
+        if is_dir && allows_files {
+            self.load_picker_dir(path, window, cx);
+            self.file_picker_focus.focus(window, cx);
+            return;
+        }
+        if is_dir {
+            if let Some(picker) = &mut self.file_picker {
+                picker.selected.clear();
+                picker.selected.insert(path.clone());
+                picker.anchor = Some(path);
+            }
+            self.confirm_file_picker(window, cx);
+        } else if allows_files {
+            if let Some(picker) = &mut self.file_picker {
+                picker.selected.clear();
+                picker.selected.insert(path.clone());
+                picker.anchor = Some(path);
+            }
+            self.confirm_file_picker(window, cx);
+        }
     }
 
     pub(crate) fn picker_open_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2354,18 +2533,48 @@ impl ZipBoxApp {
         let Some(tab) = self.tab_by_id_mut(tab_id) else {
             return;
         };
-        if tab.sort_key == key {
-            tab.sort_asc = !tab.sort_asc;
+        let asc = if tab.sort_key == key {
+            !tab.sort_asc
         } else {
-            tab.sort_key = key;
-            tab.sort_asc = true;
-        }
-        let sort_key = tab.sort_key;
-        let sort_asc = tab.sort_asc;
+            key.default_asc()
+        };
+        tab.sort_key = key;
+        tab.sort_asc = asc;
         tab.rebuild();
+        self.persist_sort(key, asc);
+    }
+
+    pub fn set_sort_key(&mut self, tab_id: u64, key: SortKey) {
+        let Some(tab) = self.tab_by_id_mut(tab_id) else {
+            return;
+        };
+        if tab.sort_key == key {
+            return;
+        }
+        let asc = key.default_asc();
+        tab.sort_key = key;
+        tab.sort_asc = asc;
+        tab.rebuild();
+        self.persist_sort(key, asc);
+    }
+
+    pub fn set_sort_direction(&mut self, tab_id: u64, asc: bool) {
+        let Some(tab) = self.tab_by_id_mut(tab_id) else {
+            return;
+        };
+        if tab.sort_asc == asc {
+            return;
+        }
+        tab.sort_asc = asc;
+        tab.rebuild();
+        let key = tab.sort_key;
+        self.persist_sort(key, asc);
+    }
+
+    fn persist_sort(&mut self, key: SortKey, asc: bool) {
         self.settings = Settings::load();
-        self.settings.sort_key = sort_key;
-        self.settings.sort_asc = sort_asc;
+        self.settings.sort_key = key;
+        self.settings.sort_asc = asc;
         self.settings.save();
     }
 
@@ -3684,17 +3893,21 @@ fn compression_options(
     sources: Vec<PathBuf>,
     dest: PathBuf,
     format: engine::CreateFormat,
+    level: engine::CompressionLevel,
+    method: engine::ZipMethod,
+    include_hidden: bool,
+    exclude_junk: bool,
 ) -> engine::CreateOptions {
     engine::CreateOptions {
         sources,
         dest,
         format,
-        level: engine::CompressionLevel::Normal,
-        zip_method: engine::ZipMethod::Deflate,
+        level,
+        zip_method: method,
         password: None,
         split_bytes: None,
-        include_hidden: true,
-        exclude_junk: false,
+        include_hidden,
+        exclude_junk,
     }
 }
 
@@ -4046,6 +4259,82 @@ impl ZipBoxApp {
         self.start_edit_job(tab_id, edits, dest, "正在添加文件", window, cx);
     }
 
+    pub(crate) fn can_accept_file_drop(&self) -> bool {
+        self.archive_window.is_some()
+            && self.job.is_none()
+            && self.modal.is_none()
+            && self.quicklook.is_none()
+            && self.file_picker.is_none()
+    }
+
+    pub(crate) fn set_file_drop_hover(&mut self, count: Option<usize>, cx: &mut Context<Self>) {
+        if self.file_drop_count == count {
+            return;
+        }
+        self.file_drop_count = count;
+        if count.is_some() {
+            self.hover = None;
+            self.hover_task = None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn drop_files_into_archive(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_drop_count = None;
+        if self.modal.is_some() || self.quicklook.is_some() || self.file_picker.is_some() {
+            cx.notify();
+            return;
+        }
+        if self.job.is_some() {
+            self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+            return;
+        }
+        let Some(tab) = self.active_tab() else {
+            self.show_toast("没有可添加文件的压缩包", ToastKind::Warning, cx);
+            return;
+        };
+        let tab_id = tab.id;
+        let editable = tab.editable();
+        let current_dir = tab.current_dir.clone();
+        let archive_path = tab.archive().display_path.clone();
+        if !editable {
+            self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
+            return;
+        }
+        let total = paths.len();
+        let sources = filter_self_drop_sources(paths, &archive_path);
+        if sources.is_empty() {
+            self.show_toast(
+                "不能将压缩包自身或所在文件夹添加到压缩包",
+                ToastKind::Warning,
+                cx,
+            );
+            return;
+        }
+        let destination = if current_dir.is_empty() {
+            "根目录".to_string()
+        } else {
+            format!("“{current_dir}”")
+        };
+        let ignored = total.saturating_sub(sources.len());
+        let note = if ignored > 0 {
+            "，已忽略压缩包自身或所在文件夹"
+        } else {
+            ""
+        };
+        self.show_toast(
+            format!("正在向 {destination} 添加 {} 个来源{note}", sources.len()),
+            ToastKind::Info,
+            cx,
+        );
+        self.add_files_with_paths(tab_id, sources, window, cx);
+    }
+
     fn start_edit_job(
         &mut self,
         tab_id: u64,
@@ -4369,6 +4658,50 @@ impl ZipBoxApp {
         };
         self.modal = None;
         self.start_edit_job(tab_id, edits, dest, "正在重命名", window, cx);
+    }
+
+    pub fn rename_selected_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let tab_id = tab.id;
+        let editable = tab.editable();
+        let path = if tab.selection.len() == 1 {
+            tab.selection.iter().next().cloned()
+        } else {
+            tab.preview_path.clone()
+        };
+        let has_entry = path
+            .as_deref()
+            .is_some_and(|path| tab.archive().entry_by_path(path).is_some());
+        if !editable {
+            self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
+            return;
+        }
+        let Some(path) = path.filter(|_| has_entry) else {
+            self.show_toast("请选择一个条目重命名", ToastKind::Info, cx);
+            return;
+        };
+        self.open_rename_dialog(tab_id, path, window, cx);
+    }
+
+    pub fn undo_edit_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.active_tab().map(|tab| tab.id) else {
+            return;
+        };
+        self.undo_last_edit(tab_id, window, cx);
+    }
+
+    pub fn new_folder_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let tab_id = tab.id;
+        if !tab.editable() {
+            self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
+            return;
+        }
+        self.open_new_folder_dialog(tab_id, window, cx);
     }
 
     pub fn open_new_folder_dialog(
@@ -5023,17 +5356,34 @@ impl ZipBoxApp {
             return;
         }
         let name = draft.name.read(cx).value();
+        let format = draft.format;
+        let format_touched = draft.format_touched;
+        let level = draft.level;
+        let method = draft.method;
+        let include_hidden = draft.include_hidden;
+        let exclude_junk = draft.exclude_junk;
+        let overwrite = draft.overwrite;
+        let folder = draft.folder.clone();
+        let sources = state.sources.clone();
         let options = (|| -> Result<engine::CreateOptions, &'static str> {
-            let dest = draft
-                .folder
-                .join(compression_filename(name.trim(), draft.format)?);
-            let mut options = compression_options(state.sources.clone(), dest, draft.format);
-            options.level = draft.level;
-            if draft.format.supports_password() {
+            let dest = folder.join(compression_filename(name.trim(), format)?);
+            if !overwrite && dest.symlink_metadata().is_ok() {
+                return Err("同名压缩包已存在；请更换名称或位置，或开启「覆盖同名压缩包」");
+            }
+            let mut options = compression_options(
+                sources,
+                dest,
+                format,
+                level,
+                method,
+                include_hidden,
+                exclude_junk,
+            );
+            if format.supports_password() {
                 let password = draft.password.read(cx).value();
                 options.password = (!password.is_empty()).then(|| password.to_string());
             }
-            if draft.format.supports_split() {
+            if format.supports_split() {
                 let volume = draft.volume_mib.read(cx).value();
                 options.split_bytes = match volume.trim() {
                     "" => None,
@@ -5052,13 +5402,43 @@ impl ZipBoxApp {
         match options {
             Ok(options) => {
                 draft.error = None;
-                self.start_compression(options, window, cx);
+                self.persist_compression_defaults(
+                    format_touched.then_some(format),
+                    level,
+                    method,
+                    include_hidden,
+                    exclude_junk,
+                    cx,
+                );
+                self.start_compression(options, overwrite, window, cx);
             }
             Err(error) => {
                 draft.error = Some(error.into());
                 cx.notify();
             }
         }
+    }
+
+    fn persist_compression_defaults(
+        &mut self,
+        format: Option<engine::CreateFormat>,
+        level: engine::CompressionLevel,
+        method: engine::ZipMethod,
+        include_hidden: bool,
+        exclude_junk: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings = Settings::load();
+        if let Some(format) = format {
+            self.settings.compression_format = format;
+        }
+        self.settings.compression_level = level;
+        self.settings.compression_method = method;
+        self.settings.compression_include_hidden = include_hidden;
+        self.settings.compression_exclude_junk = exclude_junk;
+        self.settings.save();
+        cx.set_global(self.settings.clone());
+        cx.notify();
     }
 
     pub(crate) fn start_quick_compression(
@@ -5084,7 +5464,16 @@ impl ZipBoxApp {
             dest = folder.join(format!("{name} ({index}).{extension}"));
         }
         self.start_compression(
-            compression_options(state.sources.clone(), dest, format),
+            compression_options(
+                state.sources.clone(),
+                dest,
+                format,
+                self.settings.compression_level,
+                self.settings.compression_method,
+                self.settings.compression_include_hidden,
+                self.settings.compression_exclude_junk,
+            ),
+            false,
             window,
             cx,
         );
@@ -5093,6 +5482,7 @@ impl ZipBoxApp {
     fn start_compression(
         &mut self,
         options: engine::CreateOptions,
+        overwrite: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -5102,15 +5492,16 @@ impl ZipBoxApp {
             cx,
             title,
             move |progress, cancel| {
-                engine::create_archive_noclobber(
-                    &options,
-                    &mut |update| {
-                        if let Ok(mut slot) = progress.lock() {
-                            *slot = update;
-                        }
-                    },
-                    &cancel,
-                )
+                let mut report = |update: ProgressUpdate| {
+                    if let Ok(mut slot) = progress.lock() {
+                        *slot = update;
+                    }
+                };
+                if overwrite {
+                    engine::create_archive(&options, &mut report, &cancel)
+                } else {
+                    engine::create_archive_noclobber(&options, &mut report, &cancel)
+                }
             },
             |this, result, _window, cx| {
                 let Some(state) = &mut this.compression else {
@@ -5650,6 +6041,82 @@ impl ZipBoxApp {
         cx.notify();
     }
 
+    pub fn open_quick_look_external(&mut self, cx: &mut Context<Self>) {
+        let Some(quicklook) = &self.quicklook else {
+            return;
+        };
+        if quicklook.edit.is_some() || quicklook.entry.is_dir {
+            return;
+        }
+        let entry = quicklook.entry.clone();
+        let archive = quicklook.archive.clone();
+        let password = self
+            .tab_by_id(quicklook.tab_id)
+            .and_then(|tab| tab.level().password.clone());
+        if entry.encrypted && password.is_none() {
+            self.show_toast("请先输入密码后再打开", ToastKind::Warning, cx);
+            return;
+        }
+        if let Some(PreviewPayload::Image { path }) = &quicklook.payload
+            && path.is_file()
+        {
+            if let Err(error) = platform::open_path(path) {
+                self.show_toast(error, ToastKind::Error, cx);
+            }
+            return;
+        }
+        let cache_dir = self.cache_directory().join("open");
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        archive.physical_path.hash(&mut hasher);
+        entry.path.hash(&mut hasher);
+        entry.size.hash(&mut hasher);
+        let hash = hasher.finish();
+        let safe_name: String = entry
+            .name()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(96)
+            .collect();
+        let safe_name = if safe_name.is_empty() {
+            "file".to_string()
+        } else {
+            safe_name
+        };
+        let target = cache_dir.join(format!("{hash:016x}-{safe_name}"));
+        if target.is_file()
+            && std::fs::metadata(&target)
+                .map(|meta| meta.len() > 0)
+                .unwrap_or(false)
+        {
+            if let Err(error) = platform::open_path(&target) {
+                self.show_toast(error, ToastKind::Error, cx);
+            }
+            return;
+        }
+        let display = entry.name().to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    engine::extract_entry_to(&archive, &entry, &target, password.as_deref())?;
+                    platform::open_path(&target).map_err(EngineError::message)
+                })
+                .await;
+            if let Err(error) = result {
+                let _ = this.update(cx, |this, cx| {
+                    this.show_toast(format!("无法打开 {display}：{error}"), ToastKind::Error, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn unlock_quicklook(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(quicklook) = &self.quicklook else {
             return;
@@ -5698,6 +6165,42 @@ mod archive_window_tests {
 }
 
 #[cfg(test)]
+mod file_drop_tests {
+    use super::filter_self_drop_sources;
+
+    #[test]
+    fn archive_and_parent_directory_are_filtered_from_drops() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive = directory.path().join("archive.zip");
+        let notes = directory.path().join("notes.txt");
+        std::fs::write(&archive, b"zip").unwrap();
+        std::fs::write(&notes, b"notes").unwrap();
+        let sources = filter_self_drop_sources(
+            vec![
+                archive.clone(),
+                directory.path().to_path_buf(),
+                notes.clone(),
+            ],
+            &archive,
+        );
+        assert_eq!(sources, vec![notes]);
+    }
+
+    #[test]
+    fn unrelated_drop_sources_are_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive = directory.path().join("archive.zip");
+        let source = directory.path().join("folder");
+        std::fs::write(&archive, b"zip").unwrap();
+        std::fs::create_dir(&source).unwrap();
+        assert_eq!(
+            filter_self_drop_sources(vec![source.clone()], &archive),
+            vec![source]
+        );
+    }
+}
+
+#[cfg(test)]
 mod file_picker_tests {
     use super::picker_directory;
 
@@ -5710,5 +6213,73 @@ mod file_picker_tests {
         let missing = temp.path().join("missing").join("nested.zip");
         assert_eq!(picker_directory(missing), temp.path());
         assert_eq!(picker_directory(temp.path().to_path_buf()), temp.path());
+    }
+}
+
+#[cfg(test)]
+mod sort_rows_tests {
+    use super::{RowData, sort_rows};
+    use crate::settings::SortKey;
+
+    fn row(name: &str, is_dir: bool, size: u64, modified: Option<i64>) -> RowData {
+        RowData {
+            path: if is_dir {
+                format!("{name}/")
+            } else {
+                name.to_string()
+            },
+            name: name.to_string(),
+            is_dir,
+            entry_index: Some(0),
+            size,
+            compressed: None,
+            modified,
+            encrypted: false,
+            is_archive: false,
+            parent_hint: None,
+        }
+    }
+
+    fn names(rows: &[RowData]) -> Vec<&str> {
+        rows.iter().map(|row| row.name.as_str()).collect()
+    }
+
+    #[test]
+    fn name_sort_is_natural_and_keeps_directories_first() {
+        let mut rows = vec![
+            row("dir10", true, 0, None),
+            row("dir2", true, 0, None),
+            row("file10.txt", false, 0, None),
+            row("file2.txt", false, 0, None),
+        ];
+        sort_rows(&mut rows, SortKey::Name, true);
+        assert_eq!(names(&rows), ["dir2", "dir10", "file2.txt", "file10.txt"]);
+        sort_rows(&mut rows, SortKey::Name, false);
+        assert_eq!(names(&rows), ["dir10", "dir2", "file10.txt", "file2.txt"]);
+    }
+
+    #[test]
+    fn directories_follow_the_selected_key() {
+        let mut rows = vec![
+            row("small", true, 10, Some(3)),
+            row("large", true, 90, Some(1)),
+            row("file", false, 50, Some(2)),
+        ];
+        sort_rows(&mut rows, SortKey::Size, false);
+        assert_eq!(names(&rows), ["large", "small", "file"]);
+        sort_rows(&mut rows, SortKey::Modified, true);
+        assert_eq!(names(&rows), ["large", "small", "file"]);
+    }
+
+    #[test]
+    fn kind_sort_orders_by_extension_with_natural_ties() {
+        let mut rows = vec![
+            row("b.txt", false, 0, None),
+            row("a2.zip", false, 0, None),
+            row("a10.zip", false, 0, None),
+            row("c.PNG", false, 0, None),
+        ];
+        sort_rows(&mut rows, SortKey::Kind, true);
+        assert_eq!(names(&rows), ["c.PNG", "b.txt", "a2.zip", "a10.zip"]);
     }
 }

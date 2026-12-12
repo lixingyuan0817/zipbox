@@ -297,6 +297,10 @@ pub(crate) fn open_in_file_manager(path: &Path) {
     let _ = open::that(target);
 }
 
+pub(crate) fn open_path(path: &Path) -> Result<(), String> {
+    open::that(path).map_err(|error| format!("无法用默认应用打开：{error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use zipbox_engine::ArchiveFormat;

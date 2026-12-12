@@ -970,16 +970,20 @@ impl StagingStore {
         if final_dest.extension().is_none() {
             final_dest.set_extension(extension);
         }
+        let settings = cx
+            .try_global::<crate::settings::Settings>()
+            .cloned()
+            .unwrap_or_default();
         let options = engine::CreateOptions {
             sources,
             dest: final_dest.clone(),
             format,
-            level: engine::CompressionLevel::Normal,
-            zip_method: engine::ZipMethod::Deflate,
+            level: settings.compression_level,
+            zip_method: settings.compression_method,
             password: None,
             split_bytes: None,
-            include_hidden: true,
-            exclude_junk: false,
+            include_hidden: settings.compression_include_hidden,
+            exclude_junk: settings.compression_exclude_junk,
         };
         let title = format!("正在压缩为 {}", format.label());
         self.result = None;

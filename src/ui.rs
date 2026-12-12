@@ -111,6 +111,9 @@ impl Render for ZipBoxApp {
                 .on_action(cx.listener(|this, _: &SettingsAction, window, cx| {
                     this.open_settings(window, cx)
                 }))
+                .on_action(cx.listener(|this, _: &OpenArchiveShortcut, window, cx| {
+                    this.choose_archive(window, cx)
+                }))
                 .into_any_element();
         }
         view = view
@@ -120,7 +123,38 @@ impl Render for ZipBoxApp {
                     .min_h_0()
                     .child(self.render_archive_workspace(window, cx)),
             )
-            .child(self.render_archive_status(cx));
+            .child(self.render_archive_status(cx))
+            .when(self.archive_window.is_some(), |this| {
+                this.on_drop::<ExternalPaths>(cx.listener(
+                    |this, paths: &ExternalPaths, window, cx| {
+                        this.drop_files_into_archive(paths.paths().to_vec(), window, cx);
+                    },
+                ))
+                .on_drag_move::<ExternalPaths>(cx.listener(
+                    |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                        if this.can_accept_file_drop() {
+                            this.set_file_drop_hover(Some(event.drag(cx).paths().len()), cx);
+                        } else {
+                            this.set_file_drop_hover(None, cx);
+                        }
+                    },
+                ))
+                .on_file_drop_exit(cx.listener(|this, _event: &FileDropEvent, _, cx| {
+                    this.set_file_drop_hover(None, cx);
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if this.file_drop_count.is_some() {
+                            this.set_file_drop_hover(None, cx);
+                        }
+                    }),
+                )
+            });
+
+        if self.file_drop_count.is_some() && self.archive_window.is_some() {
+            view = view.child(self.render_file_drop_overlay());
+        }
 
         if self.hover.as_ref().is_some_and(|hover| hover.visible)
             && self.quicklook.is_none()
@@ -211,6 +245,20 @@ impl Render for ZipBoxApp {
         .on_action(cx.listener(|this, _: &DeleteSelection, window, cx| {
             this.delete_selected_entries(window, cx)
         }))
+        .on_action(cx.listener(|this, _: &RenameSelection, window, cx| {
+            this.rename_selected_entry(window, cx)
+        }))
+        .on_action(
+            cx.listener(|this, _: &UndoEdit, window, cx| this.undo_edit_shortcut(window, cx)),
+        )
+        .on_action(cx.listener(|this, _: &NewFolderShortcut, window, cx| {
+            this.new_folder_shortcut(window, cx)
+        }))
+        .on_action(
+            cx.listener(|this, _: &OpenArchiveShortcut, window, cx| {
+                this.choose_archive(window, cx)
+            }),
+        )
         .on_action(cx.listener(|this, _: &QuickLookAction, window, cx| {
             let _ = this.quick_look_selected(window, cx);
         }))
@@ -251,9 +299,9 @@ impl ZipBoxApp {
         let content_search_on = self.active_tab().is_some_and(|tab| tab.search_content);
         let (files_only, encrypted_only) = self
             .active_tab()
-            .map(|tab| (tab.search_files_only, tab.search_encrypted_only))
+            .map(|tab| (tab.files_only, tab.encrypted_only))
             .unwrap_or((false, false));
-        let search_filter_active = files_only || encrypted_only;
+        let filter_active = files_only || encrypted_only;
         let can_delete = self
             .active_tab()
             .is_some_and(|tab| tab.editable() && !tab.selection.is_empty());
@@ -400,16 +448,16 @@ impl ZipBoxApp {
                                 .compact()
                                 .size(px(26.0))
                                 .rounded_full()
-                                .toggled(search_filter_active)
-                                .icon(if search_filter_active {
+                                .toggled(filter_active)
+                                .icon(if filter_active {
                                     Icon::new(AppIcon::Funnel)
                                         .size(px(16.0))
                                         .text_color(palette.control)
                                 } else {
                                     Icon::new(AppIcon::Funnel).size(px(16.0))
                                 })
-                                .tooltip("搜索筛选")
-                                .accessibility_label("搜索筛选")
+                                .tooltip("筛选列表")
+                                .accessibility_label("筛选列表")
                                 .dropdown_menu(move |menu, _, _| {
                                     let weak = filter_weak.clone();
                                     menu.item(
@@ -420,7 +468,7 @@ impl ZipBoxApp {
                                                     if let Some(tab_id) =
                                                         this.active_tab().map(|tab| tab.id)
                                                     {
-                                                        this.set_search_filters(
+                                                        this.set_list_filters(
                                                             tab_id,
                                                             !files_only,
                                                             encrypted_only,
@@ -440,11 +488,30 @@ impl ZipBoxApp {
                                                         if let Some(tab_id) =
                                                             this.active_tab().map(|tab| tab.id)
                                                         {
-                                                            this.set_search_filters(
+                                                            this.set_list_filters(
                                                                 tab_id,
                                                                 files_only,
                                                                 !encrypted_only,
                                                                 cx,
+                                                            );
+                                                        }
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                    .item(PopupMenuItem::separator())
+                                    .item(
+                                        PopupMenuItem::new("清除筛选")
+                                            .disabled(!filter_active)
+                                            .on_click({
+                                                let weak = filter_weak.clone();
+                                                move |_, _, cx| {
+                                                    let _ = weak.update(cx, |this, cx| {
+                                                        if let Some(tab_id) =
+                                                            this.active_tab().map(|tab| tab.id)
+                                                        {
+                                                            this.set_list_filters(
+                                                                tab_id, false, false, cx,
                                                             );
                                                         }
                                                     });
@@ -576,7 +643,7 @@ impl ZipBoxApp {
                 }),
             )
             .when(empty, |this| {
-                this.child(self.render_empty_folder(tab_id, search_active, cx))
+                this.child(self.render_empty_folder(tab_id, cx))
             })
             .when(!empty, |this| {
                 let this_handle = cx.entity().downgrade();
@@ -1269,14 +1336,11 @@ impl ZipBoxApp {
             .into_any_element()
     }
 
-    fn render_empty_folder(
-        &self,
-        tab_id: u64,
-        search_active: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_empty_folder(&self, tab_id: u64, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
         let tab = self.tab_by_id(tab_id);
+        let search_active = tab.is_some_and(|tab| !tab.search.trim().is_empty());
+        let filter_active = tab.is_some_and(|tab| tab.files_only || tab.encrypted_only);
         let at_root = tab.map(|tab| tab.current_dir.is_empty()).unwrap_or(true);
         let archive_empty = tab
             .map(|tab| tab.archive().entries.is_empty())
@@ -1289,6 +1353,8 @@ impl ZipBoxApp {
             .child(
                 Icon::new(if search_active {
                     AppIcon::Search
+                } else if filter_active {
+                    AppIcon::Funnel
                 } else {
                     AppIcon::FolderOpen
                 })
@@ -1302,26 +1368,47 @@ impl ZipBoxApp {
                     .text_color(palette.secondary)
                     .child(if search_active {
                         "没有找到匹配的文件"
+                    } else if filter_active {
+                        "没有符合筛选条件的项目"
                     } else if archive_empty {
                         "压缩包是空的"
                     } else {
                         "这个文件夹是空的"
                     }),
             )
-            .when(search_active, |this| {
+            .when(search_active || filter_active, |this| {
                 this.child(
-                    kit_button("empty-clear-search")
-                        .ghost()
-                        .small()
-                        .label("清空搜索")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.search_input
-                                .update(cx, |input, cx| input.clean(window, cx));
-                            this.list_focus.focus(window, cx);
-                        })),
+                    h_flex()
+                        .gap(px(8.0))
+                        .when(filter_active, |this| {
+                            this.child(
+                                kit_button("empty-clear-filters")
+                                    .ghost()
+                                    .small()
+                                    .label("清除筛选")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(tab_id) = this.active_tab().map(|tab| tab.id) {
+                                            this.set_list_filters(tab_id, false, false, cx);
+                                        }
+                                    })),
+                            )
+                        })
+                        .when(search_active, |this| {
+                            this.child(
+                                kit_button("empty-clear-search")
+                                    .ghost()
+                                    .small()
+                                    .label("清空搜索")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.search_input
+                                            .update(cx, |input, cx| input.clean(window, cx));
+                                        this.list_focus.focus(window, cx);
+                                    })),
+                            )
+                        }),
                 )
             })
-            .when(!search_active && !at_root, |this| {
+            .when(!search_active && !filter_active && !at_root, |this| {
                 this.child(
                     kit_button("empty-up")
                         .ghost()
@@ -1435,6 +1522,7 @@ fn compression_format_item(
                     .and_then(|state| state.draft.as_mut())
                 {
                     draft.format = format;
+                    draft.format_touched = true;
                     draft.error = None;
                     cx.notify();
                 }
@@ -1552,7 +1640,7 @@ impl ZipBoxApp {
                 content.child(field_error("compression-job-error", error, palette))
             });
         };
-        use zipbox_engine::{CompressionLevel, CreateFormat};
+        use zipbox_engine::{CompressionLevel, CreateFormat, ZipMethod};
 
         let single_source_ok = state.sources.len() == 1 && state.sources[0].is_file();
         let format_weak = cx.entity().downgrade();
@@ -1623,6 +1711,31 @@ impl ZipBoxApp {
                     .and_then(|state| state.draft.as_mut())
                 {
                     draft.level = *level;
+                    cx.notify();
+                }
+            }),
+            window,
+            cx,
+        );
+        let method = choice_group(
+            ChoiceGroupSpec {
+                id: "compression-method",
+                label: "ZIP 算法",
+                segment_width: 88.0,
+            },
+            [
+                ("method-deflate", ZipMethod::Deflate, "Deflate"),
+                ("method-zstd", ZipMethod::Zstd, "Zstandard"),
+            ],
+            draft.method,
+            palette,
+            cx.listener(|this, method: &ZipMethod, _, cx| {
+                if let Some(draft) = this
+                    .compression
+                    .as_mut()
+                    .and_then(|state| state.draft.as_mut())
+                {
+                    draft.method = *method;
                     cx.notify();
                 }
             }),
@@ -1700,7 +1813,24 @@ impl ZipBoxApp {
                                     .gap(px(4.0))
                                     .child(section_title("压缩级别", palette))
                                     .child(level),
-                            ),
+                            )
+                            .when(current_format == CreateFormat::Zip, |row| {
+                                row.child(
+                                    v_flex()
+                                        .gap(px(4.0))
+                                        .child(section_title("ZIP 算法", palette))
+                                        .child(method),
+                                )
+                            }),
+                    )
+                    .when(
+                        current_format == CreateFormat::Zip && draft.method == ZipMethod::Zstd,
+                        |form| {
+                            form.child(form_message(
+                                "Zstandard 压缩的 ZIP 需要较新的解压工具。",
+                                palette.secondary,
+                            ))
+                        },
                     )
                     .when(
                         draft.format.supports_password() || draft.format.supports_split(),
@@ -1740,6 +1870,71 @@ impl ZipBoxApp {
                                     }),
                             )
                         },
+                    )
+                    .child(
+                        v_flex()
+                            .gap(px(2.0))
+                            .child(section_title("选项", palette))
+                            .child(
+                                h_flex()
+                                    .gap(px(16.0))
+                                    .items_start()
+                                    .child(div().flex_1().min_w_0().child(toggle_row(
+                                        "compression-include-hidden",
+                                        "包含隐藏文件",
+                                        "以 . 开头或带隐藏属性的条目",
+                                        draft.include_hidden,
+                                        false,
+                                        palette,
+                                        cx.listener(|this, enabled: &bool, _, cx| {
+                                            if let Some(draft) = this
+                                                .compression
+                                                .as_mut()
+                                                .and_then(|state| state.draft.as_mut())
+                                            {
+                                                draft.include_hidden = *enabled;
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )))
+                                    .child(div().flex_1().min_w_0().child(toggle_row(
+                                        "compression-exclude-junk",
+                                        "排除系统垃圾文件",
+                                        ".DS_Store、__MACOSX 等",
+                                        draft.exclude_junk,
+                                        false,
+                                        palette,
+                                        cx.listener(|this, enabled: &bool, _, cx| {
+                                            if let Some(draft) = this
+                                                .compression
+                                                .as_mut()
+                                                .and_then(|state| state.draft.as_mut())
+                                            {
+                                                draft.exclude_junk = *enabled;
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ))),
+                            )
+                            .child(toggle_row(
+                                "compression-overwrite",
+                                "覆盖同名压缩包",
+                                "目标已存在时直接替换，不勾选则提示",
+                                draft.overwrite,
+                                false,
+                                palette,
+                                cx.listener(|this, enabled: &bool, _, cx| {
+                                    if let Some(draft) = this
+                                        .compression
+                                        .as_mut()
+                                        .and_then(|state| state.draft.as_mut())
+                                    {
+                                        draft.overwrite = *enabled;
+                                        draft.error = None;
+                                        cx.notify();
+                                    }
+                                }),
+                            )),
                     )
                     .when_some(draft.error.as_deref(), |form, error| {
                         form.child(field_error("compression-error", error, palette))
@@ -2188,7 +2383,7 @@ impl ZipBoxApp {
                     "ctx-rename",
                     "重命名…",
                     AppIcon::Pencil,
-                    None,
+                    Some("F2"),
                     MenuItemState::enabled(can_edit && row.entry_index.is_some()),
                     cx.listener(|this, _, window, cx| this.menu_rename(window, cx)),
                 ));
@@ -2237,7 +2432,7 @@ impl ZipBoxApp {
                     "ctx-undo-edit",
                     "撤销上次编辑",
                     AppIcon::Undo2,
-                    None,
+                    Some(&primary_shortcut("Z")),
                     MenuItemState::enabled(can_edit && can_undo),
                     cx.listener(|this, _, window, cx| this.menu_undo_edit(window, cx)),
                 ));
@@ -2302,16 +2497,17 @@ impl ZipBoxApp {
                     return div().into_any_element();
                 };
                 let tab_id = tab.id;
-                for (id, label, key) in [
-                    ("sort-name", "按名称", SortKey::Name),
-                    ("sort-size", "按大小", SortKey::Size),
-                    ("sort-packed", "按压缩后大小", SortKey::Compressed),
-                    ("sort-modified", "按修改日期", SortKey::Modified),
+                for key in [
+                    SortKey::Name,
+                    SortKey::Size,
+                    SortKey::Compressed,
+                    SortKey::Modified,
+                    SortKey::Kind,
                 ] {
                     let selected = tab.sort_key == key;
                     items.push(context_item(
-                        id,
-                        label,
+                        ElementId::Name(SharedString::from(format!("sort-{}", key.label()))),
+                        &format!("按{}", key.label()),
                         if selected {
                             AppIcon::Check
                         } else {
@@ -2321,7 +2517,27 @@ impl ZipBoxApp {
                         MenuItemState::Enabled,
                         cx.listener(move |this, _, window, cx| {
                             this.close_menu(window, cx);
-                            this.set_sort(tab_id, key);
+                            this.set_sort_key(tab_id, key);
+                            this.list_focus.focus(window, cx);
+                            cx.notify();
+                        }),
+                    ));
+                }
+                items.push(menu_separator(palette));
+                for (id, label, asc, icon) in [
+                    ("sort-ascending", "升序", true, AppIcon::ArrowUp),
+                    ("sort-descending", "降序", false, AppIcon::ArrowDown),
+                ] {
+                    let selected = tab.sort_asc == asc;
+                    items.push(context_item(
+                        id,
+                        label,
+                        if selected { AppIcon::Check } else { icon },
+                        None,
+                        MenuItemState::Enabled,
+                        cx.listener(move |this, _, window, cx| {
+                            this.close_menu(window, cx);
+                            this.set_sort_direction(tab_id, asc);
                             this.list_focus.focus(window, cx);
                             cx.notify();
                         }),
@@ -2712,8 +2928,17 @@ impl ZipBoxApp {
                             );
                         }
                     }));
+                let open_external = kit_button("quicklook-open-external")
+                    .ghost()
+                    .small()
+                    .label("打开")
+                    .tooltip("用默认应用打开")
+                    .accessibility_label("用默认应用打开")
+                    .icon(Icon::new(AppIcon::SquareArrowOutUpRight).size(px(12.0)))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_quick_look_external(cx)));
                 h_flex()
                     .gap(px(8.0))
+                    .child(open_external)
                     .child(if can_edit { extract } else { extract.primary() })
                     .when(can_edit, |this| {
                         this.child(
@@ -3143,6 +3368,9 @@ impl ZipBoxApp {
                     this.close_file_picker(window, cx)
                 }),
             )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.on_picker_key_down(event, window, cx)
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.close_file_picker(window, cx)),
@@ -3243,6 +3471,20 @@ impl ZipBoxApp {
             return div().into_any_element();
         };
         let archive = tab.archive();
+        let base_path = tab
+            .stack
+            .first()
+            .map(|level| level.archive.display_path.clone())
+            .unwrap_or_else(|| archive.display_path.clone());
+        let base_parent = base_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let here_dir = base_parent.to_string_lossy().to_string();
+        let folder_dir = unique_dir(&base_parent.join(archive_stem(&base_path)))
+            .to_string_lossy()
+            .to_string();
         let selected_count = modal.selected.len();
         let dest = Path::new(dest_text.trim());
         let dest_exists = dest.is_dir();
@@ -3354,6 +3596,46 @@ impl ZipBoxApp {
                                     .label("浏览…")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.pick_extract_dest(window, cx)
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.0))
+                            .child(
+                                kit_button("extract-preset-here")
+                                    .ghost()
+                                    .small()
+                                    .label("压缩包所在目录")
+                                    .on_click(cx.listener({
+                                        let directory = here_dir.clone();
+                                        move |this, _, window, cx| {
+                                            if let Some(Modal::Extract(modal)) = &mut this.modal {
+                                                modal.dest.update(cx, |state, cx| {
+                                                    state.set_value(directory.clone(), window, cx)
+                                                });
+                                                modal.error = None;
+                                            }
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                kit_button("extract-preset-folder")
+                                    .ghost()
+                                    .small()
+                                    .label("同名文件夹")
+                                    .on_click(cx.listener({
+                                        let directory = folder_dir.clone();
+                                        move |this, _, window, cx| {
+                                            if let Some(Modal::Extract(modal)) = &mut this.modal {
+                                                modal.dest.update(cx, |state, cx| {
+                                                    state.set_value(directory.clone(), window, cx)
+                                                });
+                                                modal.error = None;
+                                            }
+                                            cx.notify();
+                                        }
                                     })),
                             ),
                     )

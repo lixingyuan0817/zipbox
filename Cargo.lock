@@ -9302,6 +9302,7 @@ dependencies = [
  "filetime",
  "flate2",
  "iso9660_simple",
+ "serde",
  "sevenz-rust2",
  "tar",
  "tempfile",
