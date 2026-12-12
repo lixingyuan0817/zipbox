@@ -124,7 +124,10 @@ fn main() {
                 }
                 if let Some(cx) = launched.borrow().as_ref() {
                     cx.spawn(async move |cx| {
-                        cx.update(|cx| open_archive_window(paths, cx));
+                        cx.update(|cx| {
+                            open_archive_window(paths, cx);
+                            cx.activate(true);
+                        });
                     })
                     .detach();
                 } else {
@@ -141,6 +144,8 @@ fn main() {
     app.run(move |cx| {
         let launched_at_login = platform::launched_at_login();
         gpui_kit::init(cx);
+        #[cfg(target_os = "macos")]
+        cx.set_activation_policy(ActivationPolicy::Accessory);
         cx.set_global(settings);
         cx.set_window_appearance(match appearance {
             AppearanceMode::System => None,
