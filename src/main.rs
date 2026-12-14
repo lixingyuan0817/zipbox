@@ -344,7 +344,7 @@ fn open_island_window(
                 size(px(staging::PANEL_WIDTH), px(staging::PANEL_HEIGHT)),
                 cx,
             )),
-            window_min_size: Some(size(px(400.0), px(260.0))),
+            window_min_size: Some(size(px(staging::PANEL_WIDTH), px(staging::PANEL_HEIGHT))),
             window_background: WindowBackgroundAppearance::Opaque,
             show: show_panel,
             focus: show_panel,

@@ -14,8 +14,8 @@ use crate::platform::{self, IslandDragEvent};
 
 pub(crate) const FEED_WIDTH: f32 = 228.0;
 pub(crate) const FEED_HEIGHT: f32 = 80.0;
-pub(crate) const PANEL_WIDTH: f32 = 480.0;
-pub(crate) const PANEL_HEIGHT: f32 = 340.0;
+pub(crate) const PANEL_WIDTH: f32 = 440.0;
+pub(crate) const PANEL_HEIGHT: f32 = 588.0;
 pub(crate) const TOP_MARGIN: f32 = 8.0;
 pub(crate) const MAX_ITEMS: usize = 200;
 
@@ -113,7 +113,12 @@ pub(crate) struct StagingStore {
     pub hint: Option<HintKind>,
     pub drag_active: bool,
     pub confirm_clear: bool,
-    pub compress_menu: bool,
+    pub more_menu: bool,
+    pub title_menu: bool,
+    pub list_open: bool,
+    pub preview_id: Option<u64>,
+    pub name: Option<String>,
+    pub level: engine::CompressionLevel,
     pub job: Option<StagingJob>,
     pub result: Option<StagingResult>,
     pub session: Option<DragSession>,
@@ -143,7 +148,12 @@ impl Global for IslandWindowState {}
 pub(crate) fn init(cx: &mut App) -> Entity<StagingStore> {
     cx.set_global(IslandEnabled(false));
     cx.set_global(IslandWindowState::default());
+    let level = cx
+        .try_global::<crate::settings::Settings>()
+        .map(|settings| settings.compression_level)
+        .unwrap_or_default();
     let store = cx.new(|_| StagingStore::new());
+    store.update(cx, |store, _| store.level = level);
     cx.set_global(GlobalStaging(store.clone()));
     store
 }
@@ -369,7 +379,7 @@ pub(crate) fn pointer_up(cx: &mut App, over_island: bool) {
             } else {
                 store.update(cx, |store, cx| {
                     store.session = None;
-                    store.compress_menu = false;
+                    store.more_menu = false;
                     cx.notify();
                 });
             }
@@ -725,7 +735,12 @@ impl StagingStore {
             hint: None,
             drag_active: false,
             confirm_clear: false,
-            compress_menu: false,
+            more_menu: false,
+            title_menu: false,
+            list_open: false,
+            preview_id: None,
+            name: None,
+            level: engine::CompressionLevel::Normal,
             job: None,
             result: None,
             session: None,
@@ -778,7 +793,10 @@ impl StagingStore {
         self.hint = None;
         self.drag_active = false;
         self.confirm_clear = false;
-        self.compress_menu = false;
+        self.more_menu = false;
+        self.title_menu = false;
+        self.list_open = false;
+        self.preview_id = None;
         self.feed_hover = false;
         self.feed_chomp = false;
         self.container_hover = false;
@@ -786,7 +804,7 @@ impl StagingStore {
 
     fn queue_drop(&mut self, paths: Vec<PathBuf>, extracted: bool, cx: &mut Context<Self>) {
         self.result = None;
-        self.compress_menu = false;
+        self.more_menu = false;
         let temp = if extracted {
             match self.extraction_directory() {
                 Ok(temp) => Some(temp),
@@ -873,9 +891,14 @@ impl StagingStore {
         if item.extracted {
             remove_path(&item.path);
         }
+        if self.preview_id == Some(id) {
+            self.preview_id = None;
+        }
         if self.items.is_empty() {
             self.result = None;
             self.confirm_clear = false;
+            self.list_open = false;
+            self.preview_id = None;
         }
         cx.notify();
     }
@@ -890,7 +913,11 @@ impl StagingStore {
         self.hint = None;
         self.drag_active = false;
         self.confirm_clear = false;
-        self.compress_menu = false;
+        self.more_menu = false;
+        self.title_menu = false;
+        self.list_open = false;
+        self.preview_id = None;
+        self.name = None;
         self.result = None;
         self.presentation = IslandPresentation::Hidden;
         self.feed_hover = false;
@@ -1070,7 +1097,6 @@ impl StagingStore {
     pub(crate) fn start_compression(
         &mut self,
         format: engine::CreateFormat,
-        dest: PathBuf,
         cx: &mut Context<Self>,
     ) {
         if self.job.is_some() || self.items.iter().any(|item| item.pending) {
@@ -1096,10 +1122,21 @@ impl StagingStore {
             return;
         }
 
+        let name = self.archive_name();
+        let parent = self
+            .items
+            .iter()
+            .find(|item| !item.extracted)
+            .and_then(|item| item.path.parent().map(Path::to_path_buf))
+            .or_else(dirs::download_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
         let extension = format.extension();
-        let mut final_dest = dest;
-        if final_dest.extension().is_none() {
-            final_dest.set_extension(extension);
+        let mut final_dest = parent.join(format!("{name}.{extension}"));
+        for index in 2.. {
+            if !final_dest.exists() {
+                break;
+            }
+            final_dest = parent.join(format!("{name} ({index}).{extension}"));
         }
         let settings = cx
             .try_global::<crate::settings::Settings>()
@@ -1109,7 +1146,7 @@ impl StagingStore {
             sources,
             dest: final_dest.clone(),
             format,
-            level: settings.compression_level,
+            level: self.level,
             zip_method: settings.compression_method,
             password: None,
             split_bytes: None,
@@ -1118,7 +1155,7 @@ impl StagingStore {
         };
         let title = format!("正在压缩为 {}", format.label());
         self.result = None;
-        self.compress_menu = false;
+        self.more_menu = false;
         let progress = Arc::new(Mutex::new(ProgressUpdate {
             current: "准备压缩…".to_string(),
             ..Default::default()
@@ -1294,25 +1331,26 @@ fn remove_path(path: &Path) {
     }
 }
 
-pub(crate) fn suggested_destination(cx: &App) -> (PathBuf, String) {
-    let store = store(cx);
-    let store = store.read(cx);
-    let parent = store
-        .items
-        .iter()
-        .find(|item| !item.extracted)
-        .and_then(|item| item.path.parent().map(Path::to_path_buf))
-        .or_else(dirs::download_dir)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let name = match store.items.as_slice() {
-        [item] if !item.is_dir => item
-            .path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "归档".to_string()),
-        _ => "暂存文件".to_string(),
-    };
-    (parent, name)
+impl StagingStore {
+    pub(crate) fn archive_name(&self) -> String {
+        if let Some(name) = &self.name {
+            return name.clone();
+        }
+        match self.items.as_slice() {
+            [item] if !item.is_dir => item
+                .path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "归档".to_string()),
+            _ => "暂存文件".to_string(),
+        }
+    }
+
+    pub(crate) fn set_name(&mut self, name: &str, cx: &mut Context<Self>) {
+        let trimmed = name.trim();
+        self.name = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        cx.notify();
+    }
 }
 
 #[cfg(test)]
