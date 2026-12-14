@@ -1,8 +1,8 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::assets::IconName as AppIcon;
-use gpui_kit::base::{Spring, animation::cubic_bezier, spring};
+use gpui_kit::base::{Spring, Transition, TransitionState, animation::cubic_bezier, spring};
 use gpui_kit::component::{
     Icon, StyledExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
@@ -12,7 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use zipbox_engine::{CreateFormat, ProgressUpdate};
 
-use super::components::{icon_button, kit_button};
+use super::components::{MOTION_FADE, MOTION_FAST, icon_button, kit_button};
 use crate::platform;
 use crate::staging::{
     self, HintKind, IslandMorph, IslandPresentation, StagingItem, StagingJob, StagingStore,
@@ -29,9 +29,63 @@ const ROW_HEIGHT: f32 = 32.0;
 const FEED_BLACK: u32 = 0x0B0B0C;
 const CAT_CREAM: u32 = 0xF6D8A8;
 
-const CAT_IDLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><path d="M7 12 6 3l10 6z" fill="#F6D8A8"/><path d="M33 12l1-9-10 6z" fill="#F6D8A8"/><rect x="6" y="8" width="28" height="27" rx="13" fill="#F6D8A8"/><path d="M2 22h5M2 26h5M38 22h-5M38 26h-5" stroke="#F6D8A8" stroke-opacity=".5" stroke-width="1.2" stroke-linecap="round"/><circle cx="11.5" cy="26" r="1.6" fill="#F2A6A6" fill-opacity=".6"/><circle cx="28.5" cy="26" r="1.6" fill="#F2A6A6" fill-opacity=".6"/><circle cx="15.5" cy="20.5" r="3.6" fill="#141416"/><circle cx="24.5" cy="20.5" r="3.6" fill="#141416"/><path d="M20 24.5l-1.5 1.5h3z" fill="#F2A6A6"/><path d="M18 28.5c1 1 3 1 4 0" stroke="#141416" stroke-width="1.4" stroke-linecap="round" fill="none"/></svg>"##;
+fn reveal(progress: f32, start: f32, end: f32) -> f32 {
+    let t = ((progress - start) / (end - start)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
 
-const CAT_HAPPY_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><path d="M7 12 6 3l10 6z" fill="#F6D8A8"/><path d="M33 12l1-9-10 6z" fill="#F6D8A8"/><rect x="6" y="8" width="28" height="27" rx="13" fill="#F6D8A8"/><path d="M2 22h5M2 26h5M38 22h-5M38 26h-5" stroke="#F6D8A8" stroke-opacity=".5" stroke-width="1.2" stroke-linecap="round"/><circle cx="11.5" cy="26" r="1.6" fill="#F2A6A6" fill-opacity=".6"/><circle cx="28.5" cy="26" r="1.6" fill="#F2A6A6" fill-opacity=".6"/><circle cx="15.5" cy="20.5" r="3.6" fill="#141416"/><circle cx="24.5" cy="20.5" r="3.6" fill="#141416"/><path d="M20 24.5l-1.5 1.5h3z" fill="#F2A6A6"/><ellipse cx="20" cy="29" rx="2.6" ry="3" fill="#141416"/><ellipse cx="20" cy="30.5" rx="1.4" ry="1.1" fill="#F2A6A6"/></svg>"##;
+fn morph_opacities(progress: f32) -> (f32, f32, f32) {
+    let feed = 1.0 - reveal(progress, 0.08, 0.50);
+    let panel = reveal(progress, 0.20, 0.58);
+    let list = reveal(progress, 0.28, 0.70);
+    (feed, panel, list)
+}
+
+// GPUI draws SVGs as single-color masks. Keep the markings separate from
+// the silhouette and animate the eyes and mouth in the same 40px coordinates.
+const CAT_HEAD: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
+    <path d="M7 14 6 3Q6 2 7 3L17 9ZM33 14 34 3Q34 2 33 3L23 9Z"/>
+    <rect x="6" y="8" width="28" height="27" rx="13"/>
+    <path d="M2 22l5 1M2 27l5-1M38 22l-5 1M38 27l-5-1" stroke="black" stroke-opacity=".7" stroke-width="1.3" stroke-linecap="round"/>
+</svg>"#;
+const CAT_MARKINGS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
+    <path d="M8 6l5 3-4 2ZM32 6l-5 3 4 2Z" opacity=".8"/>
+    <ellipse cx="11" cy="25.5" rx="2.4" ry="1.5" opacity=".65"/>
+    <ellipse cx="29" cy="25.5" rx="2.4" ry="1.5" opacity=".65"/>
+    <path d="M18 24h4q-2 3.6-4 0"/>
+</svg>"#;
+const CAT_SMILE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
+    <path d="M16.5 28q1.7 2.4 3.5 0 1.8 2.4 3.5 0" stroke="black" stroke-width="1.5" stroke-linecap="round" fill="none"/>
+</svg>"#;
+const CAT_SQUINT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
+    <path d="M11.5 21q3-4 6 0M22.5 21q3-4 6 0" stroke="black" stroke-width="1.9" stroke-linecap="round" fill="none"/>
+</svg>"#;
+
+fn blink_amount(elapsed: Duration) -> f32 {
+    let t = elapsed.as_secs_f32();
+    reveal(t, 0.0, 0.055) - reveal(t, 0.075, 0.175)
+}
+
+fn gaze_direction(x: f32, y: f32, feeding: bool) -> (f32, f32) {
+    // Both native monitors report coordinates relative to the window center.
+    // The cat sits to the left and above that center in the pill.
+    let (x, y) = if feeding {
+        ((x + 0.50) * 2.2, (y + 0.30) * 1.2)
+    } else {
+        (x * 1.5, y)
+    };
+    let length = x.hypot(y).max(1.0);
+    (x / length, y / length)
+}
+
+#[derive(Clone, Copy)]
+struct CatMotion {
+    gaze_x: f32,
+    gaze_y: f32,
+    blink: f32,
+    attention: f32,
+    bite: f32,
+}
 
 fn white(alpha: f32) -> Hsla {
     color(0xFFFFFF, alpha)
@@ -68,10 +122,11 @@ pub(crate) struct IslandView {
     _appearance_subscription: Subscription,
     _blink_task: Task<()>,
     drop_over: bool,
-    blink: bool,
+    blink_started: Option<Instant>,
     feeding: bool,
+    visibility: TransitionState<f32>,
     feed_size: Size<Pixels>,
-    feed_top: Pixels,
+    feed_appearance: f32,
     titlebar_drag_armed: bool,
     focus: FocusHandle,
 }
@@ -89,41 +144,38 @@ impl IslandView {
             let _ = appearance.update(cx, |_, cx| cx.notify());
         });
         let blink_task = cx.spawn_in(window, async move |this, cx| {
-            loop {
+            for delay in [2600, 4300, 3700, 5100].into_iter().cycle() {
                 cx.background_executor()
-                    .timer(Duration::from_millis(4600))
+                    .timer(Duration::from_millis(delay))
                     .await;
-                let visible = this
-                    .update(cx, |this, cx| {
-                        let store = staging::store(cx);
-                        if store.read(cx).presentation == IslandPresentation::Hidden {
-                            return false;
-                        }
-                        this.blink = true;
+                let _ = this.update(cx, |this, cx| {
+                    let store = staging::store(cx);
+                    let state = store.read(cx);
+                    let resting = match state.presentation {
+                        IslandPresentation::Feeding => !state.feed_hover && !state.feed_chomp,
+                        IslandPresentation::Panel => state.items.is_empty() && !state.drag_active,
+                        IslandPresentation::Hidden => false,
+                    };
+                    if resting && !this.drop_over && !cx.reduce_motion() {
+                        this.blink_started = Some(Instant::now());
                         cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
-                if visible {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(130))
-                        .await;
-                    let _ = this.update(cx, |this, cx| {
-                        this.blink = false;
-                        cx.notify();
-                    });
-                }
+                    }
+                });
             }
         });
+        // GPUI adopts the first sample immediately. Seed it before the first draw.
+        let visibility = TransitionState::default();
+        visibility.sample(0.0, Transition::new(Duration::ZERO), window, cx);
         Self {
             _subscription: subscription,
             _appearance_subscription: appearance_subscription,
             _blink_task: blink_task,
             drop_over: false,
-            blink: false,
+            blink_started: None,
             feeding,
+            visibility,
             feed_size: size(px(172.0), px(46.0)),
-            feed_top: px(4.0),
+            feed_appearance: 0.0,
             titlebar_drag_armed: false,
             focus,
         }
@@ -200,101 +252,181 @@ impl IslandView {
         crate::open_configuration_window(cx);
     }
 
-    fn cat_face(
-        &self,
-        scale: f32,
-        excited: bool,
-        chomp: bool,
-        blink: bool,
-        eye_x: f32,
-        eye_y: f32,
-    ) -> AnyElement {
-        let svg = if excited && !chomp {
-            CAT_HAPPY_SVG
-        } else {
-            CAT_IDLE_SVG
-        };
-        let size = 40.0 * scale;
-        let pupil = 3.0 * scale;
-        let offset_x = eye_x * 1.6 * scale;
-        let offset_y = eye_y * 1.4 * scale;
-        let closed = chomp || blink;
-        let eye = move |center_x: f32| {
-            if closed {
-                div()
-                    .absolute()
-                    .left(px((center_x - 1.5) * scale + offset_x * 0.4))
-                    .top(px(20.5 * scale - 0.6 * scale))
-                    .w(px(3.0 * scale))
-                    .h(px(1.1 * scale))
-                    .rounded_full()
-                    .bg(color(CAT_CREAM, 1.0))
-                    .into_any_element()
-            } else {
-                div()
-                    .absolute()
-                    .left(px((center_x - 1.5) * scale + offset_x))
-                    .top(px((20.5 - 1.5) * scale + offset_y))
-                    .size(px(pupil))
-                    .rounded_full()
-                    .bg(color(CAT_CREAM, 1.0))
-                    .into_any_element()
-            }
-        };
-        div()
-            .relative()
-            .w(px(size))
-            .h(px(size))
-            .flex_shrink_0()
-            .child(Icon::default().data(svg).size(px(size)))
-            .child(eye(15.5))
-            .child(eye(24.5))
-            .into_any_element()
-    }
-
-    fn render_feeding(
+    fn cat_motion(
         &mut self,
         store: &Entity<StagingStore>,
-        eye_x: f32,
-        eye_y: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (excited, chomp, hint, morphing) = {
-            let state = store.read(cx);
-            (
-                self.drop_over || state.feed_hover,
-                state.feed_chomp || state.presentation == IslandPresentation::Panel,
-                state.hint,
-                state.morph.is_some(),
-            )
+    ) -> CatMotion {
+        let state = store.read(cx);
+        let biting =
+            self.feeding && (state.feed_chomp || state.presentation == IslandPresentation::Panel);
+        let hovered = if self.feeding {
+            state.feed_hover
+        } else {
+            state.container_hover
         };
-        let hover = spring(
-            "feed-hover",
-            if excited && !chomp { 1.0 } else { 0.0 },
-            Spring::new(Duration::from_millis(170))
-                .with_damping(0.88)
-                .with_epsilon(0.002),
+        let attentive = state.drag_active && (self.drop_over || hovered) && !biting;
+        let cat_visible = if self.feeding {
+            state.drag_active && !biting
+        } else {
+            state.items.is_empty()
+        };
+        let watching = cat_visible && !cx.reduce_motion();
+        let (x, y) = if watching {
+            gaze_direction(state.eye_x, state.eye_y, self.feeding)
+        } else {
+            (0.0, 0.0)
+        };
+        let attention = spring(
+            "cat-attention",
+            if attentive { 1.0 } else { 0.0 },
+            Spring::new(Duration::from_millis(180)).with_damping(0.82),
             window,
             cx,
         )
         .clamp(0.0, 1.0);
         let bite = spring(
-            "feed-bite",
-            if chomp { 1.0 } else { 0.0 },
-            Spring::new(Duration::from_millis(120))
-                .with_damping(0.7)
-                .with_epsilon(0.002),
+            "cat-bite",
+            if biting { 1.0 } else { 0.0 },
+            Spring::new(Duration::from_millis(160)).with_damping(0.85),
             window,
             cx,
         )
         .clamp(0.0, 1.0);
-        let width = 172.0 + 22.0 * hover - 8.0 * bite;
-        let height = 46.0 + 8.0 * hover - 6.0 * bite;
-        if store.read(cx).morph.is_none() {
+
+        let tracking = Spring::new(Duration::from_millis(125)).with_epsilon(0.003);
+        let gaze_x = spring("cat-eye-x", x, tracking, window, cx);
+        let gaze_y = spring("cat-eye-y", y, tracking, window, cx);
+        let blink = match self.blink_started.map(|start| start.elapsed()) {
+            Some(elapsed) if elapsed < Duration::from_millis(175) && !attentive && watching => {
+                window.request_animation_frame();
+                blink_amount(elapsed)
+            }
+            _ => {
+                self.blink_started = None;
+                0.0
+            }
+        };
+        CatMotion {
+            gaze_x,
+            gaze_y,
+            blink,
+            attention,
+            bite,
+        }
+    }
+
+    fn cat_face(&self, size: f32, motion: CatMotion) -> AnyElement {
+        let CatMotion {
+            gaze_x,
+            gaze_y,
+            blink,
+            attention,
+            bite,
+        } = motion;
+        let scale = size / 40.0;
+        let ink = color(0x241D20, 1.0);
+        let layer = |data: &'static [u8], tint: Hsla| {
+            svg()
+                .data(data)
+                .absolute()
+                .top_0()
+                .left_0()
+                .size(px(size))
+                .text_color(tint)
+        };
+        let open = (1.0 - blink) * (1.0 - bite);
+        let eye = |center_x: f32| {
+            let width = 6.5 + 0.8 * attention;
+            let height = 1.5 + (5.5 + 1.1 * attention) * open;
+            let x = center_x + 1.65 * gaze_x * open;
+            let y = 20.0 + 1.35 * gaze_y * open;
+            div()
+                .absolute()
+                .left(px((x - width / 2.0) * scale))
+                .top(px((y - height / 2.0) * scale))
+                .w(px(width * scale))
+                .h(px(height * scale))
+                .rounded_full()
+                .bg(ink)
+                .opacity(1.0 - bite)
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(1.3 * scale))
+                        .top(px(1.2 * scale))
+                        .size(px((2.2 + 0.6 * attention) * scale))
+                        .rounded_full()
+                        .bg(white(reveal(open, 0.45, 1.0))),
+                )
+        };
+
+        // Lift on approach and nod once as the bite settles.
+        let nod = 4.0 * bite * (1.0 - bite);
+        let mouth = attention * (1.0 - bite);
+        div()
+            .relative()
+            .top(px((3.4 * nod - 1.6 * attention) * scale))
+            .size(px(size))
+            .flex_shrink_0()
+            .child(layer(CAT_HEAD, color(CAT_CREAM, 1.0)))
+            .child(layer(
+                CAT_MARKINGS,
+                color(0xE48080, 0.74 + 0.26 * attention),
+            ))
+            .child(eye(14.5))
+            .child(eye(25.5))
+            .child(layer(CAT_SQUINT, ink.opacity(bite)))
+            .child(layer(CAT_SMILE, ink.opacity(1.0 - mouth)))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(16.7 * scale))
+                    .top(px(26.6 * scale))
+                    .w(px(6.6 * scale))
+                    .h(px((2.0 + 3.7 * mouth) * scale))
+                    .rounded_full()
+                    .bg(ink)
+                    .opacity(mouth)
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(0.6 * scale))
+                            .left(px(1.6 * scale))
+                            .w(px(3.4 * scale))
+                            .h(px(2.0 * mouth * scale))
+                            .rounded_full()
+                            .bg(color(0xF28C96, 1.0)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn feed_top(&self) -> Pixels {
+        px(4.0 - (1.0 - self.feed_appearance) * 6.0)
+    }
+
+    fn render_feeding(
+        &mut self,
+        store: &Entity<StagingStore>,
+        motion: CatMotion,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let state = store.read(cx);
+        let chomp = state.feed_chomp || state.presentation == IslandPresentation::Panel;
+        let excited = state.drag_active && (self.drop_over || state.feed_hover);
+        let hint = state.hint;
+        let morphing = state.morph.is_some();
+        let hover = motion.attention;
+        let bite = motion.bite;
+        let scale = 0.95 + 0.05 * self.feed_appearance;
+        let width = (172.0 + 22.0 * hover - 8.0 * bite) * scale;
+        let height = (46.0 + 8.0 * hover - 6.0 * bite) * scale;
+        if !morphing {
             self.feed_size = size(px(width), px(height));
         }
-        let cat_size = 34.0 + 5.0 * hover;
+        let cat_size = (34.0 + 5.0 * hover) * scale;
         let title = if chomp {
             "好吃！"
         } else if excited {
@@ -321,7 +453,7 @@ impl IslandView {
                 this.rounded(px(height / 2.0))
                     .bg(color(FEED_BLACK, 1.0))
                     .border_1()
-                    .border_color(if excited { amber(0.60) } else { white(0.10) })
+                    .border_color(white(1.0).blend(amber(hover)).alpha(0.10 + 0.50 * hover))
                     .shadow_lg()
             })
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
@@ -343,7 +475,7 @@ impl IslandView {
             .px(px(12.0))
             .gap(px(9.0))
             .items_center()
-            .child(self.cat_face(cat_size / 40.0, excited, chomp, self.blink, eye_x, eye_y))
+            .child(self.cat_face(cat_size, motion))
             .child(
                 v_flex()
                     .min_w_0()
@@ -353,7 +485,7 @@ impl IslandView {
                             .truncate()
                             .text_size(px(13.0))
                             .font_medium()
-                            .text_color(white(0.96))
+                            .text_color(white(0.96).blend(amber(0.85 * hover)))
                             .child(title),
                     )
                     .child(
@@ -369,25 +501,19 @@ impl IslandView {
 
     fn render_morph(
         &mut self,
-        morph: IslandMorph,
+        morph: &IslandMorph,
         palette: Palette,
         store: &Entity<StagingStore>,
-        eye_x: f32,
-        eye_y: f32,
+        motion: CatMotion,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let linear = (morph.started.elapsed().as_secs_f32()
-            / staging::ISLAND_MORPH_DURATION.as_secs_f32())
-        .clamp(0.0, 1.0);
-        if linear < 1.0 {
-            window.request_animation_frame();
-        }
+        let linear = morph.progress(window, cx);
         let phase = cubic_bezier(0.25, 0.65, 0.25, 1.0)(linear);
         let from = Bounds::new(
             point(
                 morph.source.origin.x + (morph.source.size.width - self.feed_size.width) / 2.0,
-                morph.source.origin.y + self.feed_top,
+                morph.source.origin.y + self.feed_top(),
             ),
             self.feed_size,
         );
@@ -403,13 +529,12 @@ impl IslandView {
             ),
         );
         let radius = lerp(from.size.height / 2.0, px(RADIUS_SURFACE));
-        let feed_alpha = (1.0 - linear / 0.36).clamp(0.0, 1.0);
-        let panel_alpha = ((linear - 0.32) / 0.54).clamp(0.0, 1.0);
+        let (feed_alpha, panel_alpha, list_alpha) = morph_opacities(linear);
         let color_phase = ((linear - 0.10) / 0.55).clamp(0.0, 1.0);
         let background = color(FEED_BLACK, 1.0).blend(palette.background.alpha(color_phase));
-        let feed = (feed_alpha > 0.0).then(|| self.render_feeding(store, eye_x, eye_y, window, cx));
+        let feed = (feed_alpha > 0.0).then(|| self.render_feeding(store, motion, cx));
         let panel = (panel_alpha > 0.0)
-            .then(|| self.render_panel(palette, store, eye_x, eye_y, radius, cx));
+            .then(|| self.render_panel(palette, store, motion, radius, list_alpha, cx));
         div()
             .size_full()
             .relative()
@@ -458,7 +583,9 @@ impl IslandView {
     ) -> AnyElement {
         let id = item.id;
         let name = item.name.clone();
-        let meta = if item.missing {
+        let meta = if item.pending {
+            "正在添加…".to_string()
+        } else if item.missing {
             "已失效".to_string()
         } else if item.is_dir {
             "文件夹".to_string()
@@ -519,7 +646,7 @@ impl IslandView {
                     })
                     .child(meta),
             )
-            .when(!busy, |this| this.child(remove))
+            .when(!busy && !item.pending, |this| this.child(remove))
             .into_any_element()
     }
 
@@ -782,20 +909,18 @@ impl IslandView {
         &self,
         palette: Palette,
         store: &Entity<StagingStore>,
-        eye_x: f32,
-        eye_y: f32,
+        motion: CatMotion,
         radius: Pixels,
+        list_alpha: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = store.read(cx);
         let busy = state.job.is_some();
         let confirm = state.confirm_clear;
-        let drag_active = state.drag_active;
         let menu_open = state.compress_menu;
         let count = state.items.len();
+        let pending = state.items.iter().any(|item| item.pending);
         let alone = cx.windows().len() <= 1;
-        let drop_target = self.drop_over || state.container_hover;
-        let excited = drop_target && drag_active;
 
         let app_icon = div()
             .size(px(24.0))
@@ -925,9 +1050,11 @@ impl IslandView {
                 .into_any_element()
         };
 
-        let drag_banner = (drag_active && drop_target).then(|| {
+        let drag_banner = (motion.attention > 0.0).then(|| {
             h_flex()
-                .h(px(26.0))
+                .h(px(26.0 * motion.attention))
+                .overflow_hidden()
+                .opacity(motion.attention)
                 .mx(px(10.0))
                 .px(px(10.0))
                 .gap(px(6.0))
@@ -959,9 +1086,12 @@ impl IslandView {
             .w_full()
             .px(px(10.0))
             .py(px(6.0))
-            .gap(px(1.0))
-            .overflow_y_scroll()
-            .when(busy || confirm, |this| this.opacity(0.45));
+            .overflow_hidden()
+            .opacity(if busy || confirm {
+                0.45 * list_alpha
+            } else {
+                list_alpha
+            });
         if state.items.is_empty() {
             list = list.child(
                 v_flex()
@@ -969,7 +1099,7 @@ impl IslandView {
                     .items_center()
                     .justify_center()
                     .gap(px(4.0))
-                    .child(self.cat_face(1.15, excited, false, self.blink, eye_x, eye_y))
+                    .child(self.cat_face(46.0, motion))
                     .child(
                         div()
                             .text_size(px(TEXT_CAPTION))
@@ -984,9 +1114,28 @@ impl IslandView {
                     ),
             );
         } else {
-            for item in &state.items {
-                list = list.child(self.render_item_row(item, busy || confirm, palette, cx));
-            }
+            let store = store.clone();
+            list = list.child(
+                uniform_list(
+                    "island-rows",
+                    count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                        let items = &store.read(cx).items;
+                        range
+                            .filter_map(|index| items.get(index))
+                            .map(|item| {
+                                div().pb(px(1.0)).child(this.render_item_row(
+                                    item,
+                                    busy || confirm,
+                                    palette,
+                                    cx,
+                                ))
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .size_full(),
+            );
         }
 
         let result_row = self.render_result(store, palette, cx);
@@ -1048,7 +1197,9 @@ impl IslandView {
                             "拖入文件可继续添加"
                         }),
                 )
-                .when(!confirm && count > 0, |this| this.child(compress))
+                .when(!confirm && !pending && count > 0, |this| {
+                    this.child(compress)
+                })
                 .into_any_element()
         };
 
@@ -1105,50 +1256,45 @@ impl Render for IslandView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = staging::store(cx);
         let presentation = store.read(cx).presentation;
-        let appear = spring(
-            "island-appear",
-            if presentation == IslandPresentation::Hidden {
-                0.0
+        let appear = if self.feeding {
+            let (target, duration) = if presentation == IslandPresentation::Hidden {
+                self.drop_over = false;
+                (0.0, staging::FEED_EXIT_DURATION)
             } else {
-                1.0
-            },
-            Spring::new(Duration::from_millis(300)).with_epsilon(0.002),
-            window,
-            cx,
-        )
-        .clamp(0.0, 1.0);
-        let eye_x = spring(
-            "cat-eye-x",
-            store.read(cx).eye_x,
-            Spring::new(Duration::from_millis(140)).with_epsilon(0.001),
-            window,
-            cx,
-        )
-        .clamp(-1.0, 1.0);
-        let eye_y = spring(
-            "cat-eye-y",
-            store.read(cx).eye_y,
-            Spring::new(Duration::from_millis(140)).with_epsilon(0.001),
-            window,
-            cx,
-        )
-        .clamp(-1.0, 1.0);
+                (1.0, MOTION_FAST)
+            };
+            self.visibility
+                .sample(target, Transition::new(duration), window, cx)
+                .value
+        } else if cfg!(target_os = "windows") {
+            self.visibility
+                .sample(1.0, Transition::new(MOTION_FADE), window, cx)
+                .value
+        } else {
+            1.0
+        };
+        let motion = self.cat_motion(&store, window, cx);
 
         let palette = Palette::new(matches!(
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         ));
-        let morph = store.read(cx).morph;
+        let morph = store.read(cx).morph.clone();
         if self.feeding
             && let Some(morph) = morph
         {
-            return self.render_morph(morph, palette, &store, eye_x, eye_y, window, cx);
+            return self.render_morph(&morph, palette, &store, motion, window, cx);
         }
         let content = if self.feeding {
-            self.feed_top = px(4.0 + (1.0 - appear) * 6.0);
-            self.render_feeding(&store, eye_x, eye_y, window, cx)
+            self.feed_appearance = appear;
+            self.render_feeding(&store, motion, cx)
         } else {
-            self.render_panel(palette, &store, eye_x, eye_y, px(0.0), cx)
+            let panel = self.render_panel(palette, &store, motion, px(0.0), 1.0, cx);
+            div()
+                .size_full()
+                .opacity(appear)
+                .child(panel)
+                .into_any_element()
         };
 
         let mut root = div()
@@ -1159,7 +1305,7 @@ impl Render for IslandView {
             .items_start()
             .relative()
             .when(self.feeding, |this| {
-                this.pt(px(4.0)).px(px(6.0)).top(px((1.0 - appear) * 6.0))
+                this.px(px(6.0)).top(self.feed_top()).opacity(appear)
             })
             .when(!self.feeding, |this| {
                 this.bg(palette.background)
@@ -1184,14 +1330,17 @@ impl Render for IslandView {
             .on_file_drop_exit(cx.listener(|this, _event: &FileDropEvent, _, cx| {
                 this.set_drop_over(false, cx);
             }))
-            .on_mouse_move(cx.listener(|_this, event: &MouseMoveEvent, window, cx| {
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                let store = staging::store(cx);
+                if cx.reduce_motion() || (!this.feeding && !store.read(cx).items.is_empty()) {
+                    return;
+                }
                 let size = window.viewport_size();
                 if size.width <= px(0.0) || size.height <= px(0.0) {
                     return;
                 }
                 let eye_x = ((event.position.x / size.width) * 2.0 - 1.0).clamp(-1.0, 1.0);
                 let eye_y = ((event.position.y / size.height) * 2.0 - 1.0).clamp(-1.0, 1.0);
-                let store = staging::store(cx);
                 store.update(cx, |store, cx| {
                     if store.presentation == IslandPresentation::Hidden {
                         return;
@@ -1213,11 +1362,60 @@ impl Render for IslandView {
                             store.compress_menu = false;
                             cx.notify();
                         }
+                        if !store.drag_active && store.items.is_empty() {
+                            store.eye_x = 0.0;
+                            store.eye_y = 0.0;
+                            cx.notify();
+                        }
                     });
                 }
             }));
         }
 
         root.child(content).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{blink_amount, gaze_direction, morph_opacities};
+    use std::time::Duration;
+
+    #[test]
+    fn gaze_tracks_from_the_face_and_stays_inside_the_eye_travel_limit() {
+        assert_eq!(gaze_direction(-0.5, -0.3, true), (0.0, 0.0));
+        assert_eq!(gaze_direction(0.0, 0.0, false), (0.0, 0.0));
+        assert!(gaze_direction(-0.25, -0.3, true).0 > 0.0);
+        for feeding in [true, false] {
+            for x in [-1.0, 1.0] {
+                for y in [-1.0, 1.0] {
+                    let (dx, dy) = gaze_direction(x, y, feeding);
+                    assert!(dx * x > 0.0 && dy * y > 0.0);
+                    assert!(dx.hypot(dy) <= 1.0 + f32::EPSILON);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blink_closes_briefly_then_reopens_even_after_a_skipped_frame() {
+        let blink = |ms| blink_amount(Duration::from_millis(ms));
+        assert_eq!(blink(0), 0.0);
+        assert!(blink(30) > 0.0 && blink(30) < 1.0);
+        assert_eq!(blink(65), 1.0);
+        assert!(blink(120) > 0.0 && blink(120) < 1.0);
+        assert_eq!(blink(175), 0.0);
+        assert_eq!(blink(400), 0.0);
+    }
+
+    #[test]
+    fn morph_never_fades_both_layers_out() {
+        assert_eq!(morph_opacities(0.0), (1.0, 0.0, 0.0));
+        assert_eq!(morph_opacities(1.0), (0.0, 1.0, 1.0));
+        for step in 0..=420 {
+            let (feed, panel, list) = morph_opacities(step as f32 / 420.0);
+            assert!(feed.max(panel) >= 0.30);
+            assert!(list <= panel);
+        }
     }
 }

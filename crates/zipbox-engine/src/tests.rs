@@ -61,6 +61,43 @@ fn zip_create_open_extract() {
 }
 
 #[test]
+fn staged_zip_preserves_later_numbered_names_and_all_contents() {
+    let temp = tempfile::tempdir().unwrap();
+    let first = temp.path().join("drop-1/report.txt");
+    let second = temp.path().join("drop-2/report.txt");
+    let external = temp.path().join("desktop/report (2).txt");
+    write(&first, b"first");
+    write(&second, b"second");
+    write(&external, b"external");
+    let options = CreateOptions {
+        sources: vec![first, second, external.clone()],
+        dest: temp.path().join("staged.zip"),
+        format: CreateFormat::Zip,
+        level: CompressionLevel::Normal,
+        zip_method: ZipMethod::Deflate,
+        password: None,
+        split_bytes: None,
+        include_hidden: true,
+        exclude_junk: false,
+    };
+    let cancel = AtomicBool::new(false);
+    let result = create_staged_archive(&options, &mut no_progress, &cancel).unwrap();
+    assert_eq!(result.files, 3);
+    let archive = open_archive(&result.path, None, &mut no_progress).unwrap();
+    for (name, expected) in [
+        ("report.txt", "first"),
+        ("report (2).txt", "external"),
+        ("report (3).txt", "second"),
+    ] {
+        let entry = archive.entry_by_path(name).unwrap();
+        let (data, _) = read_entry_bytes(&archive, entry, 64, None).unwrap();
+        assert_eq!(data, expected.as_bytes());
+    }
+    assert_eq!(std::fs::read(external).unwrap(), b"external");
+    assert!(create_staged_archive(&options, &mut no_progress, &cancel).is_err());
+}
+
+#[test]
 fn zip_create_preserves_a_destination_created_during_compression() {
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("note.txt");

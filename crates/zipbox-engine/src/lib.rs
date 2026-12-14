@@ -8,7 +8,7 @@ mod types;
 
 pub use create::{
     CompressionLevel, CreateFormat, CreateOptions, CreateResult, ZipMethod, create_archive,
-    create_archive_noclobber,
+    create_archive_noclobber, create_staged_archive,
 };
 pub use edit::{EditResult, ZipEdits, replace_zip_entry, save_zip_edits};
 pub use extract::{

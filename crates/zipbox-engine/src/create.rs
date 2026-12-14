@@ -344,10 +344,31 @@ fn entry_mode(meta: &std::fs::Metadata) -> Option<u32> {
     }
 }
 
+// A later drop can already own a numbered name. Only assign suffixes once
+// the complete staging list is available, preserving every original name.
+fn staged_root_name(name: &str, sources: &[PathBuf], seen: &HashSet<String>) -> String {
+    let path = Path::new(name);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let extension = &name[stem.len()..];
+    let mut index = 2;
+    loop {
+        let candidate = format!("{stem} ({index}){extension}");
+        if !seen.contains(&candidate)
+            && !sources
+                .iter()
+                .any(|source| source.file_name() == Some(candidate.as_ref()))
+        {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
 fn collect_plan(
     options: &CreateOptions,
     progress: &mut dyn FnMut(ProgressUpdate),
     cancel: &AtomicBool,
+    staged: bool,
 ) -> EngineResult<(Vec<PlannedEntry>, u64, Vec<String>)> {
     let mut plan = Vec::new();
     let mut warnings = Vec::new();
@@ -360,9 +381,13 @@ fn collect_plan(
         if cancel.load(Ordering::Relaxed) {
             return Err(EngineError::Cancelled);
         }
-        let Some(base_name) = source.file_name().map(|n| n.to_string_lossy().to_string()) else {
+        let Some(mut base_name) = source.file_name().map(|n| n.to_string_lossy().to_string())
+        else {
             continue;
         };
+        if staged && seen.contains(&base_name) {
+            base_name = staged_root_name(&base_name, &options.sources, &seen);
+        }
         let Ok(meta) = std::fs::symlink_metadata(source) else {
             warnings.push(format!("无法读取：{}", source.display()));
             continue;
@@ -978,12 +1003,19 @@ fn output_error(error: std::io::Error) -> EngineError {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CreateMode {
+    Overwrite,
+    NoClobber,
+    Staged,
+}
+
 pub fn create_archive(
     options: &CreateOptions,
     progress: ProgressCallback<'_>,
     cancel: &AtomicBool,
 ) -> EngineResult<CreateResult> {
-    create_archive_impl(options, progress, cancel, true)
+    create_archive_impl(options, progress, cancel, CreateMode::Overwrite)
 }
 
 pub fn create_archive_noclobber(
@@ -991,20 +1023,32 @@ pub fn create_archive_noclobber(
     progress: ProgressCallback<'_>,
     cancel: &AtomicBool,
 ) -> EngineResult<CreateResult> {
-    match options.dest.symlink_metadata() {
-        Ok(_) => return Err(output_error(std::io::ErrorKind::AlreadyExists.into())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    create_archive_impl(options, progress, cancel, false)
+    create_archive_impl(options, progress, cancel, CreateMode::NoClobber)
+}
+
+/// Keep all staged sources with distinct archive names and never overwrite the destination.
+pub fn create_staged_archive(
+    options: &CreateOptions,
+    progress: ProgressCallback<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<CreateResult> {
+    create_archive_impl(options, progress, cancel, CreateMode::Staged)
 }
 
 fn create_archive_impl(
     options: &CreateOptions,
     progress: ProgressCallback<'_>,
     cancel: &AtomicBool,
-    overwrite: bool,
+    mode: CreateMode,
 ) -> EngineResult<CreateResult> {
+    let overwrite = mode == CreateMode::Overwrite;
+    if !overwrite {
+        match options.dest.symlink_metadata() {
+            Ok(_) => return Err(output_error(std::io::ErrorKind::AlreadyExists.into())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     if options.sources.is_empty() {
         return Err(EngineError::message("请选择要压缩的文件或文件夹"));
     }
@@ -1031,7 +1075,8 @@ fn create_archive_impl(
         files_done: 0,
         files_total: 0,
     });
-    let (plan, total, mut warnings) = collect_plan(options, progress, cancel)?;
+    let (plan, total, mut warnings) =
+        collect_plan(options, progress, cancel, mode == CreateMode::Staged)?;
     if plan.is_empty() {
         return Err(EngineError::message("没有可压缩的文件"));
     }
