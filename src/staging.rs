@@ -784,29 +784,6 @@ impl StagingStore {
         self.container_hover = false;
     }
 
-    fn staged_destination(&self, root: &Path, source: &Path) -> Option<PathBuf> {
-        // Compression flattens top-level sources by basename. Reserve a unique
-        // archive name even when two copies are still being staged.
-        let name = source.file_name()?;
-        let directory = root.join(format!("drop-{}", self.next_id + 1));
-        let mut candidate = name.to_os_string();
-        let mut index = 2;
-        while self
-            .items
-            .iter()
-            .any(|item| item.path.file_name() == Some(&candidate))
-        {
-            candidate = source.file_stem()?.to_os_string();
-            candidate.push(format!(" ({index})"));
-            if let Some(extension) = source.extension() {
-                candidate.push(".");
-                candidate.push(extension);
-            }
-            index += 1;
-        }
-        Some(directory.join(candidate))
-    }
-
     fn queue_drop(&mut self, paths: Vec<PathBuf>, extracted: bool, cx: &mut Context<Self>) {
         self.result = None;
         self.compress_menu = false;
@@ -833,10 +810,12 @@ impl StagingStore {
                 break;
             }
             let destination = if let Some(temp) = &temp {
-                let Some(destination) = self.staged_destination(temp.path(), &source) else {
+                let Some(name) = source.file_name() else {
                     continue;
                 };
-                destination
+                temp.path()
+                    .join(format!("drop-{}", self.next_id + 1))
+                    .join(name)
             } else {
                 source.clone()
             };
@@ -1163,7 +1142,7 @@ impl StagingStore {
                 }
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                engine::create_archive_noclobber(&options, &mut update, &cancel)
+                engine::create_staged_archive(&options, &mut update, &cancel)
             }))
             .unwrap_or_else(|_| Err(EngineError::message("压缩意外中止")));
             let _ = sender.send(result);
@@ -1360,23 +1339,6 @@ mod tests {
         assert_eq!(store.items.len(), 1);
         assert!(store.items[0].pending);
         assert!(store.result.is_none());
-    }
-
-    #[test]
-    fn same_named_archive_entries_get_distinct_names_before_copying() {
-        let temp = tempfile::tempdir().unwrap();
-        let mut store = StagingStore::new();
-        for (path, expected) in [
-            ("a/file.txt", "file.txt"),
-            ("b/file.txt", "file (2).txt"),
-            ("c/file.txt", "file (3).txt"),
-        ] {
-            let destination = store
-                .staged_destination(temp.path(), path.as_ref())
-                .unwrap();
-            let item = store.reserve_item(destination, true).unwrap();
-            assert_eq!(item.name, expected);
-        }
     }
 
     #[test]
