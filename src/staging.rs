@@ -113,6 +113,7 @@ pub(crate) struct StagingStore {
     pub hint: Option<HintKind>,
     pub drag_active: bool,
     pub confirm_clear: bool,
+    pub close_confirm: bool,
     pub more_menu: bool,
     pub title_menu: bool,
     pub list_open: bool,
@@ -477,7 +478,7 @@ pub(crate) fn request_close(cx: &mut App) {
     if store.read(cx).job.is_some() {
         return;
     }
-    store.update(cx, |store, cx| store.request_clear(cx));
+    store.update(cx, |store, cx| store.request_close_confirm(cx));
     sync_island(cx, false);
     quit_if_alone(cx);
 }
@@ -735,6 +736,7 @@ impl StagingStore {
             hint: None,
             drag_active: false,
             confirm_clear: false,
+            close_confirm: false,
             more_menu: false,
             title_menu: false,
             list_open: false,
@@ -793,6 +795,7 @@ impl StagingStore {
         self.hint = None;
         self.drag_active = false;
         self.confirm_clear = false;
+        self.close_confirm = false;
         self.more_menu = false;
         self.title_menu = false;
         self.list_open = false;
@@ -897,6 +900,7 @@ impl StagingStore {
         if self.items.is_empty() {
             self.result = None;
             self.confirm_clear = false;
+            self.close_confirm = false;
             self.list_open = false;
             self.preview_id = None;
         }
@@ -913,6 +917,7 @@ impl StagingStore {
         self.hint = None;
         self.drag_active = false;
         self.confirm_clear = false;
+        self.close_confirm = false;
         self.more_menu = false;
         self.title_menu = false;
         self.list_open = false;
@@ -1296,17 +1301,21 @@ impl StagingStore {
         }
     }
 
-    pub(crate) fn request_clear(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn request_close_confirm(&mut self, cx: &mut Context<Self>) {
         if self.items.is_empty() {
             self.clear(cx);
             return;
         }
-        self.confirm_clear = true;
+        self.confirm_clear = false;
+        self.more_menu = false;
+        self.title_menu = false;
+        self.close_confirm = true;
         cx.notify();
     }
 
     pub(crate) fn cancel_clear(&mut self, cx: &mut Context<Self>) {
         self.confirm_clear = false;
+        self.close_confirm = false;
         cx.notify();
     }
 }

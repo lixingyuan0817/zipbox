@@ -406,8 +406,13 @@ impl IslandView {
         store.update(cx, |store, cx| {
             if store.preview_id.is_some() {
                 store.preview_id = None;
-            } else if store.confirm_clear || store.more_menu || store.title_menu {
+            } else if store.confirm_clear
+                || store.close_confirm
+                || store.more_menu
+                || store.title_menu
+            {
                 store.confirm_clear = false;
+                store.close_confirm = false;
                 store.more_menu = false;
                 store.title_menu = false;
             } else {
@@ -1747,75 +1752,121 @@ impl IslandView {
             .justify_center()
             .child(img("app-icon.png").size(px(18.0)).rounded(px(5.0)));
 
-        let titlebar = h_flex()
-            .h(px(HEADER_HEIGHT))
-            .w_full()
-            .px(px(12.0))
-            .gap(px(8.0))
-            .items_center()
-            .bg(palette.toolbar)
-            .rounded_t(radius)
-            .border_b_1()
-            .border_color(palette.separator)
-            .child(app_icon)
-            .child(
-                div()
-                    .min_w_0()
-                    .max_w(px(300.0))
-                    .truncate()
-                    .text_size(px(14.0))
-                    .font_medium()
-                    .text_color(palette.text)
-                    .window_control_area(WindowControlArea::Drag)
-                    .child("暂存区"),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
-            .child(
-                island_icon_button("island-title-menu", AppIcon::Ellipsis, "更多操作", cx)
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        let store = staging::store(cx);
-                        store.update(cx, |store, cx| {
-                            store.title_menu = !store.title_menu;
-                            store.more_menu = false;
-                            store.confirm_clear = false;
-                            cx.notify();
-                        });
-                    })),
-            )
-            .when(!busy && alone, |this| {
-                this.child(
-                    icon_button(
-                        "island-open-app",
-                        AppIcon::SquareArrowOutUpRight,
-                        "打开 ZipBox",
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.open_app(cx))),
+        let titlebar = if state.close_confirm {
+            h_flex()
+                .h(px(HEADER_HEIGHT))
+                .w_full()
+                .px(px(12.0))
+                .gap(px(8.0))
+                .items_center()
+                .bg(palette.toolbar)
+                .rounded_t(radius)
+                .border_b_1()
+                .border_color(palette.separator)
+                .child(app_icon)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(14.0))
+                        .font_medium()
+                        .text_color(palette.text)
+                        .child("清空暂存区？"),
                 )
-            })
-            .when(!busy, |this| {
-                this.child(
-                    kit_button("island-close")
+                .child(
+                    kit_button("island-close-cancel")
+                        .ghost()
                         .compact()
-                        .size(px(26.0))
-                        .rounded_full()
-                        .icon(Icon::default().data(super::POWER_ICON_SVG))
-                        .accessibility_label("关闭暂存区（清空）")
-                        .tooltip("关闭暂存区（清空）")
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_clear(cx))),
+                )
+                .child(
+                    kit_button("island-close-confirm")
+                        .compact()
+                        .label("清空")
                         .custom(
                             ButtonCustomVariant::new(cx)
-                                .color(palette.danger)
                                 .foreground(palette.error_text)
-                                .hover(palette.danger.opacity(0.24))
-                                .active(palette.danger.opacity(0.35)),
+                                .hover(palette.danger.opacity(0.16))
+                                .active(palette.danger.opacity(0.24)),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.request_close(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.confirm_close(cx))),
                 )
-            });
+                .into_any_element()
+        } else {
+            h_flex()
+                .h(px(HEADER_HEIGHT))
+                .w_full()
+                .px(px(12.0))
+                .gap(px(8.0))
+                .items_center()
+                .bg(palette.toolbar)
+                .rounded_t(radius)
+                .border_b_1()
+                .border_color(palette.separator)
+                .child(app_icon)
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(300.0))
+                        .truncate()
+                        .text_size(px(14.0))
+                        .font_medium()
+                        .text_color(palette.text)
+                        .window_control_area(WindowControlArea::Drag)
+                        .child("暂存区"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                )
+                .child(
+                    island_icon_button("island-title-menu", AppIcon::Ellipsis, "更多操作", cx)
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            let store = staging::store(cx);
+                            store.update(cx, |store, cx| {
+                                store.title_menu = !store.title_menu;
+                                store.more_menu = false;
+                                store.confirm_clear = false;
+                                store.close_confirm = false;
+                                cx.notify();
+                            });
+                        })),
+                )
+                .when(!busy && alone, |this| {
+                    this.child(
+                        icon_button(
+                            "island-open-app",
+                            AppIcon::SquareArrowOutUpRight,
+                            "打开 ZipBox",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.open_app(cx))),
+                    )
+                })
+                .when(!busy, |this| {
+                    this.child(
+                        kit_button("island-close")
+                            .compact()
+                            .size(px(26.0))
+                            .rounded_full()
+                            .icon(Icon::default().data(super::POWER_ICON_SVG))
+                            .accessibility_label("关闭暂存区（清空）")
+                            .tooltip("关闭暂存区（清空）")
+                            .custom(
+                                ButtonCustomVariant::new(cx)
+                                    .color(palette.danger)
+                                    .foreground(palette.error_text)
+                                    .hover(palette.danger.opacity(0.24))
+                                    .active(palette.danger.opacity(0.35)),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.request_close(cx))),
+                    )
+                })
+                .into_any_element()
+        };
 
         let card_top = h_flex()
             .h(px(28.0))
@@ -1835,6 +1886,7 @@ impl IslandView {
                                 return;
                             }
                             store.confirm_clear = true;
+                            store.close_confirm = false;
                             store.more_menu = false;
                             store.title_menu = false;
                             cx.notify();
@@ -1983,6 +2035,7 @@ impl IslandView {
                         store.more_menu = !store.more_menu;
                         store.title_menu = false;
                         store.confirm_clear = false;
+                        store.close_confirm = false;
                         cx.notify();
                     });
                 }),
