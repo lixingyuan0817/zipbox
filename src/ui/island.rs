@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::assets::IconName as AppIcon;
-use gpui_kit::base::{Spring, animation::cubic_bezier, spring};
+use gpui_kit::base::{Spring, Transition, TransitionState, animation::cubic_bezier, spring};
 use gpui_kit::component::{
     Icon, StyledExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
@@ -12,7 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use zipbox_engine::{CreateFormat, ProgressUpdate};
 
-use super::components::{icon_button, kit_button};
+use super::components::{MOTION_FADE, MOTION_FAST, icon_button, kit_button};
 use crate::platform;
 use crate::staging::{
     self, HintKind, IslandMorph, IslandPresentation, StagingItem, StagingJob, StagingStore,
@@ -28,6 +28,18 @@ const ROW_HEIGHT: f32 = 32.0;
 
 const FEED_BLACK: u32 = 0x0B0B0C;
 const CAT_CREAM: u32 = 0xF6D8A8;
+
+fn reveal(progress: f32, start: f32, end: f32) -> f32 {
+    let t = ((progress - start) / (end - start)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn morph_opacities(progress: f32) -> (f32, f32, f32) {
+    let feed = 1.0 - reveal(progress, 0.08, 0.50);
+    let panel = reveal(progress, 0.20, 0.58);
+    let list = reveal(progress, 0.28, 0.70);
+    (feed, panel, list)
+}
 
 const CAT_IDLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><path d="M7 12 6 3l10 6z" fill="#F6D8A8"/><path d="M33 12l1-9-10 6z" fill="#F6D8A8"/><rect x="6" y="8" width="28" height="27" rx="13" fill="#F6D8A8"/><path d="M2 22h5M2 26h5M38 22h-5M38 26h-5" stroke="#F6D8A8" stroke-opacity=".5" stroke-width="1.2" stroke-linecap="round"/><circle cx="11.5" cy="26" r="1.6" fill="#F2A6A6" fill-opacity=".6"/><circle cx="28.5" cy="26" r="1.6" fill="#F2A6A6" fill-opacity=".6"/><circle cx="15.5" cy="20.5" r="3.6" fill="#141416"/><circle cx="24.5" cy="20.5" r="3.6" fill="#141416"/><path d="M20 24.5l-1.5 1.5h3z" fill="#F2A6A6"/><path d="M18 28.5c1 1 3 1 4 0" stroke="#141416" stroke-width="1.4" stroke-linecap="round" fill="none"/></svg>"##;
 
@@ -70,8 +82,9 @@ pub(crate) struct IslandView {
     drop_over: bool,
     blink: bool,
     feeding: bool,
+    visibility: TransitionState<f32>,
     feed_size: Size<Pixels>,
-    feed_top: Pixels,
+    feed_appearance: f32,
     titlebar_drag_armed: bool,
     focus: FocusHandle,
 }
@@ -115,6 +128,9 @@ impl IslandView {
                 }
             }
         });
+        // GPUI adopts the first sample immediately. Seed it before the first draw.
+        let visibility = TransitionState::default();
+        visibility.sample(0.0, Transition::new(Duration::ZERO), window, cx);
         Self {
             _subscription: subscription,
             _appearance_subscription: appearance_subscription,
@@ -122,8 +138,9 @@ impl IslandView {
             drop_over: false,
             blink: false,
             feeding,
+            visibility,
             feed_size: size(px(172.0), px(46.0)),
-            feed_top: px(4.0),
+            feed_appearance: 0.0,
             titlebar_drag_armed: false,
             focus,
         }
@@ -252,6 +269,10 @@ impl IslandView {
             .into_any_element()
     }
 
+    fn feed_top(&self) -> Pixels {
+        px(4.0 - (1.0 - self.feed_appearance) * 6.0)
+    }
+
     fn render_feeding(
         &mut self,
         store: &Entity<StagingStore>,
@@ -263,7 +284,7 @@ impl IslandView {
         let (excited, chomp, hint, morphing) = {
             let state = store.read(cx);
             (
-                self.drop_over || state.feed_hover,
+                state.drag_active && (self.drop_over || state.feed_hover),
                 state.feed_chomp || state.presentation == IslandPresentation::Panel,
                 state.hint,
                 state.morph.is_some(),
@@ -289,12 +310,13 @@ impl IslandView {
             cx,
         )
         .clamp(0.0, 1.0);
-        let width = 172.0 + 22.0 * hover - 8.0 * bite;
-        let height = 46.0 + 8.0 * hover - 6.0 * bite;
+        let scale = 0.95 + 0.05 * self.feed_appearance;
+        let width = (172.0 + 22.0 * hover - 8.0 * bite) * scale;
+        let height = (46.0 + 8.0 * hover - 6.0 * bite) * scale;
         if store.read(cx).morph.is_none() {
             self.feed_size = size(px(width), px(height));
         }
-        let cat_size = 34.0 + 5.0 * hover;
+        let cat_size = (34.0 + 5.0 * hover) * scale;
         let title = if chomp {
             "好吃！"
         } else if excited {
@@ -369,7 +391,7 @@ impl IslandView {
 
     fn render_morph(
         &mut self,
-        morph: IslandMorph,
+        morph: &IslandMorph,
         palette: Palette,
         store: &Entity<StagingStore>,
         eye_x: f32,
@@ -377,17 +399,12 @@ impl IslandView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let linear = (morph.started.elapsed().as_secs_f32()
-            / staging::ISLAND_MORPH_DURATION.as_secs_f32())
-        .clamp(0.0, 1.0);
-        if linear < 1.0 {
-            window.request_animation_frame();
-        }
+        let linear = morph.progress(window, cx);
         let phase = cubic_bezier(0.25, 0.65, 0.25, 1.0)(linear);
         let from = Bounds::new(
             point(
                 morph.source.origin.x + (morph.source.size.width - self.feed_size.width) / 2.0,
-                morph.source.origin.y + self.feed_top,
+                morph.source.origin.y + self.feed_top(),
             ),
             self.feed_size,
         );
@@ -403,13 +420,12 @@ impl IslandView {
             ),
         );
         let radius = lerp(from.size.height / 2.0, px(RADIUS_SURFACE));
-        let feed_alpha = (1.0 - linear / 0.36).clamp(0.0, 1.0);
-        let panel_alpha = ((linear - 0.32) / 0.54).clamp(0.0, 1.0);
+        let (feed_alpha, panel_alpha, list_alpha) = morph_opacities(linear);
         let color_phase = ((linear - 0.10) / 0.55).clamp(0.0, 1.0);
         let background = color(FEED_BLACK, 1.0).blend(palette.background.alpha(color_phase));
         let feed = (feed_alpha > 0.0).then(|| self.render_feeding(store, eye_x, eye_y, window, cx));
         let panel = (panel_alpha > 0.0)
-            .then(|| self.render_panel(palette, store, eye_x, eye_y, radius, cx));
+            .then(|| self.render_panel(palette, store, eye_x, eye_y, radius, list_alpha, cx));
         div()
             .size_full()
             .relative()
@@ -458,7 +474,9 @@ impl IslandView {
     ) -> AnyElement {
         let id = item.id;
         let name = item.name.clone();
-        let meta = if item.missing {
+        let meta = if item.pending {
+            "正在添加…".to_string()
+        } else if item.missing {
             "已失效".to_string()
         } else if item.is_dir {
             "文件夹".to_string()
@@ -519,7 +537,7 @@ impl IslandView {
                     })
                     .child(meta),
             )
-            .when(!busy, |this| this.child(remove))
+            .when(!busy && !item.pending, |this| this.child(remove))
             .into_any_element()
     }
 
@@ -785,6 +803,7 @@ impl IslandView {
         eye_x: f32,
         eye_y: f32,
         radius: Pixels,
+        list_alpha: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = store.read(cx);
@@ -793,6 +812,7 @@ impl IslandView {
         let drag_active = state.drag_active;
         let menu_open = state.compress_menu;
         let count = state.items.len();
+        let pending = state.items.iter().any(|item| item.pending);
         let alone = cx.windows().len() <= 1;
         let drop_target = self.drop_over || state.container_hover;
         let excited = drop_target && drag_active;
@@ -959,9 +979,12 @@ impl IslandView {
             .w_full()
             .px(px(10.0))
             .py(px(6.0))
-            .gap(px(1.0))
-            .overflow_y_scroll()
-            .when(busy || confirm, |this| this.opacity(0.45));
+            .overflow_hidden()
+            .opacity(if busy || confirm {
+                0.45 * list_alpha
+            } else {
+                list_alpha
+            });
         if state.items.is_empty() {
             list = list.child(
                 v_flex()
@@ -984,9 +1007,28 @@ impl IslandView {
                     ),
             );
         } else {
-            for item in &state.items {
-                list = list.child(self.render_item_row(item, busy || confirm, palette, cx));
-            }
+            let store = store.clone();
+            list = list.child(
+                uniform_list(
+                    "island-rows",
+                    count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                        let items = &store.read(cx).items;
+                        range
+                            .filter_map(|index| items.get(index))
+                            .map(|item| {
+                                div().pb(px(1.0)).child(this.render_item_row(
+                                    item,
+                                    busy || confirm,
+                                    palette,
+                                    cx,
+                                ))
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .size_full(),
+            );
         }
 
         let result_row = self.render_result(store, palette, cx);
@@ -1048,7 +1090,9 @@ impl IslandView {
                             "拖入文件可继续添加"
                         }),
                 )
-                .when(!confirm && count > 0, |this| this.child(compress))
+                .when(!confirm && !pending && count > 0, |this| {
+                    this.child(compress)
+                })
                 .into_any_element()
         };
 
@@ -1105,18 +1149,23 @@ impl Render for IslandView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = staging::store(cx);
         let presentation = store.read(cx).presentation;
-        let appear = spring(
-            "island-appear",
-            if presentation == IslandPresentation::Hidden {
-                0.0
+        let appear = if self.feeding {
+            let (target, duration) = if presentation == IslandPresentation::Hidden {
+                self.drop_over = false;
+                (0.0, staging::FEED_EXIT_DURATION)
             } else {
-                1.0
-            },
-            Spring::new(Duration::from_millis(300)).with_epsilon(0.002),
-            window,
-            cx,
-        )
-        .clamp(0.0, 1.0);
+                (1.0, MOTION_FAST)
+            };
+            self.visibility
+                .sample(target, Transition::new(duration), window, cx)
+                .value
+        } else if cfg!(target_os = "windows") {
+            self.visibility
+                .sample(1.0, Transition::new(MOTION_FADE), window, cx)
+                .value
+        } else {
+            1.0
+        };
         let eye_x = spring(
             "cat-eye-x",
             store.read(cx).eye_x,
@@ -1138,17 +1187,22 @@ impl Render for IslandView {
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         ));
-        let morph = store.read(cx).morph;
+        let morph = store.read(cx).morph.clone();
         if self.feeding
             && let Some(morph) = morph
         {
-            return self.render_morph(morph, palette, &store, eye_x, eye_y, window, cx);
+            return self.render_morph(&morph, palette, &store, eye_x, eye_y, window, cx);
         }
         let content = if self.feeding {
-            self.feed_top = px(4.0 + (1.0 - appear) * 6.0);
+            self.feed_appearance = appear;
             self.render_feeding(&store, eye_x, eye_y, window, cx)
         } else {
-            self.render_panel(palette, &store, eye_x, eye_y, px(0.0), cx)
+            let panel = self.render_panel(palette, &store, eye_x, eye_y, px(0.0), 1.0, cx);
+            div()
+                .size_full()
+                .opacity(appear)
+                .child(panel)
+                .into_any_element()
         };
 
         let mut root = div()
@@ -1159,7 +1213,7 @@ impl Render for IslandView {
             .items_start()
             .relative()
             .when(self.feeding, |this| {
-                this.pt(px(4.0)).px(px(6.0)).top(px((1.0 - appear) * 6.0))
+                this.px(px(6.0)).top(self.feed_top()).opacity(appear)
             })
             .when(!self.feeding, |this| {
                 this.bg(palette.background)
@@ -1219,5 +1273,21 @@ impl Render for IslandView {
         }
 
         root.child(content).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::morph_opacities;
+
+    #[test]
+    fn morph_never_fades_both_layers_out() {
+        assert_eq!(morph_opacities(0.0), (1.0, 0.0, 0.0));
+        assert_eq!(morph_opacities(1.0), (0.0, 1.0, 1.0));
+        for step in 0..=420 {
+            let (feed, panel, list) = morph_opacities(step as f32 / 420.0);
+            assert!(feed.max(panel) >= 0.30);
+            assert!(list <= panel);
+        }
     }
 }

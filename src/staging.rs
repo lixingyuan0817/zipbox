@@ -1,9 +1,12 @@
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
+use futures::channel::oneshot;
 use gpui_kit::*;
 use zipbox_engine::{self as engine, EngineError, OverwriteMode, ProgressUpdate};
 
@@ -19,13 +22,33 @@ pub(crate) const MAX_ITEMS: usize = 200;
 const EXTRACT_SETTLE_DELAY: Duration = Duration::from_millis(140);
 const DROP_FALLBACK_DELAY: Duration = Duration::from_millis(700);
 const FEED_OPEN_DELAY: Duration = Duration::from_millis(160);
-pub(crate) const ISLAND_MORPH_DURATION: Duration = Duration::from_millis(420);
+pub(crate) const FEED_EXIT_DURATION: Duration = Duration::from_millis(120);
+const ISLAND_MORPH_DURATION: Duration = Duration::from_millis(420);
+const FRAME_TIMEOUT: Duration = Duration::from_millis(100);
 
-#[derive(Clone, Copy)]
 pub(crate) struct IslandMorph {
     pub source: Bounds<Pixels>,
     pub target: Bounds<Pixels>,
-    pub started: Instant,
+    started: Instant,
+    finished: Cell<Option<oneshot::Sender<()>>>,
+}
+
+impl IslandMorph {
+    pub fn progress(&self, window: &Window, cx: &App) -> f32 {
+        let progress = if cx.reduce_motion() {
+            1.0
+        } else {
+            (self.started.elapsed().as_secs_f32() / ISLAND_MORPH_DURATION.as_secs_f32()).min(1.0)
+        };
+        if progress < 1.0 {
+            window.request_animation_frame();
+        } else if let Some(finished) = self.finished.take() {
+            window.on_next_frame(move |_, _| {
+                let _ = finished.send(());
+            });
+        }
+        progress
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +85,17 @@ pub(crate) struct StagingItem {
     pub size: u64,
     pub extracted: bool,
     pub missing: bool,
+    pub pending: bool,
+}
+
+impl StagingItem {
+    fn set_metadata(&mut self, metadata: Option<std::fs::Metadata>) {
+        self.pending = false;
+        self.is_dir = metadata.as_ref().is_some_and(|meta| meta.is_dir());
+        self.size = metadata
+            .filter(|meta| !meta.is_dir())
+            .map_or(0, |meta| meta.len());
+    }
 }
 
 pub(crate) struct DragSession {
@@ -86,7 +120,7 @@ pub(crate) struct StagingStore {
     pub feed_hover: bool,
     pub feed_chomp: bool,
     pub feed_generation: u64,
-    pub morph: Option<IslandMorph>,
+    pub morph: Option<Rc<IslandMorph>>,
     pub container_hover: bool,
     pub eye_x: f32,
     pub eye_y: f32,
@@ -102,13 +136,14 @@ impl Global for IslandEnabled {}
 struct IslandWindowState {
     current: Option<(AnyWindowHandle, IslandPresentation)>,
     opening: bool,
+    feed_exit: Option<Task<()>>,
 }
 impl Global for IslandWindowState {}
 
 pub(crate) fn init(cx: &mut App) -> Entity<StagingStore> {
     cx.set_global(IslandEnabled(false));
     cx.set_global(IslandWindowState::default());
-    let store = cx.new(StagingStore::new);
+    let store = cx.new(|_| StagingStore::new());
     cx.set_global(GlobalStaging(store.clone()));
     store
 }
@@ -350,14 +385,9 @@ pub(crate) fn drop_paths(cx: &mut App, paths: Vec<PathBuf>) {
     if store.read(cx).job.is_some() {
         return;
     }
-    let had_session = store.update(cx, |store, _| store.session.take().is_some());
     let was_feeding = store.read(cx).presentation == IslandPresentation::Feeding;
     store.update(cx, |store, cx| {
-        if had_session {
-            store.add_extracted_paths(paths, cx);
-        } else {
-            store.add_reference_paths(paths, cx);
-        }
+        let extracted = store.session.take().is_some();
         store.drag_active = false;
         store.hint = None;
         store.feed_hover = false;
@@ -366,8 +396,9 @@ pub(crate) fn drop_paths(cx: &mut App, paths: Vec<PathBuf>) {
             store.begin_feed_open(cx);
         } else {
             store.presentation = IslandPresentation::Panel;
-            cx.notify();
         }
+        store.queue_drop(paths, extracted, cx);
+        cx.notify();
     });
     if !was_feeding {
         sync_island(cx, false);
@@ -493,12 +524,36 @@ pub(crate) fn sync_island(cx: &mut App, at_cursor: bool) {
 
 fn sync_island_window(cx: &mut App, at_cursor: bool) {
     let presentation = store(cx).read(cx).presentation;
-    let state = cx.global::<IslandWindowState>();
+    let state = cx.global_mut::<IslandWindowState>();
+    if presentation != IslandPresentation::Hidden {
+        // Dropping the pending close lets the same view reverse its transition.
+        state.feed_exit = None;
+    }
     if state.opening {
         return;
     }
     let mut morph_source = None;
     if let Some((handle, current)) = state.current {
+        if current == IslandPresentation::Feeding
+            && presentation == IslandPresentation::Hidden
+            && !cx.reduce_motion()
+        {
+            if cx.global::<IslandWindowState>().feed_exit.is_none() {
+                let exit = cx.spawn(async move |cx| {
+                    cx.background_executor().timer(FEED_EXIT_DURATION).await;
+                    cx.update(|cx| {
+                        if store(cx).read(cx).presentation == IslandPresentation::Hidden
+                            && cx.global::<IslandWindowState>().current == Some((handle, current))
+                        {
+                            cx.global_mut::<IslandWindowState>().current = None;
+                            remove_island_window(handle, cx);
+                        }
+                    });
+                });
+                cx.global_mut::<IslandWindowState>().feed_exit = Some(exit);
+            }
+            return;
+        }
         if current == presentation {
             if at_cursor {
                 let _ = handle.update(cx, |_, window, app| {
@@ -533,40 +588,37 @@ fn sync_island_window(cx: &mut App, at_cursor: bool) {
     let task = crate::open_island_window(presentation, morph_source.is_none(), cx);
     cx.spawn(async move |cx| {
         let opened = task.await;
-        let animating = cx.update(|cx| {
+        let animation = cx.update(|cx| {
             let (Some(source), Ok(target)) = (morph_source, &opened) else {
-                return false;
+                return None;
             };
             if store(cx).read(cx).presentation != presentation {
-                return false;
+                return None;
             }
-            let Some((source_bounds, target_bounds)) =
-                platform::prepare_island_morph(source, *target, cx)
-            else {
-                return false;
-            };
+            let (source_bounds, target_bounds) =
+                platform::prepare_island_morph(source, *target, cx)?;
+            let (finished, receiver) = oneshot::channel();
             store(cx).update(cx, |store, cx| {
-                store.morph = Some(IslandMorph {
+                store.morph = Some(Rc::new(IslandMorph {
                     source: source_bounds,
                     target: target_bounds,
                     started: Instant::now(),
-                });
+                    finished: Cell::new(Some(finished)),
+                }));
                 cx.notify();
             });
             let _ = source.update(cx, |_, window, cx| {
                 window.bounds_changed(cx);
                 window.refresh();
             });
-            true
+            Some(receiver)
         });
-        if animating && let Some(source) = morph_source {
-            let until = Instant::now() + ISLAND_MORPH_DURATION;
-            while Instant::now() < until {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                let _ = source.update(cx, |_, window, _| window.refresh());
-            }
+        if let Some(finished) = animation {
+            // Occluded windows may stop receiving frame callbacks.
+            let timeout = cx
+                .background_executor()
+                .timer(ISLAND_MORPH_DURATION + FRAME_TIMEOUT);
+            futures::future::select(finished, timeout).await;
         }
         cx.update(|cx| {
             cx.global_mut::<IslandWindowState>().opening = false;
@@ -596,11 +648,7 @@ fn sync_island_window(cx: &mut App, at_cursor: bool) {
                         });
                     }
                     if let Some(source) = morph_source {
-                        remove_island_window(source, cx);
-                        store(cx).update(cx, |store, cx| {
-                            store.morph = None;
-                            cx.notify();
-                        });
+                        retire_overlay(source, handle, cx);
                     }
                     if store(cx).read(cx).presentation != presentation {
                         sync_island(cx, false);
@@ -626,6 +674,40 @@ fn sync_island_window(cx: &mut App, at_cursor: bool) {
     .detach();
 }
 
+fn retire_overlay(source: AnyWindowHandle, target: AnyWindowHandle, cx: &mut App) {
+    let Some(morph) = store(cx).read(cx).morph.clone() else {
+        remove_island_window(source, cx);
+        return;
+    };
+    // GPUI runs callbacks before drawing. Keep the overlay through the first
+    // visible draw of the real panel, then release it on the following frame.
+    let (painted, receiver) = oneshot::channel();
+    let _ = target.update(cx, |_, window, _| {
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |_, _| {
+                let _ = painted.send(());
+            });
+        });
+    });
+    cx.spawn(async move |cx| {
+        futures::future::select(receiver, cx.background_executor().timer(FRAME_TIMEOUT)).await;
+        cx.update(|cx| {
+            remove_island_window(source, cx);
+            store(cx).update(cx, |store, cx| {
+                if store
+                    .morph
+                    .as_ref()
+                    .is_some_and(|current| Rc::ptr_eq(current, &morph))
+                {
+                    store.morph = None;
+                    cx.notify();
+                }
+            });
+        });
+    })
+    .detach();
+}
+
 fn remove_island_window(handle: AnyWindowHandle, cx: &mut App) {
     let _ = handle.update(cx, |_, window, _| {
         platform::island_hide(window);
@@ -633,7 +715,7 @@ fn remove_island_window(handle: AnyWindowHandle, cx: &mut App) {
     });
 }
 impl StagingStore {
-    fn new(_: &mut Context<Self>) -> Self {
+    fn new() -> Self {
         Self {
             temp: None,
             items: Vec::new(),
@@ -670,18 +752,10 @@ impl StagingStore {
         Ok(temp)
     }
 
-    fn push_item(&mut self, path: PathBuf, extracted: bool) {
-        if self.items.len() >= MAX_ITEMS {
-            return;
+    fn reserve_item(&mut self, path: PathBuf, extracted: bool) -> Option<&mut StagingItem> {
+        if self.items.len() >= MAX_ITEMS || self.items.iter().any(|item| item.path == path) {
+            return None;
         }
-        if self.items.iter().any(|item| item.path == path) {
-            return;
-        }
-        let metadata = std::fs::metadata(&path).ok();
-        let is_dir = metadata
-            .as_ref()
-            .map(|meta| meta.is_dir())
-            .unwrap_or_default();
         self.next_id += 1;
         self.items.push(StagingItem {
             id: self.next_id,
@@ -690,15 +764,13 @@ impl StagingStore {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string()),
             path,
-            is_dir,
-            size: if is_dir {
-                0
-            } else {
-                metadata.map(|meta| meta.len()).unwrap_or_default()
-            },
+            is_dir: false,
+            size: 0,
             extracted,
             missing: false,
+            pending: true,
         });
+        self.items.last_mut()
     }
 
     fn prepare_panel(&mut self) {
@@ -712,45 +784,85 @@ impl StagingStore {
         self.container_hover = false;
     }
 
-    pub(crate) fn add_reference_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        for path in paths {
-            self.push_item(path, false);
-        }
+    fn queue_drop(&mut self, paths: Vec<PathBuf>, extracted: bool, cx: &mut Context<Self>) {
         self.result = None;
-        cx.notify();
-    }
-
-    pub(crate) fn add_extracted_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let temp = match self.extraction_directory() {
-            Ok(temp) => temp,
-            Err(error) => {
-                self.result = Some(StagingResult {
-                    success: false,
-                    message: format!("无法创建暂存目录：{error}"),
-                    path: None,
-                });
-                cx.notify();
-                return;
+        self.compress_menu = false;
+        let temp = if extracted {
+            match self.extraction_directory() {
+                Ok(temp) => Some(temp),
+                Err(error) => {
+                    self.result = Some(StagingResult {
+                        success: false,
+                        message: format!("无法创建暂存目录：{error}"),
+                        path: None,
+                    });
+                    return;
+                }
             }
+        } else {
+            None
         };
-        self.next_id += 1;
-        let group = temp.path().join(format!("drop-{}", self.next_id));
-        if std::fs::create_dir_all(&group).is_ok() {
-            for path in paths {
-                let Some(name) = path.file_name() else {
+        // Reserve rows in drop order before the worker starts. IDs never get
+        // reused, so a late result cannot repopulate a cleared panel.
+        let mut pending = Vec::new();
+        for source in paths {
+            if self.items.len() == MAX_ITEMS {
+                break;
+            }
+            let destination = if let Some(temp) = &temp {
+                let Some(name) = source.file_name() else {
                     continue;
                 };
-                let destination = group.join(name);
-                if std::fs::rename(&path, &destination).is_err()
-                    && std::fs::copy(&path, &destination).is_err()
-                {
-                    continue;
-                }
-                self.push_item(destination, true);
+                temp.path()
+                    .join(format!("drop-{}", self.next_id + 1))
+                    .join(name)
+            } else {
+                source.clone()
+            };
+            if let Some(item) = self.reserve_item(destination, extracted) {
+                pending.push((item.id, source, item.path.clone()));
             }
         }
-        self.result = None;
-        cx.notify();
+        if pending.is_empty() {
+            return;
+        }
+        let worker = cx.background_executor().spawn(async move {
+            let _keep_alive = temp;
+            pending
+                .into_iter()
+                .map(|(id, source, path)| {
+                    let result = stage_file(&source, &path);
+                    (id, result)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let results = worker.await;
+            let _ = this.update(cx, |store, cx| {
+                for (id, result) in results {
+                    store.finish_drop_item(id, result);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn finish_drop_item(&mut self, id: u64, result: std::io::Result<Option<std::fs::Metadata>>) {
+        let Some(index) = self.items.iter().position(|item| item.id == id) else {
+            return;
+        };
+        match result {
+            Ok(metadata) => self.items[index].set_metadata(metadata),
+            Err(error) => {
+                let item = self.items.remove(index);
+                self.result = Some(StagingResult {
+                    success: false,
+                    message: format!("无法暂存 {}：{error}", item.name),
+                    path: None,
+                });
+            }
+        }
     }
 
     pub(crate) fn remove_item(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -921,8 +1033,10 @@ impl StagingStore {
                 let mut added = 0;
                 for path in paths {
                     let extracted = dest.join(&path);
-                    if extracted.exists() {
-                        self.push_item(extracted, true);
+                    if let Ok(metadata) = std::fs::metadata(&extracted)
+                        && let Some(item) = self.reserve_item(extracted, true)
+                    {
+                        item.set_metadata(Some(metadata));
                         added += 1;
                     }
                 }
@@ -959,7 +1073,7 @@ impl StagingStore {
         dest: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        if self.job.is_some() {
+        if self.job.is_some() || self.items.iter().any(|item| item.pending) {
             return;
         }
         for item in &mut self.items {
@@ -1160,6 +1274,18 @@ impl StagingStore {
     }
 }
 
+fn stage_file(source: &Path, path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
+    if source != path {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if std::fs::rename(source, path).is_err() {
+            std::fs::copy(source, path)?;
+        }
+    }
+    Ok(std::fs::metadata(path).ok())
+}
+
 fn remove_path(path: &Path) {
     if path.is_dir() {
         let _ = std::fs::remove_dir_all(path);
@@ -1187,4 +1313,43 @@ pub(crate) fn suggested_destination(cx: &App) -> (PathBuf, String) {
         _ => "暂存文件".to_string(),
     };
     (parent, name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_reservations_preserve_order_limit_and_ignore_late_results() {
+        let mut store = StagingStore::new();
+        let first = store.reserve_item("0".into(), false).unwrap().id;
+        assert!(store.reserve_item("0".into(), false).is_none());
+        for index in 1..MAX_ITEMS {
+            store.reserve_item(index.to_string().into(), false).unwrap();
+        }
+        assert!(store.reserve_item("extra".into(), false).is_none());
+        let last = store.items.last().unwrap().id;
+        store.finish_drop_item(last, Ok(None));
+        assert!(store.items[0].pending);
+        assert!(!store.items[MAX_ITEMS - 1].pending);
+
+        store.items.clear();
+        store.reserve_item("0".into(), false).unwrap();
+        store.finish_drop_item(first, Err(std::io::Error::other("stale")));
+        assert_eq!(store.items.len(), 1);
+        assert!(store.items[0].pending);
+        assert!(store.result.is_none());
+    }
+
+    #[test]
+    fn only_internal_drops_move_the_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("file");
+        std::fs::write(&source, b"data").unwrap();
+        assert_eq!(stage_file(&source, &source).unwrap().unwrap().len(), 4);
+        assert!(source.exists());
+        let destination = temp.path().join("drop/file");
+        stage_file(&source, &destination).unwrap();
+        assert_eq!(std::fs::read(destination).unwrap(), b"data");
+    }
 }
