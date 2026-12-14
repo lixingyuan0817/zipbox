@@ -1605,6 +1605,9 @@ impl ZipBoxApp {
                 .text_size(px(TEXT_BODY))
                 .text_color(palette.secondary)
                 .truncate()
+                // Match the scrollable form's inset below, which leaves room
+                // for control focus rings at the clipping edge.
+                .pl(px(4.0))
                 .child(description),
         );
         if let Some(job) = &self.job {
@@ -1751,6 +1754,9 @@ impl ZipBoxApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    // The focus ring paints outside the control, so keep an
+                    // inset from the scroll container's clipping edge.
+                    .px(px(4.0))
                     .gap(px(12.0))
                     .child(
                         v_flex()
