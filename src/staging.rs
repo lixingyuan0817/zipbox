@@ -501,8 +501,13 @@ fn sync_island_window(cx: &mut App, at_cursor: bool) {
     if let Some((handle, current)) = state.current {
         if current == presentation {
             if at_cursor {
-                let _ = handle.update(cx, |_, window, _| {
-                    platform::island_present(window, current == IslandPresentation::Feeding, true);
+                let _ = handle.update(cx, |_, window, app| {
+                    let feeding = current == IslandPresentation::Feeding;
+                    platform::island_present(window, feeding, true);
+                    #[cfg(target_os = "windows")]
+                    if feeding {
+                        window.bounds_changed(app);
+                    }
                 });
             }
             return;
