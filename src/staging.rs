@@ -508,6 +508,8 @@ fn sync_island_window(cx: &mut App, at_cursor: bool) {
                     if feeding {
                         window.bounds_changed(app);
                     }
+                    #[cfg(not(target_os = "windows"))]
+                    let _ = app;
                 });
             }
             return;
@@ -585,6 +587,8 @@ fn sync_island_window(cx: &mut App, at_cursor: bool) {
                             if feeding {
                                 window.bounds_changed(app);
                             }
+                            #[cfg(not(target_os = "windows"))]
+                            let _ = app;
                             if !feeding && morph_source.is_some() {
                                 window.activate_window();
                             }
