@@ -303,7 +303,7 @@ pub(crate) fn pointer_moved(cx: &mut App, over_island: bool, eye_x: f32, eye_y: 
             IslandPresentation::Panel => {
                 let hover_changed = store.container_hover != over_island;
                 store.container_hover = over_island;
-                hover_changed || eye_changed
+                hover_changed || (eye_changed && store.items.is_empty())
             }
             IslandPresentation::Hidden => false,
         };
