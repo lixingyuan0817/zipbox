@@ -1317,7 +1317,7 @@ pub(crate) fn suggested_destination(cx: &App) -> (PathBuf, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{MAX_ITEMS, StagingStore, stage_file};
 
     #[test]
     fn drop_reservations_preserve_order_limit_and_ignore_late_results() {
