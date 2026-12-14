@@ -19,7 +19,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use zipbox_platform::IslandDragEvent;
@@ -78,7 +78,12 @@ pub fn attach_island(hwnd: isize, _feeding: bool) {
     ISLAND_HWND.store(hwnd, Ordering::SeqCst);
 }
 
-pub fn present_island(hwnd: isize, feeding: bool, on_cursor_monitor: bool) -> bool {
+pub fn present_island(
+    hwnd: isize,
+    feeding: bool,
+    on_cursor_monitor: bool,
+    feed_size: (f32, f32),
+) -> bool {
     if hwnd == 0 {
         return false;
     }
@@ -94,12 +99,6 @@ pub fn present_island(hwnd: isize, feeding: bool, on_cursor_monitor: bool) -> bo
                 SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE,
             ) != 0;
         }
-        let mut rect = RECT::default();
-        if GetWindowRect(hwnd as HWND, &mut rect) == 0 {
-            return false;
-        }
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
         let monitor = if on_cursor_monitor {
             let mut cursor = POINT::default();
             if GetCursorPos(&mut cursor) == 0 {
@@ -117,8 +116,44 @@ pub fn present_island(hwnd: isize, feeding: bool, on_cursor_monitor: bool) -> bo
         if GetMonitorInfoW(monitor, &mut info) == 0 {
             return false;
         }
-        let dpi = GetDpiForWindow(hwnd as HWND).max(96) as i32;
-        let margin = TOP_MARGIN_LOGICAL * dpi / 96;
+        // The GPUI window is created hidden, so its native rect is still the
+        // system default until GPUI applies the requested bounds. Size it
+        // explicitly from the feed layout instead of trusting GetWindowRect.
+        let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) != 0 {
+            let dpi = GetDpiForWindow(hwnd as HWND).max(96);
+            dpi_x = dpi;
+            dpi_y = dpi;
+        }
+        let scale_x = dpi_x.max(96) as f32 / 96.0;
+        let scale_y = dpi_y.max(96) as f32 / 96.0;
+        let client_width = (feed_size.0 * scale_x).round().max(1.0) as i32;
+        let client_height = (feed_size.1 * scale_y).round().max(1.0) as i32;
+        // The feed layout is measured in client pixels, so grow the window rect
+        // by its own invisible frame. Measuring the current window works for
+        // the DWM popup border, which `AdjustWindowRectEx` reports inaccurately.
+        let (mut frame_width, mut frame_height) = (0i32, 0i32);
+        let mut window_rect = RECT::default();
+        let mut client_rect = RECT::default();
+        if GetWindowRect(hwnd as HWND, &mut window_rect) != 0
+            && GetClientRect(hwnd as HWND, &mut client_rect) != 0
+        {
+            let current_dpi = GetDpiForWindow(hwnd as HWND).max(96) as f32;
+            frame_width = ((window_rect.right - window_rect.left)
+                - (client_rect.right - client_rect.left))
+                .max(0);
+            frame_height = ((window_rect.bottom - window_rect.top)
+                - (client_rect.bottom - client_rect.top))
+                .max(0);
+            let rescale = dpi_x.max(96) as f32 / current_dpi;
+            if rescale != 1.0 {
+                frame_width = (frame_width as f32 * rescale).round() as i32;
+                frame_height = (frame_height as f32 * rescale).round() as i32;
+            }
+        }
+        let width = client_width + frame_width;
+        let height = client_height + frame_height;
+        let margin = (TOP_MARGIN_LOGICAL as f32 * scale_y).round() as i32;
         let x = info.rcWork.left + (info.rcWork.right - info.rcWork.left - width) / 2;
         let y = info.rcWork.top + margin;
         SetWindowPos(

@@ -205,6 +205,14 @@ pub(crate) fn island_attach(window: &Window, feeding: bool) {
 pub(crate) fn island_present(window: &Window, feeding: bool, on_cursor_monitor: bool) {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let Some(handle) = island_handle(window) {
+        #[cfg(target_os = "windows")]
+        backend::present_island(
+            handle,
+            feeding,
+            on_cursor_monitor,
+            (crate::staging::FEED_WIDTH, crate::staging::FEED_HEIGHT),
+        );
+        #[cfg(target_os = "macos")]
         backend::present_island(handle, feeding, on_cursor_monitor);
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]

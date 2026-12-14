@@ -324,6 +324,15 @@ impl IslandView {
                     .border_color(if excited { amber(0.60) } else { white(0.10) })
                     .shadow_lg()
             })
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.drop_over = false;
+                staging::drop_paths(cx, paths.paths().to_vec());
+            }))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered {
+                    this.set_drop_over(false, cx);
+                }
+            }))
             .px(px(12.0))
             .gap(px(9.0))
             .items_center()
@@ -1154,10 +1163,12 @@ impl Render for IslandView {
                     )
                     .on_action(|_: &crate::app::QuitZipBox, _, cx| cx.quit())
             })
-            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.drop_over = false;
-                staging::drop_paths(cx, paths.paths().to_vec());
-            }))
+            .when(!self.feeding, |this| {
+                this.on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                    this.drop_over = false;
+                    staging::drop_paths(cx, paths.paths().to_vec());
+                }))
+            })
             .on_drag_move::<ExternalPaths>(cx.listener(
                 |this, _event: &DragMoveEvent<ExternalPaths>, _, cx| {
                     this.set_drop_over(true, cx);

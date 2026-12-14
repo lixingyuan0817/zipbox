@@ -567,10 +567,18 @@ fn sync_island_window(cx: &mut App, at_cursor: bool) {
                 Ok(handle) => {
                     cx.global_mut::<IslandWindowState>().current = Some((handle, presentation));
                     if store(cx).read(cx).presentation == presentation {
-                        let _ = handle.update(cx, |_, window, _| {
+                        let _ = handle.update(cx, |_, window, app| {
                             platform::island_attach(window, feeding);
                             if feeding || morph_source.is_some() {
                                 platform::island_present(window, feeding, true);
+                            }
+                            // The native present resizes the hidden window from
+                            // inside this update, so its own resize callback is
+                            // dropped while the app is borrowed. Refresh the
+                            // cached viewport here so layout matches the window.
+                            #[cfg(target_os = "windows")]
+                            if feeding {
+                                window.bounds_changed(app);
                             }
                             if !feeding && morph_source.is_some() {
                                 window.activate_window();
