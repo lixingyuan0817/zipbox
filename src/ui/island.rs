@@ -328,6 +328,13 @@ impl IslandView {
                 this.drop_over = false;
                 staging::drop_paths(cx, paths.paths().to_vec());
             }))
+            .on_drag_move::<ExternalPaths>(cx.listener(
+                |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    // Drag listeners fire for the whole window, so check the
+                    // pill bounds to ignore the transparent padding.
+                    this.set_drop_over(event.bounds.contains(&event.event.position), cx);
+                },
+            ))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if !*hovered {
                     this.set_drop_over(false, cx);
@@ -1168,12 +1175,12 @@ impl Render for IslandView {
                     this.drop_over = false;
                     staging::drop_paths(cx, paths.paths().to_vec());
                 }))
+                .on_drag_move::<ExternalPaths>(cx.listener(
+                    |this, _event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                        this.set_drop_over(true, cx);
+                    },
+                ))
             })
-            .on_drag_move::<ExternalPaths>(cx.listener(
-                |this, _event: &DragMoveEvent<ExternalPaths>, _, cx| {
-                    this.set_drop_over(true, cx);
-                },
-            ))
             .on_file_drop_exit(cx.listener(|this, _event: &FileDropEvent, _, cx| {
                 this.set_drop_over(false, cx);
             }))

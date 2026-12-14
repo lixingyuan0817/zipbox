@@ -15,11 +15,13 @@ use windows_sys::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    MonitorFromWindow,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use zipbox_platform::IslandDragEvent;
@@ -33,6 +35,12 @@ const PROBE_TIMEOUT_MS: u32 = 48;
 const WM_PROBE: u32 = WM_APP + 1;
 const WM_HIDE_PROBE: u32 = WM_APP + 2;
 const PROBE_TIMER: usize = 1;
+// Visible pill bounds inside the feed window, in logical pixels: the layout
+// grows to 194x54 on hover and down to 186x48 while feeding, anchored 0..10px
+// from the client top.
+const PILL_HIT_WIDTH: f32 = 194.0;
+const PILL_HIT_HEIGHT: f32 = 64.0;
+const ISLAND_HIT_SUBCLASS_ID: usize = 0x5A42;
 
 static ISLAND_HWND: AtomicIsize = AtomicIsize::new(0);
 static PROBE_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -74,8 +82,99 @@ struct MonitorState {
     last_move_emit: Instant,
 }
 
-pub fn attach_island(hwnd: isize, _feeding: bool) {
+pub fn attach_island(hwnd: isize, feeding: bool) {
     ISLAND_HWND.store(hwnd, Ordering::SeqCst);
+    if hwnd == 0 || !feeding {
+        return;
+    }
+    let hwnd = hwnd as HWND;
+    unsafe {
+        // Only the visible pill may receive mouse input; the transparent
+        // padding must fall through so hover and drop state match what the
+        // user sees. The subclass also makes the whole window client area.
+        SetWindowSubclass(hwnd, Some(island_hit_test), ISLAND_HIT_SUBCLASS_ID, 0);
+        clear_window_accent(hwnd);
+    }
+}
+
+// GPUI marks transparent windows with a composition accent whose border flag
+// paints a 1px light line along the top edge.
+unsafe fn clear_window_accent(hwnd: HWND) {
+    #[repr(C)]
+    struct AccentPolicy {
+        state: u32,
+        flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+    #[repr(C)]
+    struct WindowCompositionAttributeData {
+        attribute: u32,
+        data: *mut core::ffi::c_void,
+        size: usize,
+    }
+    unsafe {
+        let module = GetModuleHandleW(windows_sys::w!("user32.dll"));
+        if module.is_null() {
+            return;
+        }
+        let Some(raw) = GetProcAddress(module, windows_sys::s!("SetWindowCompositionAttribute"))
+        else {
+            return;
+        };
+        let set: unsafe extern "system" fn(HWND, *mut WindowCompositionAttributeData) -> i32 =
+            std::mem::transmute(raw);
+        let accent = AccentPolicy {
+            state: 0,
+            flags: 0,
+            gradient_color: 0,
+            animation_id: 0,
+        };
+        let mut data = WindowCompositionAttributeData {
+            attribute: 0x13,
+            data: &accent as *const _ as *mut _,
+            size: std::mem::size_of::<AccentPolicy>(),
+        };
+        let _ = set(hwnd, &mut data);
+    }
+}
+
+unsafe extern "system" fn island_hit_test(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if message == WM_NCCALCSIZE && wparam != 0 {
+        return 0;
+    }
+    if message == WM_NCHITTEST {
+        let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+        let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+        if !unsafe { pill_contains_screen_point(hwnd, x, y) } {
+            return HTTRANSPARENT as LRESULT;
+        }
+    }
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
+unsafe fn pill_contains_screen_point(hwnd: HWND, x: i32, y: i32) -> bool {
+    let mut client = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut client) } == 0 {
+        return true;
+    }
+    let mut origin = POINT::default();
+    if unsafe { ClientToScreen(hwnd, &mut origin) } == 0 {
+        return true;
+    }
+    let scale = (unsafe { GetDpiForWindow(hwnd) }.max(96)) as f32 / 96.0;
+    let width = (PILL_HIT_WIDTH * scale).round() as i32;
+    let height = (PILL_HIT_HEIGHT * scale).round() as i32;
+    let left = origin.x + ((client.right - client.left) - width) / 2;
+    let top = origin.y;
+    x >= left && x < left + width && y >= top && y < top + height
 }
 
 pub fn present_island(
@@ -602,7 +701,7 @@ fn cursor_over_island(point: POINT) -> bool {
     if hwnd == 0 {
         return false;
     }
-    unsafe { WindowFromPoint(point) == hwnd as HWND }
+    unsafe { pill_contains_screen_point(hwnd as HWND, point.x, point.y) }
 }
 
 #[cfg(test)]
