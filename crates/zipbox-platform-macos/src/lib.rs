@@ -252,9 +252,9 @@ impl FinderPresentation {
         }
         Ok(unsafe {
             Self {
-                copy: std::mem::transmute::<_, CopyServiceActions>(copy),
-                save: std::mem::transmute::<_, UpdateServiceActions>(save),
-                reset: std::mem::transmute::<_, UpdateServiceActions>(reset),
+                copy: std::mem::transmute::<*const std::ffi::c_void, CopyServiceActions>(copy),
+                save: std::mem::transmute::<*const std::ffi::c_void, UpdateServiceActions>(save),
+                reset: std::mem::transmute::<*const std::ffi::c_void, UpdateServiceActions>(reset),
             }
         })
     }

@@ -302,11 +302,11 @@ fn is_hidden(path: &Path) -> bool {
         .file_name()
         .map(|n| n.to_string_lossy().starts_with('.'))
         .unwrap_or(false);
-    if dot {
-        return true;
-    }
     #[cfg(windows)]
     {
+        if dot {
+            return true;
+        }
         use std::os::windows::fs::MetadataExt;
         if let Ok(meta) = std::fs::metadata(path) {
             const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
@@ -314,8 +314,12 @@ fn is_hidden(path: &Path) -> bool {
                 return true;
             }
         }
+        false
     }
-    false
+    #[cfg(not(windows))]
+    {
+        dot
+    }
 }
 
 fn is_junk(path: &Path) -> bool {

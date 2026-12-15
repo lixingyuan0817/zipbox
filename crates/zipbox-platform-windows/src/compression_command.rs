@@ -319,6 +319,15 @@ mod tests {
             selection.SetSelection(&input).unwrap();
             command.Execute().unwrap();
         }
-        assert_eq!(*paths.borrow(), vec![file, dir]);
+        let actual: Vec<_> = paths
+            .borrow()
+            .iter()
+            .map(|path| std::fs::canonicalize(path).unwrap())
+            .collect();
+        let expected: Vec<_> = [file, dir]
+            .iter()
+            .map(|path| std::fs::canonicalize(path).unwrap())
+            .collect();
+        assert_eq!(actual, expected);
     }
 }
