@@ -16,7 +16,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use zipbox_engine::{CompressionLevel, CreateFormat, ProgressUpdate};
 
-use super::components::{MOTION_FADE, MOTION_FAST, icon_button, kit_button};
+use super::components::{MOTION_FADE, MOTION_FAST, kit_button};
 use crate::platform;
 use crate::staging::{
     self, HintKind, IslandMorph, IslandPresentation, StagingItem, StagingJob, StagingStore,
@@ -341,7 +341,6 @@ impl IslandView {
         store.update(cx, |store, cx| {
             store.preview_id = Some(id);
             store.more_menu = false;
-            store.title_menu = false;
             cx.notify();
         });
     }
@@ -406,15 +405,10 @@ impl IslandView {
         store.update(cx, |store, cx| {
             if store.preview_id.is_some() {
                 store.preview_id = None;
-            } else if store.confirm_clear
-                || store.close_confirm
-                || store.more_menu
-                || store.title_menu
-            {
+            } else if store.confirm_clear || store.close_confirm || store.more_menu {
                 store.confirm_clear = false;
                 store.close_confirm = false;
                 store.more_menu = false;
-                store.title_menu = false;
             } else {
                 return;
             }
@@ -756,6 +750,7 @@ impl IslandView {
 
     fn popover_shell(palette: Palette, width: f32) -> Div {
         v_flex()
+            .occlude()
             .p(px(4.0))
             .gap(px(1.0))
             .w(px(width))
@@ -843,7 +838,6 @@ impl IslandView {
         let store = staging::store(cx);
         store.update(cx, |store, cx| {
             store.more_menu = false;
-            store.title_menu = false;
             store.confirm_clear = false;
             cx.notify();
         });
@@ -1431,57 +1425,6 @@ impl IslandView {
         Some(row.into_any_element())
     }
 
-    fn render_title_menu(&self, palette: Palette, cx: &Context<Self>) -> AnyElement {
-        Self::popover_shell(palette, 188.0)
-            .child(Self::menu_row(
-                "island-title-open",
-                "打开 ZipBox 应用",
-                false,
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    this.close_menus(cx);
-                    this.open_app(cx);
-                }),
-            ))
-            .child(Self::menu_row(
-                "island-title-settings",
-                "压缩设置…",
-                false,
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    this.close_menus(cx);
-                    this.open_app(cx);
-                }),
-            ))
-            .child(
-                div()
-                    .h(px(1.0))
-                    .w_full()
-                    .my(px(3.0))
-                    .mx(px(6.0))
-                    .bg(palette.separator),
-            )
-            .child(Self::menu_row(
-                "island-title-clear",
-                "清空暂存区",
-                true,
-                palette,
-                cx.listener(|_, _, _, cx| {
-                    let store = staging::store(cx);
-                    store.update(cx, |store, cx| {
-                        store.title_menu = false;
-                        store.more_menu = false;
-                        if store.items.is_empty() || store.job.is_some() {
-                            return;
-                        }
-                        store.confirm_clear = true;
-                        cx.notify();
-                    });
-                }),
-            ))
-            .into_any_element()
-    }
-
     fn render_more_menu(&self, palette: Palette, cx: &Context<Self>) -> AnyElement {
         Self::popover_shell(palette, 176.0)
             .child(Self::menu_row(
@@ -1519,6 +1462,8 @@ impl IslandView {
 
     fn render_clear_pop(&self, count: usize, palette: Palette, cx: &Context<Self>) -> AnyElement {
         v_flex()
+            .id("island-clear-pop")
+            .occlude()
             .w(px(196.0))
             .p(px(10.0))
             .gap(px(9.0))
@@ -1707,11 +1652,11 @@ impl IslandView {
         Some(
             div()
                 .id("island-preview-scrim")
+                .occlude()
                 .absolute()
                 .top_0()
                 .left_0()
                 .size_full()
-                .rounded(px(RADIUS_SURFACE))
                 .bg(palette.preview_scrim)
                 .p(px(12.0))
                 .on_click(cx.listener(|_, _, _, cx| {
@@ -1742,7 +1687,6 @@ impl IslandView {
         let empty = count == 0;
         let enabled = !empty && !busy && !pending;
         let list_open = state.list_open && !empty;
-        let alone = cx.windows().len() <= 1;
 
         let app_icon = div()
             .size(px(24.0))
@@ -1823,29 +1767,6 @@ impl IslandView {
                         .h_full()
                         .window_control_area(WindowControlArea::Drag),
                 )
-                .child(
-                    island_icon_button("island-title-menu", AppIcon::Ellipsis, "更多操作", cx)
-                        .on_click(cx.listener(|_, _, _, cx| {
-                            let store = staging::store(cx);
-                            store.update(cx, |store, cx| {
-                                store.title_menu = !store.title_menu;
-                                store.more_menu = false;
-                                store.confirm_clear = false;
-                                store.close_confirm = false;
-                                cx.notify();
-                            });
-                        })),
-                )
-                .when(!busy && alone, |this| {
-                    this.child(
-                        icon_button(
-                            "island-open-app",
-                            AppIcon::SquareArrowOutUpRight,
-                            "打开 ZipBox",
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.open_app(cx))),
-                    )
-                })
                 .when(!busy, |this| {
                     this.child(
                         kit_button("island-close")
@@ -1888,7 +1809,6 @@ impl IslandView {
                             store.confirm_clear = true;
                             store.close_confirm = false;
                             store.more_menu = false;
-                            store.title_menu = false;
                             cx.notify();
                         });
                     })),
@@ -2033,7 +1953,6 @@ impl IslandView {
                     let store = staging::store(cx);
                     store.update(cx, |store, cx| {
                         store.more_menu = !store.more_menu;
-                        store.title_menu = false;
                         store.confirm_clear = false;
                         store.close_confirm = false;
                         cx.notify();
@@ -2150,15 +2069,6 @@ impl IslandView {
                     .child(titlebar),
             )
             .child(body);
-        if state.title_menu {
-            root = root.child(
-                div()
-                    .absolute()
-                    .top(px(36.0))
-                    .right(px(10.0))
-                    .child(self.render_title_menu(palette, cx)),
-            );
-        }
         if let Some(preview) = self.render_preview(state, palette, cx) {
             root = root.child(preview);
         }
@@ -2277,9 +2187,8 @@ impl Render for IslandView {
                 if !*hovered {
                     let store = staging::store(cx);
                     store.update(cx, |store, cx| {
-                        if store.more_menu || store.title_menu || store.confirm_clear {
+                        if store.more_menu || store.confirm_clear {
                             store.more_menu = false;
-                            store.title_menu = false;
                             store.confirm_clear = false;
                             cx.notify();
                         }

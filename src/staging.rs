@@ -115,7 +115,6 @@ pub(crate) struct StagingStore {
     pub confirm_clear: bool,
     pub close_confirm: bool,
     pub more_menu: bool,
-    pub title_menu: bool,
     pub list_open: bool,
     pub preview_id: Option<u64>,
     pub name: Option<String>,
@@ -738,7 +737,6 @@ impl StagingStore {
             confirm_clear: false,
             close_confirm: false,
             more_menu: false,
-            title_menu: false,
             list_open: false,
             preview_id: None,
             name: None,
@@ -797,7 +795,6 @@ impl StagingStore {
         self.confirm_clear = false;
         self.close_confirm = false;
         self.more_menu = false;
-        self.title_menu = false;
         self.list_open = false;
         self.preview_id = None;
         self.feed_hover = false;
@@ -919,7 +916,6 @@ impl StagingStore {
         self.confirm_clear = false;
         self.close_confirm = false;
         self.more_menu = false;
-        self.title_menu = false;
         self.list_open = false;
         self.preview_id = None;
         self.name = None;
@@ -1308,7 +1304,6 @@ impl StagingStore {
         }
         self.confirm_clear = false;
         self.more_menu = false;
-        self.title_menu = false;
         self.close_confirm = true;
         cx.notify();
     }
