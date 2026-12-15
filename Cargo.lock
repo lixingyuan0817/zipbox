@@ -9284,6 +9284,7 @@ dependencies = [
  "url",
  "winresource",
  "zipbox-engine",
+ "zipbox-i18n",
  "zipbox-platform",
  "zipbox-platform-macos",
  "zipbox-platform-windows",
@@ -9307,17 +9308,24 @@ dependencies = [
  "sevenz-rust2",
  "tar",
  "tempfile",
- "thiserror 2.0.21",
  "unrar",
  "walkdir",
  "xz2",
  "zip",
+ "zipbox-i18n",
  "zstd 0.13.6",
 ]
 
 [[package]]
+name = "zipbox-i18n"
+version = "0.1.0"
+
+[[package]]
 name = "zipbox-platform"
 version = "0.1.0"
+dependencies = [
+ "zipbox-i18n",
+]
 
 [[package]]
 name = "zipbox-platform-macos"
@@ -9333,6 +9341,7 @@ dependencies = [
  "objc2-uniform-type-identifiers",
  "raw-window-handle",
  "tempfile",
+ "zipbox-i18n",
  "zipbox-platform",
 ]
 
@@ -9346,6 +9355,7 @@ dependencies = [
  "windows-core 0.61.2",
  "windows-sys 0.61.2",
  "winreg",
+ "zipbox-i18n",
  "zipbox-platform",
 ]
 

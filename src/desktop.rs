@@ -100,7 +100,7 @@ impl ResidentInstance {
     pub fn claim(request: &LaunchRequest) -> Result<Option<Self>, String> {
         let bytes = serde_json::to_vec(request).map_err(|error| error.to_string())?;
         if bytes.len() > platform::INSTANCE_MAX_REQUEST {
-            return Err("选中的文件数量过多，无法转发给 ZipBox".to_string());
+            return Err(zipbox_i18n::tr("选中的文件数量过多，无法转发给 ZipBox").to_string());
         }
         let (sender, requests) = futures::channel::mpsc::unbounded();
         match platform::claim_instance(
@@ -227,9 +227,9 @@ pub(crate) fn set_monitor(enabled: bool, cx: &mut App) {
     let result = staging::set_monitor(enabled, cx).and_then(|()| {
         let mut settings = cx.global::<Settings>().clone();
         settings.staging_monitor = enabled;
-        let result = settings
-            .try_save()
-            .map_err(|error| format!("无法保存拖拽监听设置：{error}"));
+        let result = settings.try_save().map_err(|error| {
+            zipbox_i18n::tf("无法保存拖拽监听设置：{}", &[&(error).to_string()[..]])
+        });
         cx.set_global(settings);
         result
     });

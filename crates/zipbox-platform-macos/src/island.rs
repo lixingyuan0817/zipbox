@@ -187,7 +187,7 @@ pub fn start_drag_monitor(
     callback: Box<dyn Fn(IslandDragEvent) + Send + Sync>,
 ) -> Result<(), String> {
     let Some(_mtm) = MainThreadMarker::new() else {
-        return Err("暂存区拖动监听必须在主线程启动".to_string());
+        return Err(zipbox_i18n::tr("暂存区拖动监听必须在主线程启动").to_string());
     };
     if MONITOR.with(|monitor| monitor.borrow().is_some()) {
         return Ok(());

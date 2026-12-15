@@ -1,11 +1,15 @@
 use std::path::Path;
 
 pub const SUPPORTS_FILE_ASSOCIATIONS: bool = cfg!(any(target_os = "macos", target_os = "windows"));
-pub const DEFAULT_APPS_HINT: Option<&str> = if cfg!(target_os = "windows") {
-    Some("点击格式右侧的「设为默认」。需要 Windows 确认时，请选择 ZipBox 并点击「始终」。")
-} else {
-    None
-};
+pub fn default_apps_hint() -> Option<&'static str> {
+    if cfg!(target_os = "windows") {
+        Some(zipbox_i18n::tr(
+            "点击格式右侧的「设为默认」。需要 Windows 确认时，请选择 ZipBox 并点击「始终」。",
+        ))
+    } else {
+        None
+    }
+}
 pub const PRIMARY_SHORTCUT_MODIFIER: &str = if cfg!(target_os = "macos") {
     "⌘"
 } else {
@@ -46,8 +50,8 @@ impl ShellExtraction {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Here => "解压到此处",
-            Self::InFolder => "解压到同名文件夹",
+            Self::Here => zipbox_i18n::tr("解压到此处"),
+            Self::InFolder => zipbox_i18n::tr("解压到同名文件夹"),
         }
     }
 
@@ -113,9 +117,9 @@ impl ShellMenuAction {
     pub fn label(self) -> &'static str {
         match self {
             Self::Extract(action) => action.label(),
-            Self::CompressZip => "添加到 ZIP",
-            Self::Compress7z => "添加到 7z",
-            Self::Compress => "添加到压缩包",
+            Self::CompressZip => zipbox_i18n::tr("添加到 ZIP"),
+            Self::Compress7z => zipbox_i18n::tr("添加到 7z"),
+            Self::Compress => zipbox_i18n::tr("添加到压缩包"),
         }
     }
 
@@ -156,14 +160,22 @@ impl ShellMenuLocation {
     pub fn section(self) -> (&'static str, &'static str, Option<&'static str>) {
         match self {
             #[cfg(target_os = "macos")]
-            Self::QuickActions => ("shell-menu-finder-quick-actions", "Finder 快速操作", None),
+            Self::QuickActions => (
+                "shell-menu-finder-quick-actions",
+                zipbox_i18n::tr("Finder 快速操作"),
+                None,
+            ),
             #[cfg(target_os = "macos")]
-            Self::Services => ("shell-menu-finder-services", "Finder 服务", None),
+            Self::Services => (
+                "shell-menu-finder-services",
+                zipbox_i18n::tr("Finder 服务"),
+                None,
+            ),
             #[cfg(target_os = "windows")]
             Self::Explorer => (
                 "shell-menu-explorer",
-                "资源管理器",
-                Some("Windows 11 可在「显示更多选项」中查看。"),
+                zipbox_i18n::tr("资源管理器"),
+                Some(zipbox_i18n::tr("Windows 11 可在「显示更多选项」中查看。")),
             ),
         }
     }

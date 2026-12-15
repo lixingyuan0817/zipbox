@@ -150,7 +150,8 @@ impl IslandView {
         let appearance_subscription = window.observe_window_appearance(move |_, cx| {
             let _ = appearance.update(cx, |_, cx| cx.notify());
         });
-        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("暂存文件名"));
+        let name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(zipbox_i18n::tr("暂存文件名")));
         let name_subscription =
             cx.subscribe(&name_input, |this, _, event: &InputEvent, cx| match event {
                 InputEvent::PressEnter {
@@ -274,7 +275,7 @@ impl IslandView {
             files: true,
             directories: true,
             multiple: true,
-            prompt: Some("添加到暂存区".into()),
+            prompt: Some(zipbox_i18n::tr("添加到暂存区").into()),
         });
         cx.spawn(async move |_, cx| {
             let Ok(Ok(Some(paths))) = receiver.await else {
@@ -592,21 +593,23 @@ impl IslandView {
         }
         let cat_size = (34.0 + 5.0 * hover) * scale;
         let title = if chomp {
-            "好吃！"
+            zipbox_i18n::tr("好吃！")
         } else if excited {
-            "松手投喂"
+            zipbox_i18n::tr("松手投喂")
         } else {
-            "喂我"
+            zipbox_i18n::tr("喂我")
         };
         let subtitle = if chomp {
-            "正在打开暂存区…".to_string()
+            zipbox_i18n::tr("正在打开暂存区…").to_string()
         } else if excited {
             match hint {
-                Some(HintKind::Internal { count }) => format!("{count} 个项目"),
-                _ => "把文件放下".to_string(),
+                Some(HintKind::Internal { count }) => {
+                    zipbox_i18n::tf("{} 个项目", &[&count.to_string()])
+                }
+                _ => zipbox_i18n::tr("把文件放下").to_string(),
             }
         } else {
-            "拖动文件到我这里".to_string()
+            zipbox_i18n::tr("拖动文件到我这里").to_string()
         };
 
         h_flex()
@@ -848,11 +851,11 @@ impl IslandView {
         let name = item.name.clone();
         let is_dir = item.is_dir;
         let meta = if item.pending {
-            "正在添加…".to_string()
+            zipbox_i18n::tr("正在添加…").to_string()
         } else if item.missing {
-            "已失效".to_string()
+            zipbox_i18n::tr("已失效").to_string()
         } else if is_dir {
-            "文件夹".to_string()
+            zipbox_i18n::tr("文件夹").to_string()
         } else {
             format_size(item.size)
         };
@@ -899,7 +902,10 @@ impl IslandView {
         )
         .size(px(20.0))
         .icon(Icon::new(AppIcon::X).size(px(10.0)))
-        .accessibility_label(format!("从暂存区移除 {name}"))
+        .accessibility_label(zipbox_i18n::tf(
+            "从暂存区移除 {}",
+            &[&(name).to_string()[..]],
+        ))
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
             this.remove_item(id, cx);
@@ -1090,7 +1096,7 @@ impl IslandView {
                             div()
                                 .text_size(px(TEXT_CAPTION))
                                 .text_color(palette.secondary)
-                                .child("拖入文件"),
+                                .child(zipbox_i18n::tr("拖入文件")),
                         ),
                 )
                 .into_any_element()
@@ -1127,7 +1133,7 @@ impl IslandView {
                 .justify_center()
                 .child(
                     Input::new(&self.name_input)
-                        .aria_label("暂存文件名")
+                        .aria_label(zipbox_i18n::tr("暂存文件名"))
                         .h(px(26.0))
                         .w(px(220.0))
                         .rounded(px(RADIUS_CONTROL)),
@@ -1161,8 +1167,8 @@ impl IslandView {
                     island_button("island-rename", cx)
                         .size(px(22.0))
                         .icon(Icon::new(AppIcon::Pencil).size(px(13.0)))
-                        .accessibility_label("重命名暂存文件")
-                        .tooltip("重命名暂存文件")
+                        .accessibility_label(zipbox_i18n::tr("重命名暂存文件"))
+                        .tooltip(zipbox_i18n::tr("重命名暂存文件"))
                         .on_click(cx.listener(|this, _, window, cx| this.start_rename(window, cx))),
                 )
                 .into_any_element()
@@ -1182,9 +1188,9 @@ impl IslandView {
             .sum::<u64>();
         let count = state.items.len();
         let meta = if count == 0 {
-            "0 项".to_string()
+            zipbox_i18n::tr("0 项").to_string()
         } else {
-            format!("{count} 项 · {}", format_size(total))
+            zipbox_i18n::tf("{} 项 · {}", &[&count.to_string(), &format_size(total)])
         };
         let chevron = if state.list_open {
             AppIcon::ChevronUp
@@ -1208,8 +1214,8 @@ impl IslandView {
                 island_button("island-list-toggle", cx)
                     .size(px(20.0))
                     .icon(Icon::new(chevron).size(px(12.0)))
-                    .accessibility_label("切换文件列表")
-                    .tooltip("切换文件列表")
+                    .accessibility_label(zipbox_i18n::tr("切换文件列表"))
+                    .tooltip(zipbox_i18n::tr("切换文件列表"))
                     .on_click(cx.listener(|_, _, _, cx| {
                         let store = staging::store(cx);
                         store.update(cx, |store, cx| {
@@ -1235,7 +1241,7 @@ impl IslandView {
                     .text_color(palette.control)
                     .hover(|this| this.opacity(0.75))
                     .on_click(cx.listener(|this, _, _, cx| this.open_app(cx)))
-                    .child("设置"),
+                    .child(zipbox_i18n::tr("设置")),
             )
             .into_any_element()
     }
@@ -1247,7 +1253,7 @@ impl IslandView {
             .rounded_full()
             .label(level.label())
             .dropdown_caret(true)
-            .accessibility_label("选择压缩级别")
+            .accessibility_label(zipbox_i18n::tr("选择压缩级别"))
             .dropdown_menu(move |menu, _, _| {
                 let mut menu = menu;
                 let current = level;
@@ -1284,7 +1290,7 @@ impl IslandView {
                     .text_size(px(TEXT_BODY))
                     .font_medium()
                     .text_color(palette.text)
-                    .child("压缩级别"),
+                    .child(zipbox_i18n::tr("压缩级别")),
             )
             .child(level_button)
             .into_any_element()
@@ -1356,7 +1362,7 @@ impl IslandView {
                     .ghost()
                     .compact()
                     .rounded_full()
-                    .label("取消")
+                    .label(zipbox_i18n::tr("取消"))
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx))),
             )
             .into_any_element()
@@ -1410,25 +1416,24 @@ impl IslandView {
             let reveal_path = path.clone();
             row = row
                 .child(
-                    island_text_button("island-result-reveal", "显示", cx).on_click(cx.listener(
-                        move |this, _, _, _| {
+                    island_text_button("island-result-reveal", zipbox_i18n::tr("显示"), cx)
+                        .on_click(cx.listener(move |this, _, _, _| {
                             this.reveal_result(&reveal_path);
-                        },
-                    )),
+                        })),
                 )
                 .child(
-                    island_text_button("island-result-open", "打开", cx).on_click(cx.listener(
-                        move |this, _, _, cx| {
+                    island_text_button("island-result-open", zipbox_i18n::tr("打开"), cx).on_click(
+                        cx.listener(move |this, _, _, cx| {
                             this.open_result(path.clone(), cx);
-                        },
-                    )),
+                        }),
+                    ),
                 );
         }
         row = row.child(
             island_button("island-result-close", cx)
                 .size(px(20.0))
                 .icon(Icon::new(AppIcon::X).size(px(10.0)))
-                .accessibility_label("关闭结果提示")
+                .accessibility_label(zipbox_i18n::tr("关闭结果提示"))
                 .on_click(cx.listener(|this, _, _, cx| this.dismiss_result(cx))),
         );
         Some(row.into_any_element())
@@ -1438,7 +1443,7 @@ impl IslandView {
         Self::popover_shell(palette, 176.0)
             .child(Self::menu_row(
                 "island-more-reveal",
-                "打开暂存文件夹",
+                zipbox_i18n::tr("打开暂存文件夹"),
                 false,
                 palette,
                 cx.listener(|this, _, _, cx| {
@@ -1448,7 +1453,7 @@ impl IslandView {
             ))
             .child(Self::menu_row(
                 "island-more-compress",
-                "更多压缩选项…",
+                zipbox_i18n::tr("更多压缩选项…"),
                 false,
                 palette,
                 cx.listener(|this, _, _, cx| {
@@ -1458,7 +1463,7 @@ impl IslandView {
             ))
             .child(Self::menu_row(
                 "island-more-add",
-                "添加文件…",
+                zipbox_i18n::tr("添加文件…"),
                 false,
                 palette,
                 cx.listener(|this, _, _, cx| {
@@ -1486,7 +1491,7 @@ impl IslandView {
                     .truncate()
                     .text_size(px(12.0))
                     .text_color(palette.text)
-                    .child(format!("清空全部 {count} 项？")),
+                    .child(zipbox_i18n::tf("清空全部 {} 项？", &[&count.to_string()])),
             )
             .child(
                 h_flex()
@@ -1496,14 +1501,14 @@ impl IslandView {
                         kit_button("island-clear-cancel")
                             .compact()
                             .rounded_full()
-                            .label("取消")
+                            .label(zipbox_i18n::tr("取消"))
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_clear(cx))),
                     )
                     .child(
                         kit_button("island-clear-confirm")
                             .compact()
                             .rounded_full()
-                            .label("清空")
+                            .label(zipbox_i18n::tr("清空"))
                             .custom(
                                 ButtonCustomVariant::new(cx)
                                     .color(palette.danger)
@@ -1537,7 +1542,7 @@ impl IslandView {
         let thumb = (!item.is_dir && !item.pending && Self::is_thumbnail(&item.path))
             .then(|| item.path.clone());
         let meta = if item.is_dir {
-            "文件夹".to_string()
+            zipbox_i18n::tr("文件夹").to_string()
         } else {
             format_size(item.size)
         };
@@ -1601,8 +1606,8 @@ impl IslandView {
                 island_button("island-preview-close", cx)
                     .size(px(24.0))
                     .icon(Icon::new(AppIcon::X).size(px(12.0)))
-                    .accessibility_label("关闭预览")
-                    .tooltip("关闭预览")
+                    .accessibility_label(zipbox_i18n::tr("关闭预览"))
+                    .tooltip(zipbox_i18n::tr("关闭预览"))
                     .on_click(cx.listener(|_, _, _, cx| {
                         let store = staging::store(cx);
                         store.update(cx, |store, cx| {
@@ -1633,7 +1638,7 @@ impl IslandView {
                             .size(px(24.0))
                             .icon(Icon::new(AppIcon::ChevronLeft).size(px(12.0)))
                             .disabled(index == 0)
-                            .accessibility_label("上一个文件")
+                            .accessibility_label(zipbox_i18n::tr("上一个文件"))
                             .on_click(cx.listener(|this, _, _, cx| this.step_preview(-1, cx))),
                     )
                     .child(
@@ -1641,7 +1646,7 @@ impl IslandView {
                             .size(px(24.0))
                             .icon(Icon::new(AppIcon::ChevronRight).size(px(12.0)))
                             .disabled(index + 1 >= count)
-                            .accessibility_label("下一个文件")
+                            .accessibility_label(zipbox_i18n::tr("下一个文件"))
                             .on_click(cx.listener(|this, _, _, cx| this.step_preview(1, cx))),
                     ),
             );
@@ -1725,19 +1730,19 @@ impl IslandView {
                         .text_size(px(14.0))
                         .font_medium()
                         .text_color(palette.text)
-                        .child("清空暂存区？"),
+                        .child(zipbox_i18n::tr("清空暂存区？")),
                 )
                 .child(
                     kit_button("island-close-cancel")
                         .ghost()
                         .compact()
-                        .label("取消")
+                        .label(zipbox_i18n::tr("取消"))
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_clear(cx))),
                 )
                 .child(
                     kit_button("island-close-confirm")
                         .compact()
-                        .label("清空")
+                        .label(zipbox_i18n::tr("清空"))
                         .custom(
                             ButtonCustomVariant::new(cx)
                                 .foreground(palette.error_text)
@@ -1768,7 +1773,7 @@ impl IslandView {
                         .font_medium()
                         .text_color(palette.text)
                         .window_control_area(WindowControlArea::Drag)
-                        .child("暂存区"),
+                        .child(zipbox_i18n::tr("暂存区")),
                 )
                 .child(
                     div()
@@ -1783,8 +1788,8 @@ impl IslandView {
                             .size(px(26.0))
                             .rounded_full()
                             .icon(Icon::default().data(super::POWER_ICON_SVG))
-                            .accessibility_label("关闭暂存区（清空）")
-                            .tooltip("关闭暂存区（清空）")
+                            .accessibility_label(zipbox_i18n::tr("关闭暂存区（清空）"))
+                            .tooltip(zipbox_i18n::tr("关闭暂存区（清空）"))
                             .custom(
                                 ButtonCustomVariant::new(cx)
                                     .color(palette.danger)
@@ -1803,25 +1808,34 @@ impl IslandView {
             .w_full()
             .items_center()
             .child(
-                island_icon_button("island-add", AppIcon::Plus, "添加文件…", cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.add_files(cx))),
+                island_icon_button(
+                    "island-add",
+                    AppIcon::Plus,
+                    zipbox_i18n::tr("添加文件…"),
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.add_files(cx))),
             )
             .child(div().flex_1())
             .child(
-                island_icon_button("island-clear", AppIcon::Trash, "清空暂存区", cx).on_click(
-                    cx.listener(|_, _, _, cx| {
-                        let store = staging::store(cx);
-                        store.update(cx, |store, cx| {
-                            if store.items.is_empty() || store.job.is_some() {
-                                return;
-                            }
-                            store.confirm_clear = true;
-                            store.close_confirm = false;
-                            store.more_menu = false;
-                            cx.notify();
-                        });
-                    }),
-                ),
+                island_icon_button(
+                    "island-clear",
+                    AppIcon::Trash,
+                    zipbox_i18n::tr("清空暂存区"),
+                    cx,
+                )
+                .on_click(cx.listener(|_, _, _, cx| {
+                    let store = staging::store(cx);
+                    store.update(cx, |store, cx| {
+                        if store.items.is_empty() || store.job.is_some() {
+                            return;
+                        }
+                        store.confirm_clear = true;
+                        store.close_confirm = false;
+                        store.more_menu = false;
+                        cx.notify();
+                    });
+                })),
             );
 
         let drag_hint = (motion.attention > 0.0).then(|| {
@@ -1853,10 +1867,11 @@ impl IslandView {
                                 .font_medium()
                                 .text_color(palette.control)
                                 .child(match state.hint {
-                                    Some(HintKind::Internal { count }) => {
-                                        format!("松开以继续添加 {count} 项")
-                                    }
-                                    _ => "松开以加入暂存区".to_string(),
+                                    Some(HintKind::Internal { count }) => zipbox_i18n::tf(
+                                        "松开以继续添加 {} 项",
+                                        &[&count.to_string()],
+                                    ),
+                                    _ => zipbox_i18n::tr("松开以加入暂存区").to_string(),
                                 }),
                         ),
                 )
@@ -1947,7 +1962,7 @@ impl IslandView {
             ))
             .child(Self::action_button(
                 "island-act-copy",
-                "复制路径",
+                zipbox_i18n::tr("复制路径"),
                 AppIcon::Copy,
                 enabled,
                 palette,
@@ -1955,7 +1970,7 @@ impl IslandView {
             ))
             .child(Self::action_button(
                 "island-act-more",
-                "更多",
+                zipbox_i18n::tr("更多"),
                 AppIcon::Ellipsis,
                 !empty && !busy,
                 palette,
@@ -2017,7 +2032,7 @@ impl IslandView {
                     .text_size(px(TEXT_BODY))
                     .font_medium()
                     .text_color(palette.text)
-                    .child("压缩为"),
+                    .child(zipbox_i18n::tr("压缩为")),
             )
             .child(actions)
             .when(state.more_menu, |this| {

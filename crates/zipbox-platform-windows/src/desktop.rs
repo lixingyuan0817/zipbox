@@ -103,7 +103,7 @@ impl NativeWindow {
                 ..Default::default()
             };
             if RegisterClassW(&wc) == 0 {
-                return Err(win_error("注册 ZipBox 窗口失败"));
+                return Err(win_error(zipbox_i18n::tr("注册 ZipBox 窗口失败")));
             }
             // A hidden top-level window receives both FindWindow lookups and
             // Explorer's TaskbarCreated broadcast (message-only windows do not).
@@ -122,7 +122,7 @@ impl NativeWindow {
                 null(),
             );
             if hwnd.is_null() {
-                let error = win_error("创建 ZipBox 窗口失败");
+                let error = win_error(zipbox_i18n::tr("创建 ZipBox 窗口失败"));
                 UnregisterClassW(class.as_ptr(), instance);
                 return Err(error);
             }
@@ -204,7 +204,7 @@ pub fn autostart_status() -> Result<bool, String> {
         };
         Ok(startup_entry(&key, &startup_command()?)? == StartupEntry::Owned)
     })();
-    result.map_err(|error| format!("读取登录启动设置失败：{error}"))
+    result.map_err(|error| zipbox_i18n::tf("读取登录启动设置失败：{}", &[&(error).to_string()[..]]))
 }
 
 fn update_startup_entry(key: &RegKey, command: &OsString, enabled: bool) -> io::Result<()> {
@@ -212,7 +212,7 @@ fn update_startup_entry(key: &RegKey, command: &OsString, enabled: bool) -> io::
         (true, StartupEntry::Missing) => key.set_value(RUN_VALUE, command),
         (true, StartupEntry::Other) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "ZipBox 登录启动项名称已被占用",
+            zipbox_i18n::tr("ZipBox 登录启动项名称已被占用"),
         )),
         (false, StartupEntry::Owned) => match key.delete_value(RUN_VALUE) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -238,7 +238,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         };
         update_startup_entry(&key, &startup_command()?, enabled)
     })();
-    result.map_err(|error| format!("更新登录启动设置失败：{error}"))
+    result.map_err(|error| zipbox_i18n::tf("更新登录启动设置失败：{}", &[&(error).to_string()[..]]))
 }
 
 pub fn launched_at_login() -> bool {
@@ -316,7 +316,7 @@ impl TrayState {
 
     fn restore_icon(&self, hwnd: HWND) -> Result<(), String> {
         if !self.add_icon(hwnd) && unsafe { SetTimer(hwnd, TRAY_RETRY_TIMER, 2000, None) } == 0 {
-            return Err(win_error("创建托盘图标失败"));
+            return Err(win_error(zipbox_i18n::tr("创建托盘图标失败")));
         }
         Ok(())
     }
@@ -340,10 +340,18 @@ impl TrayState {
                     MF_UNCHECKED
                 };
                 let items = [
-                    (MENU_STAGING, MF_STRING, "打开暂存区"),
-                    (MENU_SETTINGS, MF_STRING, "打开 ZipBox 设置"),
-                    (MENU_TOGGLE, MF_STRING | check, "启用拖拽监听"),
-                    (MENU_QUIT, MF_STRING, "完全退出 ZipBox"),
+                    (MENU_STAGING, MF_STRING, zipbox_i18n::tr("打开暂存区")),
+                    (
+                        MENU_SETTINGS,
+                        MF_STRING,
+                        zipbox_i18n::tr("打开 ZipBox 设置"),
+                    ),
+                    (
+                        MENU_TOGGLE,
+                        MF_STRING | check,
+                        zipbox_i18n::tr("启用拖拽监听"),
+                    ),
+                    (MENU_QUIT, MF_STRING, zipbox_i18n::tr("完全退出 ZipBox")),
                 ];
                 let complete = items.into_iter().all(|(id, flags, title)| {
                     AppendMenuW(menu, flags, id, wide(title).as_ptr()) != 0
@@ -391,7 +399,7 @@ pub fn start_tray(
     let window = WindowThread::start("zipbox-tray", move |live, ready| unsafe {
         let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         if taskbar_created == 0 {
-            return Err(win_error("注册托盘恢复消息失败"));
+            return Err(win_error(zipbox_i18n::tr("注册托盘恢复消息失败")));
         }
         // build.rs embeds AppIcon.ico as resource ID 1.
         let icon = LoadImageW(
@@ -403,7 +411,7 @@ pub fn start_tray(
             0,
         );
         if icon.is_null() {
-            return Err(win_error("加载 ZipBox 托盘图标失败"));
+            return Err(win_error(zipbox_i18n::tr("加载 ZipBox 托盘图标失败")));
         }
         let state = Box::new(TrayState {
             callback,
@@ -503,13 +511,13 @@ fn process_identity(process: HANDLE) -> Result<String, String> {
     unsafe {
         let mut token = null_mut();
         if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
-            return Err(win_error("读取 Windows 用户身份失败"));
+            return Err(win_error(zipbox_i18n::tr("读取 Windows 用户身份失败")));
         }
         let token = OwnedHandle::from_raw_handle(token);
         let mut length = 0;
         GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut length);
         if length == 0 {
-            return Err(win_error("读取 Windows 用户 SID 失败"));
+            return Err(win_error(zipbox_i18n::tr("读取 Windows 用户 SID 失败")));
         }
         // TokenUser contains a pointer and must be correctly aligned.
         let mut buffer = vec![0usize; (length as usize).div_ceil(size_of::<usize>())];
@@ -521,7 +529,7 @@ fn process_identity(process: HANDLE) -> Result<String, String> {
             &mut length,
         ) == 0
         {
-            return Err(win_error("读取 Windows 用户 SID 失败"));
+            return Err(win_error(zipbox_i18n::tr("读取 Windows 用户 SID 失败")));
         }
         let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
         let sid = std::slice::from_raw_parts(
@@ -537,7 +545,7 @@ fn process_identity(process: HANDLE) -> Result<String, String> {
             &mut length,
         ) == 0
         {
-            return Err(win_error("读取 Windows 登录会话失败"));
+            return Err(win_error(zipbox_i18n::tr("读取 Windows 登录会话失败")));
         }
         let sid = sid
             .iter()
@@ -576,7 +584,7 @@ pub fn claim_instance(
     callback: Box<dyn Fn(Vec<u8>) + Send + Sync>,
 ) -> Result<InstanceClaim<InstanceGuard>, String> {
     if request.len() > INSTANCE_MAX_REQUEST {
-        return Err("ZipBox 启动请求过大".into());
+        return Err(zipbox_i18n::tr("ZipBox 启动请求过大").into());
     }
     let identity = process_identity(unsafe { GetCurrentProcess() })?;
     claim_named_instance(request, callback, &identity, &identity)
@@ -597,9 +605,9 @@ fn claim_named_instance(
             let mutex = CreateMutexW(null(), 0, name.as_ptr());
             let last_error = GetLastError();
             if mutex.is_null() {
-                return Err(format!(
+                return Err(zipbox_i18n::tf(
                     "创建 ZipBox 实例锁失败：{}",
-                    io::Error::from_raw_os_error(last_error as i32)
+                    &[&(io::Error::from_raw_os_error(last_error as i32)).to_string()[..]],
                 ));
             }
             (
@@ -637,7 +645,7 @@ fn claim_named_instance(
             return Ok(InstanceClaim::Forwarded);
         }
         if Instant::now() >= deadline {
-            return Err("无法连接正在运行的 ZipBox 实例".into());
+            return Err(zipbox_i18n::tr("无法连接正在运行的 ZipBox 实例").into());
         }
         thread::sleep(Duration::from_millis(25));
     }
@@ -664,7 +672,7 @@ fn forward_request(hwnd: HWND, request: &[u8]) -> Result<(), String> {
     if sent != 0 && ack == COPYDATA_ACK {
         Ok(())
     } else {
-        Err("正在运行的 ZipBox 未确认启动请求".into())
+        Err(zipbox_i18n::tr("正在运行的 ZipBox 未确认启动请求").into())
     }
 }
 

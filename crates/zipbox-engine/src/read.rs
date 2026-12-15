@@ -44,13 +44,19 @@ pub fn prepare_source(path: &Path) -> EngineResult<PreparedSource> {
         }
         parts.sort_unstable_by_key(|(index, _)| *index);
         if parts.is_empty() {
-            return Err(EngineError::message(format!("找不到首卷文件：{name}")));
+            return Err(EngineError::message(zipbox_i18n::tf(
+                "找不到首卷文件：{}",
+                &[&(name).to_string()[..]],
+            )));
         }
         for (offset, (index, _)) in parts.iter().enumerate() {
             if *index != offset + 1 {
-                return Err(EngineError::message(format!(
-                    "缺少分卷文件：{base_name}.{:03}",
-                    offset + 1
+                return Err(EngineError::message(zipbox_i18n::tf(
+                    "缺少分卷文件：{}.{}",
+                    &[
+                        &(base_name).to_string()[..],
+                        &format!("{:03}", (offset + 1))[..],
+                    ],
                 )));
             }
         }
@@ -195,8 +201,9 @@ pub fn decode_zip_name(raw: &[u8], fallback: Option<&str>) -> String {
 
 fn list_zip(path: &Path) -> EngineResult<ListedArchive> {
     let file = File::open(path)?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|e| EngineError::message(format!("无法读取 ZIP：{e}")))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| {
+        EngineError::message(zipbox_i18n::tf("无法读取 ZIP：{}", &[&(e).to_string()[..]]))
+    })?;
     let mut entries = Vec::with_capacity(archive.len());
     let mut encrypted = false;
     let mut warnings = Vec::new();
@@ -204,7 +211,10 @@ fn list_zip(path: &Path) -> EngineResult<ListedArchive> {
         let file = match archive.by_index_raw(index) {
             Ok(f) => f,
             Err(e) => {
-                warnings.push(format!("条目 #{index} 读取失败：{e}"));
+                warnings.push(zipbox_i18n::tf(
+                    "条目 #{} 读取失败：{}",
+                    &[&(index).to_string()[..], &(e).to_string()[..]],
+                ));
                 continue;
             }
         };
@@ -212,7 +222,10 @@ fn list_zip(path: &Path) -> EngineResult<ListedArchive> {
         let fallback = file.name().ok().map(|n| n.into_owned());
         let decoded = decode_zip_name(&raw_name, fallback.as_deref());
         let Some(entry_path) = normalize_entry_path(&decoded) else {
-            warnings.push(format!("已跳过不安全的路径：{decoded}"));
+            warnings.push(zipbox_i18n::tf(
+                "已跳过不安全的路径：{}",
+                &[&(decoded).to_string()[..]],
+            ));
             continue;
         };
         let is_dir = file.is_dir();
@@ -259,7 +272,10 @@ fn list_7z(path: &Path, password: Option<&str>) -> EngineResult<ListedArchive> {
             EngineError::WrongPassword
         }
         sevenz_rust2::Error::MaybeBadPassword(_) => EngineError::PasswordRequired,
-        other => EngineError::message(format!("无法读取 7Z：{other}")),
+        other => EngineError::message(zipbox_i18n::tf(
+            "无法读取 7Z：{}",
+            &[&(other).to_string()[..]],
+        )),
     })?;
     let archive = reader.archive();
     let mut entries = Vec::with_capacity(archive.files.len());
@@ -270,7 +286,10 @@ fn list_7z(path: &Path, password: Option<&str>) -> EngineResult<ListedArchive> {
             continue;
         }
         let Some(entry_path) = normalize_entry_path(&file.name) else {
-            warnings.push(format!("已跳过不安全的路径：{}", file.name));
+            warnings.push(zipbox_i18n::tf(
+                "已跳过不安全的路径：{}",
+                &[&(file.name).to_string()[..]],
+            ));
             continue;
         };
         let is_encrypted = archive.is_file_encrypted(index);
@@ -313,14 +332,17 @@ fn list_tar(
     let mut archive = tar::Archive::new(reader);
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
-    let entries_iter = archive
-        .entries()
-        .map_err(|e| EngineError::message(format!("无法读取 TAR：{e}")))?;
+    let entries_iter = archive.entries().map_err(|e| {
+        EngineError::message(zipbox_i18n::tf("无法读取 TAR：{}", &[&(e).to_string()[..]]))
+    })?;
     for (idx, entry) in entries_iter.enumerate() {
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                warnings.push(format!("TAR 条目读取失败：{e}"));
+                warnings.push(zipbox_i18n::tf(
+                    "TAR 条目读取失败：{}",
+                    &[&(e).to_string()[..]],
+                ));
                 continue;
             }
         };
@@ -329,7 +351,10 @@ fn list_tar(
         let raw_path = entry.path_bytes();
         let name = String::from_utf8_lossy(&raw_path);
         let Some(entry_path) = normalize_entry_path(&name) else {
-            warnings.push(format!("已跳过不安全的路径：{name}"));
+            warnings.push(zipbox_i18n::tf(
+                "已跳过不安全的路径：{}",
+                &[&(name).to_string()[..]],
+            ));
             continue;
         };
         let is_dir = kind.is_dir();
@@ -372,10 +397,12 @@ pub(crate) fn open_tar_stream(path: &Path, format: ArchiveFormat) -> EngineResul
         ArchiveFormat::TarGz => Box::new(flate2::read::GzDecoder::new(file)),
         ArchiveFormat::TarBz2 => Box::new(bzip2::read::BzDecoder::new(file)),
         ArchiveFormat::TarXz => Box::new(xz2::read::XzDecoder::new(file)),
-        ArchiveFormat::TarZst => Box::new(
-            zstd::stream::read::Decoder::new(file)
-                .map_err(|e| EngineError::message(format!("ZSTD 初始化失败：{e}")))?,
-        ),
+        ArchiveFormat::TarZst => Box::new(zstd::stream::read::Decoder::new(file).map_err(|e| {
+            EngineError::message(zipbox_i18n::tf(
+                "ZSTD 初始化失败：{}",
+                &[&(e).to_string()[..]],
+            ))
+        })?),
         _ => return Err(EngineError::UnsupportedFormat),
     })
 }
@@ -423,7 +450,8 @@ fn list_single(
     Ok(ListedArchive {
         entries: vec![ArchiveEntry {
             index: 0,
-            path: normalize_entry_path(&name).unwrap_or_else(|| "解压内容".to_string()),
+            path: normalize_entry_path(&name)
+                .unwrap_or_else(|| zipbox_i18n::tr("解压内容").to_string()),
             is_dir: false,
             size,
             compressed_size: Some(meta.len()),
@@ -489,7 +517,10 @@ fn list_rar(path: &Path, password: Option<&str>) -> EngineResult<ListedArchive> 
         }
         let raw_name = header.filename.to_string_lossy().to_string();
         let Some(entry_path) = normalize_entry_path(&raw_name) else {
-            warnings.push(format!("已跳过不安全的路径：{raw_name}"));
+            warnings.push(zipbox_i18n::tf(
+                "已跳过不安全的路径：{}",
+                &[&(raw_name).to_string()[..]],
+            ));
             continue;
         };
         let is_encrypted = header.is_encrypted();
@@ -529,7 +560,7 @@ impl IsoRead for IsoFileDevice {
 pub(crate) fn open_iso(path: &Path) -> EngineResult<ISO9660> {
     let file = File::open(path)?;
     ISO9660::from_device(IsoFileDevice(file))
-        .ok_or_else(|| EngineError::message("无法读取 ISO9660 镜像"))
+        .ok_or_else(|| EngineError::message(zipbox_i18n::tr("无法读取 ISO9660 镜像")))
 }
 
 #[derive(Clone)]
@@ -650,7 +681,7 @@ fn list_iso(path: &Path) -> EngineResult<ListedArchive> {
         });
     }
     if entries.is_empty() {
-        warnings.push("ISO 镜像为空或没有可读取的 ISO9660 文件系统".to_string());
+        warnings.push(zipbox_i18n::tr("ISO 镜像为空或没有可读取的 ISO9660 文件系统").to_string());
     }
     Ok(ListedArchive {
         entries,
@@ -662,15 +693,19 @@ fn list_iso(path: &Path) -> EngineResult<ListedArchive> {
 
 fn list_cab(path: &Path) -> EngineResult<ListedArchive> {
     let file = File::open(path)?;
-    let cabinet =
-        cab::Cabinet::new(file).map_err(|e| EngineError::message(format!("无法读取 CAB：{e}")))?;
+    let cabinet = cab::Cabinet::new(file).map_err(|e| {
+        EngineError::message(zipbox_i18n::tf("无法读取 CAB：{}", &[&(e).to_string()[..]]))
+    })?;
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
     for folder in cabinet.folder_entries() {
         for file in folder.file_entries() {
             let raw_name = file.name();
             let Some(entry_path) = normalize_entry_path(raw_name) else {
-                warnings.push(format!("已跳过不安全的路径：{raw_name}"));
+                warnings.push(zipbox_i18n::tf(
+                    "已跳过不安全的路径：{}",
+                    &[&(raw_name).to_string()[..]],
+                ));
                 continue;
             };
             entries.push(ArchiveEntry {
@@ -726,17 +761,27 @@ fn xar_time(value: &Option<String>) -> Option<i64> {
 
 fn list_xar(path: &Path) -> EngineResult<ListedArchive> {
     let file = File::open(path)?;
-    let reader = apple_xar::reader::XarReader::new(file)
-        .map_err(|e| EngineError::message(format!("无法读取 XAR/PKG：{e}")))?;
-    let files = reader
-        .files()
-        .map_err(|e| EngineError::message(format!("无法读取 XAR/PKG：{e}")))?;
+    let reader = apple_xar::reader::XarReader::new(file).map_err(|e| {
+        EngineError::message(zipbox_i18n::tf(
+            "无法读取 XAR/PKG：{}",
+            &[&(e).to_string()[..]],
+        ))
+    })?;
+    let files = reader.files().map_err(|e| {
+        EngineError::message(zipbox_i18n::tf(
+            "无法读取 XAR/PKG：{}",
+            &[&(e).to_string()[..]],
+        ))
+    })?;
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
     for (raw_path, file) in &files {
         let decoded = decode_xar_path(raw_path);
         let Some(entry_path) = normalize_entry_path(&decoded) else {
-            warnings.push(format!("已跳过不安全的路径：{decoded}"));
+            warnings.push(zipbox_i18n::tf(
+                "已跳过不安全的路径：{}",
+                &[&(decoded).to_string()[..]],
+            ));
             continue;
         };
         let is_dir = matches!(

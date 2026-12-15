@@ -63,8 +63,12 @@ pub fn search_content(
         ArchiveFormat::Zip => search_zip(archive, &query, password, progress, cancel),
         ArchiveFormat::SevenZ => search_7z(archive, &query, password, progress, cancel),
         format if format.is_tar() => search_tar(archive, &query, format, progress, cancel),
-        ArchiveFormat::Rar => Err(EngineError::message("RAR 暂不支持内容搜索")),
-        _ => Err(EngineError::message("当前格式暂不支持内容搜索")),
+        ArchiveFormat::Rar => Err(EngineError::message(zipbox_i18n::tr(
+            "RAR 暂不支持内容搜索",
+        ))),
+        _ => Err(EngineError::message(zipbox_i18n::tr(
+            "当前格式暂不支持内容搜索",
+        ))),
     }
 }
 
@@ -77,7 +81,10 @@ fn map_zip_search_error(error: zip::result::ZipError, had_password: bool) -> Eng
             EngineError::PasswordRequired
         }
     } else {
-        EngineError::message(format!("读取 ZIP 条目失败：{error}"))
+        EngineError::message(zipbox_i18n::tf(
+            "读取 ZIP 条目失败：{}",
+            &[&(error).to_string()[..]],
+        ))
     }
 }
 
@@ -92,8 +99,9 @@ fn search_zip(
         return Err(EngineError::PasswordRequired);
     }
     let file = File::open(&archive.physical_path)?;
-    let mut zip = zip::ZipArchive::new(file)
-        .map_err(|e| EngineError::message(format!("无法读取 ZIP：{e}")))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| {
+        EngineError::message(zipbox_i18n::tf("无法读取 ZIP：{}", &[&(e).to_string()[..]]))
+    })?;
     let total = searchable_size(archive);
     let mut done = 0usize;
     let mut matches = Vec::new();
@@ -114,8 +122,12 @@ fn search_zip(
             zip.by_index_decrypt(entry.index, password.unwrap_or("").as_bytes())
                 .map_err(|e| map_zip_search_error(e, password.is_some()))?
         } else {
-            zip.by_index(entry.index)
-                .map_err(|e| EngineError::message(format!("读取 ZIP 条目失败：{e}")))?
+            zip.by_index(entry.index).map_err(|e| {
+                EngineError::message(zipbox_i18n::tf(
+                    "读取 ZIP 条目失败：{}",
+                    &[&(e).to_string()[..]],
+                ))
+            })?
         };
         let bytes = match read_limited(&mut file, limit) {
             Ok(bytes) => bytes,
@@ -151,7 +163,10 @@ fn search_7z(
             EngineError::WrongPassword
         }
         sevenz_rust2::Error::MaybeBadPassword(_) => EngineError::PasswordRequired,
-        other => EngineError::message(format!("无法读取 7Z：{other}")),
+        other => EngineError::message(zipbox_i18n::tf(
+            "无法读取 7Z：{}",
+            &[&(other).to_string()[..]],
+        )),
     })?;
     let total = searchable_size(archive);
     let mut done = 0usize;
@@ -183,7 +198,10 @@ fn search_7z(
                 EngineError::WrongPassword
             }
             sevenz_rust2::Error::MaybeBadPassword(_) => EngineError::PasswordRequired,
-            other => EngineError::message(format!("读取 7Z 失败：{other}")),
+            other => EngineError::message(zipbox_i18n::tf(
+                "读取 7Z 失败：{}",
+                &[&(other).to_string()[..]],
+            )),
         })?;
     if cancel.load(Ordering::Relaxed) {
         return Err(EngineError::Cancelled);

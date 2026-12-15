@@ -477,13 +477,20 @@ impl ZipBoxApp {
         let sort_tip = self
             .active_tab()
             .map(|tab| {
-                format!(
+                zipbox_i18n::tf(
                     "排序：按{}，{}",
-                    tab.sort_key.label(),
-                    if tab.sort_asc { "升序" } else { "降序" }
+                    &[
+                        &(tab.sort_key.label()).to_string()[..],
+                        &(if tab.sort_asc {
+                            zipbox_i18n::tr("升序")
+                        } else {
+                            zipbox_i18n::tr("降序")
+                        })
+                        .to_string()[..],
+                    ],
                 )
             })
-            .unwrap_or_else(|| "排序方式".to_string());
+            .unwrap_or_else(|| zipbox_i18n::tr("排序方式").to_string());
         let target = if mode == ArchiveViewMode::List {
             0.0
         } else {
@@ -523,7 +530,7 @@ impl ZipBoxApp {
                     .child(Self::archive_view_segment(
                         "archive-view-list",
                         AppIcon::List,
-                        "列表视图",
+                        zipbox_i18n::tr("列表视图"),
                         mode == ArchiveViewMode::List,
                         palette,
                         cx.listener(|this, _, window, cx| {
@@ -533,7 +540,7 @@ impl ZipBoxApp {
                     .child(Self::archive_view_segment(
                         "archive-view-icons",
                         AppIcon::LayoutGrid,
-                        "图标视图",
+                        zipbox_i18n::tr("图标视图"),
                         mode == ArchiveViewMode::Icons,
                         palette,
                         cx.listener(|this, _, window, cx| {
@@ -557,20 +564,30 @@ impl ZipBoxApp {
                 self.active_tab().is_some_and(|tab| tab.editable()),
                 |this| {
                     this.child(
-                        icon_button("archive-new-folder", AppIcon::FolderPlus, "新建文件夹")
-                            .size(px(26.0))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(tab_id) = this.active_tab().map(|tab| tab.id) {
-                                    this.open_new_folder_dialog(tab_id, window, cx);
-                                }
-                            })),
+                        icon_button(
+                            "archive-new-folder",
+                            AppIcon::FolderPlus,
+                            zipbox_i18n::tr("新建文件夹"),
+                        )
+                        .size(px(26.0))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(tab_id) = this.active_tab().map(|tab| tab.id) {
+                                this.open_new_folder_dialog(tab_id, window, cx);
+                            }
+                        })),
                     )
                     .child(
-                        icon_button("archive-add-files", AppIcon::FilePlus, "添加文件…")
-                            .size(px(26.0))
-                            .on_click(cx.listener(|this, _, window, cx| {
+                        icon_button(
+                            "archive-add-files",
+                            AppIcon::FilePlus,
+                            zipbox_i18n::tr("添加文件…"),
+                        )
+                        .size(px(26.0))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| {
                                 this.add_files_to_archive(window, cx)
-                            })),
+                            }),
+                        ),
                     )
                 },
             )
@@ -585,106 +602,106 @@ impl ZipBoxApp {
         let state = self.archive_window.as_ref().expect("archive window state");
         let active = self.active_tab();
         let toolbar = active.map(|tab| self.render_toolbar(tab, window, cx).into_any_element());
-        let content = if let Some(tab) = active {
-            let compact = window.viewport_size().width < px(COMPACT_VIEWPORT_WIDTH);
-            match state.view_mode {
-                ArchiveViewMode::List => v_flex()
-                    .size_full()
-                    .min_h_0()
-                    .when(!tab.visible.is_empty(), |this| {
-                        this.child(self.render_column_header(tab.id, compact, cx))
-                    })
-                    .child(self.render_archive_list(tab, compact, window, cx))
-                    .into_any_element(),
-                ArchiveViewMode::Icons => {
-                    self.render_archive_grid(tab, window, cx).into_any_element()
+        let content =
+            if let Some(tab) = active {
+                let compact = window.viewport_size().width < px(COMPACT_VIEWPORT_WIDTH);
+                match state.view_mode {
+                    ArchiveViewMode::List => v_flex()
+                        .size_full()
+                        .min_h_0()
+                        .when(!tab.visible.is_empty(), |this| {
+                            this.child(self.render_column_header(tab.id, compact, cx))
+                        })
+                        .child(self.render_archive_list(tab, compact, window, cx))
+                        .into_any_element(),
+                    ArchiveViewMode::Icons => {
+                        self.render_archive_grid(tab, window, cx).into_any_element()
+                    }
                 }
-            }
-        } else {
-            let opening = self.has_jobs() || self.modal.is_some();
-            let message = state
-                .open_error
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "请重试或选择其他压缩包。".to_owned());
-            let can_retry = !matches!(state.open_error, Some(EngineError::UnsupportedFormat));
-            v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap(px(16.0))
-                .p(px(24.0))
-                .child(
-                    v_flex()
-                        .id("archive-open-state")
-                        .role(if opening { Role::Status } else { Role::Alert })
-                        .w_full()
-                        .max_w(px(440.0))
-                        .items_center()
-                        .gap(px(8.0))
-                        .text_center()
-                        .when(opening, |this| {
-                            this.child(Spinner::new().color(palette.control))
-                        })
-                        .when(!opening, |this| {
-                            this.child(
-                                Icon::new(AppIcon::CircleAlert)
-                                    .size(px(28.0))
-                                    .text_color(palette.error_text),
-                            )
-                        })
-                        .child(
-                            div()
-                                .text_size(px(TEXT_TITLE))
-                                .font_medium()
-                                .child(if opening {
-                                    "正在打开压缩包"
+            } else {
+                let opening = self.has_jobs() || self.modal.is_some();
+                let message = state
+                    .open_error
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| zipbox_i18n::tr("请重试或选择其他压缩包。").to_owned());
+                let can_retry = !matches!(state.open_error, Some(EngineError::UnsupportedFormat));
+                v_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(16.0))
+                    .p(px(24.0))
+                    .child(
+                        v_flex()
+                            .id("archive-open-state")
+                            .role(if opening { Role::Status } else { Role::Alert })
+                            .w_full()
+                            .max_w(px(440.0))
+                            .items_center()
+                            .gap(px(8.0))
+                            .text_center()
+                            .when(opening, |this| {
+                                this.child(Spinner::new().color(palette.control))
+                            })
+                            .when(!opening, |this| {
+                                this.child(
+                                    Icon::new(AppIcon::CircleAlert)
+                                        .size(px(28.0))
+                                        .text_color(palette.error_text),
+                                )
+                            })
+                            .child(div().text_size(px(TEXT_TITLE)).font_medium().child(
+                                if opening {
+                                    zipbox_i18n::tr("正在打开压缩包")
                                 } else {
-                                    "无法打开压缩包"
-                                }),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .truncate()
-                                .text_size(px(TEXT_BODY))
-                                .text_color(palette.secondary)
-                                .child(state.source_name.clone()),
-                        )
-                        .when(!opening, |this| {
-                            this.child(
+                                    zipbox_i18n::tr("无法打开压缩包")
+                                },
+                            ))
+                            .child(
                                 div()
                                     .w_full()
-                                    .text_size(px(TEXT_CAPTION))
-                                    .line_height(px(LEADING_CAPTION))
+                                    .truncate()
+                                    .text_size(px(TEXT_BODY))
                                     .text_color(palette.secondary)
-                                    .child(message),
+                                    .child(state.source_name.clone()),
                             )
-                        }),
-                )
-                .when(!opening, |this| {
-                    this.child(
-                        h_flex()
-                            .gap(px(8.0))
-                            .when(can_retry, |this| {
-                                this.child(kit_button("archive-retry-open").label("重试").on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.retry_open_archive(window, cx)
-                                    }),
-                                ))
-                            })
-                            .child(
-                                kit_button("archive-choose-other")
-                                    .primary()
-                                    .label("打开其他文件…")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.choose_archive(window, cx)
-                                    })),
-                            ),
+                            .when(!opening, |this| {
+                                this.child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(TEXT_CAPTION))
+                                        .line_height(px(LEADING_CAPTION))
+                                        .text_color(palette.secondary)
+                                        .child(message),
+                                )
+                            }),
                     )
-                })
-                .into_any_element()
-        };
+                    .when(!opening, |this| {
+                        this.child(
+                            h_flex()
+                                .gap(px(8.0))
+                                .when(can_retry, |this| {
+                                    this.child(
+                                        kit_button("archive-retry-open")
+                                            .label(zipbox_i18n::tr("重试"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.retry_open_archive(window, cx)
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    kit_button("archive-choose-other")
+                                        .primary()
+                                        .label(zipbox_i18n::tr("打开其他文件…"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.choose_archive(window, cx)
+                                        })),
+                                ),
+                        )
+                    })
+                    .into_any_element()
+            };
         let sidebar_progress = if cx.reduce_motion() {
             if self.preview_sidebar_open { 1.0 } else { 0.0 }
         } else {
@@ -748,14 +765,14 @@ impl ZipBoxApp {
             .map(|tab| tab.current_dir.clone())
             .unwrap_or_default();
         let location = if current_dir.is_empty() {
-            "根目录".to_string()
+            zipbox_i18n::tr("根目录").to_string()
         } else {
             format!("“{current_dir}”")
         };
         let (icon, label, border, icon_color) = if active.is_none() {
             (
                 AppIcon::CircleAlert,
-                "没有可添加文件的压缩包".to_string(),
+                zipbox_i18n::tr("没有可添加文件的压缩包").to_string(),
                 palette.border,
                 palette.secondary,
             )
@@ -763,9 +780,12 @@ impl ZipBoxApp {
             (
                 AppIcon::FolderPlus,
                 if count > 1 {
-                    format!("松开以将 {count} 个项目添加到{location}")
+                    zipbox_i18n::tf(
+                        "松开以将 {} 个项目添加到{}",
+                        &[&(count).to_string()[..], &(location).to_string()[..]],
+                    )
                 } else {
-                    format!("松开以添加到{location}")
+                    zipbox_i18n::tf("松开以添加到{}", &[&(location).to_string()[..]])
                 },
                 palette.control,
                 palette.control,
@@ -773,7 +793,7 @@ impl ZipBoxApp {
         } else {
             (
                 AppIcon::Lock,
-                "此压缩包不支持编辑，无法添加文件".to_string(),
+                zipbox_i18n::tr("此压缩包不支持编辑，无法添加文件").to_string(),
                 palette.warning,
                 palette.warning_text,
             )
@@ -825,7 +845,7 @@ impl ZipBoxApp {
                 (
                     AppIcon::PanelRight,
                     palette.secondary,
-                    "预览".to_string(),
+                    zipbox_i18n::tr("预览").to_string(),
                     String::new(),
                 )
             },
@@ -851,7 +871,7 @@ impl ZipBoxApp {
                         .filter(|path| !path.is_empty())
                         .unwrap_or_else(|| {
                             if current_dir.is_empty() {
-                                "根目录".to_string()
+                                zipbox_i18n::tr("根目录").to_string()
                             } else {
                                 current_dir.clone()
                             }
@@ -887,7 +907,10 @@ impl ZipBoxApp {
                         .text_size(px(12.5))
                         .font_medium()
                         .text_color(palette.secondary)
-                        .child(format!("已选择 {} 项", format_count(selected_count))),
+                        .child(zipbox_i18n::tf(
+                            "已选择 {} 项",
+                            &[&(format_count(selected_count)).to_string()[..]],
+                        )),
                 )
                 .child(
                     div()
@@ -895,7 +918,7 @@ impl ZipBoxApp {
                         .line_height(px(15.0))
                         .text_color(palette.tertiary)
                         .text_center()
-                        .child("侧栏仅支持预览单个文件"),
+                        .child(zipbox_i18n::tr("侧栏仅支持预览单个文件")),
                 )
                 .into_any_element(),
             None => v_flex()
@@ -914,7 +937,7 @@ impl ZipBoxApp {
                         .text_size(px(12.5))
                         .font_medium()
                         .text_color(palette.secondary)
-                        .child("选择一个文件以查看预览"),
+                        .child(zipbox_i18n::tr("选择一个文件以查看预览")),
                 )
                 .child(
                     div()
@@ -922,7 +945,7 @@ impl ZipBoxApp {
                         .line_height(px(15.0))
                         .text_color(palette.tertiary)
                         .text_center()
-                        .child("支持文本、图片与内部压缩包"),
+                        .child(zipbox_i18n::tr("支持文本、图片与内部压缩包")),
                 )
                 .into_any_element(),
         };
@@ -940,7 +963,7 @@ impl ZipBoxApp {
                     .text_size(px(10.5))
                     .text_color(palette.tertiary)
                     .child(if preview.row.is_archive {
-                        "内部压缩包".to_string()
+                        zipbox_i18n::tr("内部压缩包").to_string()
                     } else {
                         format_size(preview.row.size)
                     })
@@ -952,7 +975,7 @@ impl ZipBoxApp {
                         icon_button(
                             "preview-sidebar-open",
                             AppIcon::SquareArrowOutUpRight,
-                            "用系统应用打开",
+                            zipbox_i18n::tr("用系统应用打开"),
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.open_sidebar_external(cx))),
                     )
@@ -1000,9 +1023,12 @@ impl ZipBoxApp {
                             }),
                     )
                     .child(
-                        icon_button("preview-sidebar-close", AppIcon::X, "收起预览侧栏").on_click(
-                            cx.listener(|this, _, _, cx| this.toggle_preview_sidebar(cx)),
-                        ),
+                        icon_button(
+                            "preview-sidebar-close",
+                            AppIcon::X,
+                            zipbox_i18n::tr("收起预览侧栏"),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_preview_sidebar(cx))),
                     ),
             )
             .child(
@@ -1056,7 +1082,7 @@ impl ZipBoxApp {
             .track_focus(&self.list_focus)
             .key_context("FileList")
             .role(Role::List)
-            .aria_label("压缩包图标视图")
+            .aria_label(zipbox_i18n::tr("压缩包图标视图"))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -1193,21 +1219,18 @@ impl ZipBoxApp {
             return bar
                 .child(self.render_job_status(job, cx))
                 .when(others > 0, |bar| {
-                    bar.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(palette.secondary)
-                            .child(format!("另有 {others} 个任务")),
-                    )
+                    bar.child(div().flex_shrink_0().text_color(palette.secondary).child(
+                        zipbox_i18n::tf("另有 {} 个任务", &[&(others).to_string()[..]]),
+                    ))
                 })
                 .child(
                     kit_button("jobs-toggle")
                         .ghost()
                         .small()
                         .label(if self.job_panel_open {
-                            "收起任务"
+                            zipbox_i18n::tr("收起任务")
                         } else {
-                            "任务列表"
+                            zipbox_i18n::tr("任务列表")
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.job_panel_open = !this.job_panel_open;
@@ -1221,20 +1244,22 @@ impl ZipBoxApp {
         let tab_id = tab.id;
         let (selected, selected_size) = self.selection_summary();
         let filter_summary = match (tab.files_only, tab.encrypted_only) {
-            (true, true) => "筛选：仅文件、仅加密",
-            (true, false) => "筛选：仅文件",
-            (false, true) => "筛选：仅加密",
+            (true, true) => zipbox_i18n::tr("筛选：仅文件、仅加密"),
+            (true, false) => zipbox_i18n::tr("筛选：仅文件"),
+            (false, true) => zipbox_i18n::tr("筛选：仅加密"),
             (false, false) => "",
         };
         let archive = tab.archive();
-        let details = format!(
+        let details = zipbox_i18n::tf(
             "{} · {} 文件，{} 文件夹 · 原始 {}，压缩包 {} · 压缩率 {}",
-            archive.format.label(),
-            format_count(archive.file_count()),
-            format_count(archive.dir_count()),
-            format_size(archive.total_size),
-            format_size(archive.physical_size),
-            format_ratio(archive.total_size, archive.physical_size),
+            &[
+                &(archive.format.label()).to_string()[..],
+                &(format_count(archive.file_count())).to_string()[..],
+                &(format_count(archive.dir_count())).to_string()[..],
+                &(format_size(archive.total_size)).to_string()[..],
+                &(format_size(archive.physical_size)).to_string()[..],
+                &(format_ratio(archive.total_size, archive.physical_size)).to_string()[..],
+            ],
         );
         bar.child(
             div()
@@ -1246,13 +1271,18 @@ impl ZipBoxApp {
                     this.font_medium().text_color(palette.text)
                 })
                 .child(if selected > 0 {
-                    format!(
+                    zipbox_i18n::tf(
                         "已选 {} 项 · {}",
-                        format_count(selected),
-                        format_size(selected_size)
+                        &[
+                            &(format_count(selected)).to_string()[..],
+                            &(format_size(selected_size)).to_string()[..],
+                        ],
                     )
                 } else {
-                    format!("{} 项", format_count(tab.visible.len()))
+                    zipbox_i18n::tf(
+                        "{} 项",
+                        &[&(format_count(tab.visible.len())).to_string()[..]],
+                    )
                 }),
         )
         .when(!filter_summary.is_empty(), |this| {
@@ -1268,10 +1298,10 @@ impl ZipBoxApp {
         })
         .child(div().min_w_0().flex_1())
         .when(archive.encrypted, |this| {
-            this.child(div().flex_shrink_0().child("已加密"))
+            this.child(div().flex_shrink_0().child(zipbox_i18n::tr("已加密")))
         })
         .when(archive.is_split, |this| {
-            this.child(div().flex_shrink_0().child("分卷"))
+            this.child(div().flex_shrink_0().child(zipbox_i18n::tr("分卷")))
         })
         .when(!archive.warnings.is_empty(), |this| {
             let warnings = archive.warnings.join("\n");
@@ -1287,7 +1317,7 @@ impl ZipBoxApp {
                             .size(px(12.0))
                             .text_color(palette.warning),
                     )
-                    .child("有警告"),
+                    .child(zipbox_i18n::tr("有警告")),
             )
         })
         .child(
@@ -1303,17 +1333,17 @@ impl ZipBoxApp {
                 .child(details),
         )
         .child(
-            icon_button("archive-info", AppIcon::Info, "压缩包信息").on_click(cx.listener(
-                move |this, _, window, cx| {
+            icon_button("archive-info", AppIcon::Info, zipbox_i18n::tr("压缩包信息")).on_click(
+                cx.listener(move |this, _, window, cx| {
                     this.open_archive_properties(tab_id, window, cx);
-                },
-            )),
+                }),
+            ),
         )
         .child(
             icon_button(
                 "archive-reveal",
                 AppIcon::SquareArrowOutUpRight,
-                "在文件管理器中显示",
+                zipbox_i18n::tr("在文件管理器中显示"),
             )
             .on_click(cx.listener(|this, _, _, _| {
                 if let Some(tab) = this.active_tab() {
@@ -1329,9 +1359,9 @@ impl ZipBoxApp {
                         .ghost()
                         .small()
                         .label(if self.job_panel_open {
-                            "收起任务"
+                            zipbox_i18n::tr("收起任务")
                         } else {
-                            "任务记录"
+                            zipbox_i18n::tr("任务记录")
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.job_panel_open = !this.job_panel_open;
@@ -1473,7 +1503,7 @@ fn render_archive_tile(
     let label = if drag_paths.len() == 1 {
         row.name.clone()
     } else {
-        format!("{} 个项目", drag_paths.len())
+        zipbox_i18n::tf("{} 个项目", &[&(drag_paths.len()).to_string()[..]])
     };
     let payload = ArchiveDragPayload {
         tab_id,
@@ -1500,8 +1530,16 @@ fn render_archive_tile(
         .aria_label(format!(
             "{}{}{}，{}",
             row.name,
-            if row.is_dir { "，文件夹" } else { "" },
-            if row.encrypted { "，已加密" } else { "" },
+            if row.is_dir {
+                zipbox_i18n::tr("，文件夹")
+            } else {
+                ""
+            },
+            if row.encrypted {
+                zipbox_i18n::tr("，已加密")
+            } else {
+                ""
+            },
             format_size(row.size)
         ))
         .aria_position_in_set(index + 1)
@@ -1661,7 +1699,7 @@ fn sidebar_preview_body(preview: &SidebarPreview, palette: Palette, cx: &App) ->
                 div()
                     .text_size(px(12.5))
                     .font_medium()
-                    .child("此文件已加密"),
+                    .child(zipbox_i18n::tr("此文件已加密")),
             )
             .child(
                 div()
@@ -1669,7 +1707,7 @@ fn sidebar_preview_body(preview: &SidebarPreview, palette: Palette, cx: &App) ->
                     .line_height(px(15.0))
                     .text_color(palette.secondary)
                     .text_center()
-                    .child("双击列表中的文件以输入密码"),
+                    .child(zipbox_i18n::tr("双击列表中的文件以输入密码")),
             )
             .into_any_element();
     }
@@ -1687,12 +1725,17 @@ fn sidebar_preview_body(preview: &SidebarPreview, palette: Palette, cx: &App) ->
                     .size(px(34.0))
                     .text_color(palette.selection_indicator),
             )
-            .child(div().text_size(px(12.5)).font_medium().child("文件夹"))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_medium()
+                    .child(zipbox_i18n::tr("文件夹")),
+            )
             .child(
                 div()
                     .text_size(px(11.0))
                     .text_color(palette.tertiary)
-                    .child("双击进入文件夹"),
+                    .child(zipbox_i18n::tr("双击进入文件夹")),
             )
             .into_any_element();
     }
@@ -1754,7 +1797,12 @@ fn sidebar_preview_body(preview: &SidebarPreview, palette: Palette, cx: &App) ->
                     .size(px(40.0))
                     .text_color(palette.secondary),
             )
-            .child(div().text_size(px(14.0)).font_medium().child("内部压缩包"))
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .font_medium()
+                    .child(zipbox_i18n::tr("内部压缩包")),
+            )
             .child(
                 div()
                     .text_size(px(11.0))
@@ -1775,7 +1823,7 @@ fn sidebar_preview_body(preview: &SidebarPreview, palette: Palette, cx: &App) ->
                 div()
                     .text_size(px(11.5))
                     .text_color(palette.secondary)
-                    .child("正在载入…"),
+                    .child(zipbox_i18n::tr("正在载入…")),
             )
             .into_any_element(),
         None => v_flex()
@@ -1787,7 +1835,7 @@ fn sidebar_preview_body(preview: &SidebarPreview, palette: Palette, cx: &App) ->
                 div()
                     .text_size(px(12.0))
                     .text_color(palette.secondary)
-                    .child("无法预览此文件"),
+                    .child(zipbox_i18n::tr("无法预览此文件")),
             )
             .into_any_element(),
     }

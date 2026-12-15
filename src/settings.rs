@@ -26,6 +26,25 @@ impl AppearanceMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
+pub enum LanguageMode {
+    #[default]
+    System,
+    Chinese,
+    English,
+}
+
+impl LanguageMode {
+    pub fn resolve(self, system: zipbox_i18n::Language) -> zipbox_i18n::Language {
+        match self {
+            Self::System => system,
+            Self::Chinese => zipbox_i18n::Language::ZhCn,
+            Self::English => zipbox_i18n::Language::En,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum ArchiveViewMode {
     #[default]
     List,
@@ -46,11 +65,11 @@ pub enum SortKey {
 impl SortKey {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Name => "名称",
-            Self::Size => "大小",
-            Self::Compressed => "压缩后大小",
-            Self::Modified => "修改日期",
-            Self::Kind => "类型",
+            Self::Name => zipbox_i18n::tr("名称"),
+            Self::Size => zipbox_i18n::tr("大小"),
+            Self::Compressed => zipbox_i18n::tr("压缩后大小"),
+            Self::Modified => zipbox_i18n::tr("修改日期"),
+            Self::Kind => zipbox_i18n::tr("类型"),
         }
     }
 
@@ -73,6 +92,7 @@ pub enum ExtractOverwrite {
 #[serde(default)]
 pub struct Settings {
     pub appearance: AppearanceMode,
+    pub language: LanguageMode,
     pub archive_hover_preview: bool,
     pub preview_sidebar: bool,
     pub staging_monitor: bool,
@@ -92,6 +112,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             appearance: AppearanceMode::System,
+            language: LanguageMode::System,
             archive_hover_preview: false,
             preview_sidebar: false,
             staging_monitor: false,
@@ -130,6 +151,10 @@ impl Settings {
                     })
                 })
                 .unwrap_or(defaults.appearance),
+            language: value
+                .get("language")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .unwrap_or(defaults.language),
             archive_hover_preview: value
                 .get("archive_hover_preview")
                 .and_then(Value::as_bool)
@@ -227,7 +252,7 @@ impl Settings {
                 if !value.is_object() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "设置内容不是 JSON 对象",
+                        zipbox_i18n::tr("设置内容不是 JSON 对象"),
                     ));
                 }
                 value
@@ -243,13 +268,17 @@ impl Settings {
     }
 
     pub fn try_save(&self) -> io::Result<()> {
-        let path = Self::config_path().ok_or_else(|| io::Error::other("找不到用户设置目录"))?;
+        let path = Self::config_path()
+            .ok_or_else(|| io::Error::other(zipbox_i18n::tr("找不到用户设置目录")))?;
         self.save_at(&path)
     }
 
     pub fn save(&self) {
         if let Err(error) = self.try_save() {
-            eprintln!("无法保存 ZipBox 设置：{error}");
+            eprintln!(
+                "{}",
+                zipbox_i18n::tf("无法保存 ZipBox 设置：{}", &[&error.to_string()])
+            );
         }
     }
 }
@@ -267,6 +296,7 @@ mod tests {
         std::fs::write(&path, original).unwrap();
         let mut settings = Settings::load_at(&path);
         assert_eq!(settings.appearance, AppearanceMode::Dark);
+        assert_eq!(settings.language, LanguageMode::System);
         assert!(!settings.archive_hover_preview);
         assert!(!settings.preview_sidebar);
         assert!(!settings.staging_monitor);

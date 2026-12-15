@@ -57,17 +57,17 @@ impl ZipBoxApp {
             .expect("configuration window state");
         let (title, scroll_id, content) = match page {
             ConfigurationPage::General => (
-                "通用",
+                zipbox_i18n::tr("通用"),
                 "configuration-general-scroll",
                 self.render_settings_content(window, cx),
             ),
             ConfigurationPage::Associations(state) => (
-                "文件关联",
+                zipbox_i18n::tr("文件关联"),
                 "configuration-associations-scroll",
                 self.render_associations_content(state, cx),
             ),
             ConfigurationPage::ShellMenu(state) => (
-                "右键菜单",
+                zipbox_i18n::tr("右键菜单"),
                 "configuration-shell-menu-scroll",
                 self.render_shell_menu_content(state, cx),
             ),
@@ -114,7 +114,7 @@ impl ZipBoxApp {
             )
             .child(configuration_nav_item(
                 "configuration-general",
-                "通用",
+                zipbox_i18n::tr("通用"),
                 AppIcon::Settings,
                 general,
                 palette,
@@ -122,7 +122,7 @@ impl ZipBoxApp {
             ))
             .child(configuration_nav_item(
                 "configuration-associations",
-                "文件关联",
+                zipbox_i18n::tr("文件关联"),
                 AppIcon::FileArchive,
                 associations,
                 palette,
@@ -131,7 +131,7 @@ impl ZipBoxApp {
         let navigation = navigation.when(!ShellMenuLocation::ALL.is_empty(), |navigation| {
             navigation.child(configuration_nav_item(
                 "configuration-shell-menu",
-                "右键菜单",
+                zipbox_i18n::tr("右键菜单"),
                 AppIcon::Ellipsis,
                 matches!(page, ConfigurationPage::ShellMenu(_)),
                 palette,
@@ -193,19 +193,26 @@ impl ZipBoxApp {
             let mut rows = v_flex().id(id);
             for action in ShellMenuAction::ALL {
                 let (id, description) = match action {
-                    ShellMenuAction::Extract(ShellExtraction::Here) => {
-                        ("extract-here", "将内容解压到压缩包所在的目录。")
-                    }
-                    ShellMenuAction::Extract(ShellExtraction::InFolder) => {
-                        ("extract-to-folder", "在压缩包旁创建同名文件夹。")
-                    }
-                    ShellMenuAction::CompressZip => {
-                        ("compress-zip", "在首个选中项目所在的目录创建 ZIP 压缩包。")
-                    }
-                    ShellMenuAction::Compress7z => {
-                        ("compress-7z", "在首个选中项目所在的目录创建 7z 压缩包。")
-                    }
-                    ShellMenuAction::Compress => ("compress", "选择压缩格式、保存位置和其他选项。"),
+                    ShellMenuAction::Extract(ShellExtraction::Here) => (
+                        "extract-here",
+                        zipbox_i18n::tr("将内容解压到压缩包所在的目录。"),
+                    ),
+                    ShellMenuAction::Extract(ShellExtraction::InFolder) => (
+                        "extract-to-folder",
+                        zipbox_i18n::tr("在压缩包旁创建同名文件夹。"),
+                    ),
+                    ShellMenuAction::CompressZip => (
+                        "compress-zip",
+                        zipbox_i18n::tr("在首个选中项目所在的目录创建 ZIP 压缩包。"),
+                    ),
+                    ShellMenuAction::Compress7z => (
+                        "compress-7z",
+                        zipbox_i18n::tr("在首个选中项目所在的目录创建 7z 压缩包。"),
+                    ),
+                    ShellMenuAction::Compress => (
+                        "compress",
+                        zipbox_i18n::tr("选择压缩格式、保存位置和其他选项。"),
+                    ),
                 };
                 rows = rows.child(toggle_row(
                     id,

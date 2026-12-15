@@ -6,7 +6,7 @@ description = "Archive reading, extraction, creation, editing, and preview for Z
 license = "MIT"
 
 [dependencies]
-thiserror = "2"
+zipbox-i18n = { path = "../zipbox-i18n" }
 serde = { version = "1", features = ["derive"] }
 chrono = "0.4"
 zip = { version = "9.9", default-features = false, features = ["aes-crypto", "bzip2", "deflate", "time", "zstd", "lzma", "xz"] }

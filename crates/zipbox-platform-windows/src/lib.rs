@@ -64,7 +64,10 @@ fn menu_owned(key: &RegKey) -> bool {
 }
 
 fn ownership_conflict() -> io::Error {
-    io::Error::new(io::ErrorKind::AlreadyExists, "菜单名称已被占用")
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        zipbox_i18n::tr("菜单名称已被占用"),
+    )
 }
 
 fn owned_key(root: &RegKey, path: &str) -> io::Result<RegKey> {
@@ -246,7 +249,7 @@ fn needs_menu_migration(root: &RegKey, action: ShellMenuAction) -> bool {
                         .map_or(true, |filter| filter != archive_filter()),
                     ShellMenuAction::Compress => key
                         .get_value::<String, _>("MUIVerb")
-                        .is_ok_and(|label| label == "压缩为 ZIP…"),
+                        .is_ok_and(|label| label == zipbox_i18n::tr("压缩为 ZIP…")),
                     _ => false,
                 }
             }))
@@ -274,12 +277,12 @@ pub fn upgrade_context_menu() -> Result<(), String> {
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let executable = executable
         .to_str()
-        .ok_or_else(|| "应用路径无法表示为文本".to_string())?;
+        .ok_or_else(|| zipbox_i18n::tr("应用路径无法表示为文本").to_string())?;
     let result = migrate_context_menus(&root, executable);
     notify_association_changed();
     result
         .map(|_| ())
-        .map_err(|error| format!("迁移右键菜单失败：{error}"))
+        .map_err(|error| zipbox_i18n::tf("迁移右键菜单失败：{}", &[&(error).to_string()[..]]))
 }
 
 pub fn set_context_menu(
@@ -295,12 +298,12 @@ pub fn set_context_menu(
         .as_deref()
         .map(|path| {
             path.to_str()
-                .ok_or_else(|| "应用路径无法表示为文本".to_string())
+                .ok_or_else(|| zipbox_i18n::tr("应用路径无法表示为文本").to_string())
         })
         .transpose()?;
     let result = update_context_menu(&RegKey::predef(HKEY_CURRENT_USER), action, executable);
     notify_association_changed();
-    result.map_err(|error| format!("更新右键菜单失败：{error}"))
+    result.map_err(|error| zipbox_i18n::tf("更新右键菜单失败：{}", &[&(error).to_string()[..]]))
 }
 
 pub fn compression_command_paths(
@@ -392,10 +395,10 @@ pub fn register() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let exe = exe
         .to_str()
-        .ok_or_else(|| "应用路径无法表示为文本".to_string())?;
+        .ok_or_else(|| zipbox_i18n::tr("应用路径无法表示为文本").to_string())?;
     let command = format!("\"{exe}\" \"%1\"");
     register_values(&RegKey::predef(HKEY_CURRENT_USER), exe, &command)
-        .map_err(|error| format!("文件关联登记失败：{error}"))
+        .map_err(|error| zipbox_i18n::tf("文件关联登记失败：{}", &[&(error).to_string()[..]]))
 }
 
 fn query(extension: &str, kind: ASSOCSTR) -> Option<String> {
@@ -515,8 +518,12 @@ pub fn request_default(
 
 fn set_default(extension: &'static str) -> Result<FormatAssociation, String> {
     let root = RegKey::predef(HKEY_CURRENT_USER);
-    let change = set_class_default(&root, extension)
-        .map_err(|error| format!("设置 .{extension} 的默认打开方式失败：{error}"))?;
+    let change = set_class_default(&root, extension).map_err(|error| {
+        zipbox_i18n::tf(
+            "设置 .{} 的默认打开方式失败：{}",
+            &[&(extension).to_string()[..], &(error).to_string()[..]],
+        )
+    })?;
     if change == ClassDefaultChange::Changed {
         notify_association_changed();
     }
@@ -526,7 +533,12 @@ fn set_default(extension: &'static str) -> Result<FormatAssociation, String> {
 pub fn open_default_apps() -> Result<(), String> {
     open::that("ms-settings:defaultapps?registeredAppUser=ZipBox")
         .or_else(|_| open::that("ms-settings:defaultapps"))
-        .map_err(|error| format!("无法打开 Windows 默认应用设置：{error}"))
+        .map_err(|error| {
+            zipbox_i18n::tf(
+                "无法打开 Windows 默认应用设置：{}",
+                &[&(error).to_string()[..]],
+            )
+        })
 }
 
 fn open_with_dialog(extension: &'static str, parent: isize) -> Result<(), String> {
@@ -578,7 +590,8 @@ fn parse_guid(value: &str) -> Option<GUID> {
 }
 
 fn launch_open_with(extension: &'static str, parent: isize) -> Result<(), String> {
-    let clsid = launcher_clsid().ok_or_else(|| "系统未注册默认应用选择器".to_string())?;
+    let clsid =
+        launcher_clsid().ok_or_else(|| zipbox_i18n::tr("系统未注册默认应用选择器").to_string())?;
     let extension: Vec<u16> = format!(".{extension}")
         .encode_utf16()
         .chain(Some(0))
@@ -599,11 +612,11 @@ fn launch_open_with(extension: &'static str, parent: isize) -> Result<(), String
     };
     let result = (|| -> Result<(), String> {
         if created < 0 || launcher.is_null() {
-            return Err("无法启动系统默认应用选择器".to_string());
+            return Err(zipbox_i18n::tr("无法启动系统默认应用选择器").to_string());
         }
         let launcher = launcher.cast::<OpenWithLauncher>();
         let Some(vtbl) = (unsafe { (*launcher).vtbl.as_ref() }) else {
-            return Err("默认应用选择器不可用".to_string());
+            return Err(zipbox_i18n::tr("默认应用选择器不可用").to_string());
         };
         let hr =
             unsafe { (vtbl.launch)(launcher.cast(), parent as HWND, extension.as_ptr(), 0x2004) };
@@ -611,7 +624,10 @@ fn launch_open_with(extension: &'static str, parent: isize) -> Result<(), String
         if hr >= 0 || hr == 0x8007_04C7u32 as i32 {
             Ok(())
         } else {
-            Err(format!("打开系统确认窗口失败（0x{hr:08X}）"))
+            Err(zipbox_i18n::tf(
+                "打开系统确认窗口失败（0x{}）",
+                &[&format!("{:08X}", (hr))[..]],
+            ))
         }
     })();
     if com {
@@ -669,7 +685,7 @@ fn cascades_enabled_actions_and_preserves_unowned_keys() {
         assert!(migrate_context_menus(&root, executable)?);
         assert!(!owned_at(&root, &legacy_menu_key(compress)));
         let old_child = owned_key(&root, &menu_key(compress))?;
-        old_child.set_value("MUIVerb", &"压缩为 ZIP…")?;
+        old_child.set_value("MUIVerb", &zipbox_i18n::tr("压缩为 ZIP…"))?;
         assert!(migrate_context_menus(&root, executable)?);
         assert!(!migrate_context_menus(&root, executable)?);
         assert_eq!(
@@ -782,4 +798,13 @@ pub fn reveal_in_file_manager(path: &Path) {
     let _ = std::process::Command::new("explorer")
         .arg(format!("/select,{}", path.display()))
         .spawn();
+}
+
+pub fn system_language() -> zipbox_i18n::Language {
+    let primary = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff };
+    if primary == 0x04 {
+        zipbox_i18n::Language::ZhCn
+    } else {
+        zipbox_i18n::Language::En
+    }
 }

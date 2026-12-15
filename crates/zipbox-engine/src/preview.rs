@@ -367,7 +367,7 @@ pub fn preview_entry(
 ) -> EngineResult<PreviewPayload> {
     if entry.is_dir {
         return Ok(PreviewPayload::Unsupported {
-            reason: "文件夹无法预览".to_string(),
+            reason: zipbox_i18n::tr("文件夹无法预览").to_string(),
         });
     }
     if let Some(format) = ArchiveFormat::from_path(Path::new(&entry.path)) {
@@ -381,7 +381,7 @@ pub fn preview_entry(
     if let Some(format) = image_format(&extension) {
         if entry.size > 256 * 1024 * 1024 {
             return Ok(PreviewPayload::Unsupported {
-                reason: "图像超过 256 MB，无法预览".to_string(),
+                reason: zipbox_i18n::tr("图像超过 256 MB，无法预览").to_string(),
             });
         }
         let path = cache_path(cache_dir, archive, entry);

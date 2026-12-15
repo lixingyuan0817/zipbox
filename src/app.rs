@@ -20,7 +20,7 @@ use zipbox_engine::{
 use crate::platform::{
     self, AssociationState, ShellExtraction, ShellMenuAction, ShellMenuLocation, ShellMenuState,
 };
-use crate::settings::{AppearanceMode, ExtractOverwrite, Settings};
+use crate::settings::{AppearanceMode, ExtractOverwrite, LanguageMode, Settings};
 pub(crate) use crate::settings::{ArchiveViewMode, SortKey};
 use crate::theme::{self, Palette};
 use crate::util::*;
@@ -90,7 +90,7 @@ impl ArchiveWindowState {
     fn display_name(path: &Path) -> String {
         path.file_name()
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "压缩包".to_string())
+            .unwrap_or_else(|| zipbox_i18n::tr("压缩包").to_string())
     }
 
     fn set_source(&mut self, path: &Path, window: &mut Window) {
@@ -210,7 +210,7 @@ impl TabState {
         self.stack
             .last()
             .map(|level| level.archive.display_name.clone())
-            .unwrap_or_else(|| "压缩包".to_string())
+            .unwrap_or_else(|| zipbox_i18n::tr("压缩包").to_string())
     }
 
     pub fn editable(&self) -> bool {
@@ -789,20 +789,22 @@ pub(crate) enum FilePickerPurpose {
 impl FilePickerPurpose {
     pub fn title(self) -> &'static str {
         match self {
-            Self::OpenArchives => "打开压缩包",
-            Self::AddFiles { .. } => "添加文件或文件夹",
-            Self::ExtractDestination => "选择解压位置",
-            Self::CompressionDestination => "选择压缩包存储位置",
-            Self::SaveArchiveAs { .. } => "另存为",
+            Self::OpenArchives => zipbox_i18n::tr("打开压缩包"),
+            Self::AddFiles { .. } => zipbox_i18n::tr("添加文件或文件夹"),
+            Self::ExtractDestination => zipbox_i18n::tr("选择解压位置"),
+            Self::CompressionDestination => zipbox_i18n::tr("选择压缩包存储位置"),
+            Self::SaveArchiveAs { .. } => zipbox_i18n::tr("另存为"),
         }
     }
 
     pub fn confirm_label(self) -> &'static str {
         match self {
-            Self::OpenArchives => "打开",
-            Self::AddFiles { .. } => "添加",
-            Self::ExtractDestination | Self::CompressionDestination => "选择文件夹",
-            Self::SaveArchiveAs { .. } => "保存",
+            Self::OpenArchives => zipbox_i18n::tr("打开"),
+            Self::AddFiles { .. } => zipbox_i18n::tr("添加"),
+            Self::ExtractDestination | Self::CompressionDestination => {
+                zipbox_i18n::tr("选择文件夹")
+            }
+            Self::SaveArchiveAs { .. } => zipbox_i18n::tr("保存"),
         }
     }
 
@@ -985,6 +987,7 @@ impl ZipBoxApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         platform::initialize_window(window);
         let settings = Settings::load();
+        zipbox_i18n::set_language(settings.language.resolve(platform::system_language()));
         let preview_sidebar_open = settings.preview_sidebar;
         let system_dark = is_dark_appearance(window.appearance());
         let palette = Palette::new(settings.appearance.resolve_dark(system_dark));
@@ -1014,7 +1017,8 @@ impl ZipBoxApp {
         });
         let desktop_subscription =
             cx.observe_global::<crate::desktop::DesktopState>(|_, cx| cx.notify());
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索文件…"));
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(zipbox_i18n::tr("搜索文件…")));
         let search_subscription = cx.subscribe_in(
             &search_input,
             window,
@@ -1122,9 +1126,9 @@ impl ZipBoxApp {
                 engine::CreateFormat::Zip
             };
             CompressionDraft {
-                name: new_input(cx, window, "压缩包名称", &name, false),
-                password: new_input(cx, window, "不加密时留空", "", true),
-                volume_mib: new_input(cx, window, "不分卷时留空", "", false),
+                name: new_input(cx, window, zipbox_i18n::tr("压缩包名称"), &name, false),
+                password: new_input(cx, window, zipbox_i18n::tr("不加密时留空"), "", true),
+                volume_mib: new_input(cx, window, zipbox_i18n::tr("不分卷时留空"), "", false),
                 folder,
                 format,
                 format_touched: false,
@@ -1339,7 +1343,11 @@ impl ZipBoxApp {
                     Err(EngineError::Cancelled) => {}
                     Err(error) => {
                         tab.content_error = Some(error.to_string());
-                        this.show_toast(format!("内容搜索失败：{error}"), ToastKind::Error, cx);
+                        this.show_toast(
+                            zipbox_i18n::tf("内容搜索失败：{}", &[&(error).to_string()[..]]),
+                            ToastKind::Error,
+                            cx,
+                        );
                     }
                 }
                 cx.notify();
@@ -1391,7 +1399,10 @@ impl ZipBoxApp {
         }
         if !unsupported.is_empty() {
             self.show_toast(
-                format!("已忽略 {} 个不支持的文件", unsupported.len()),
+                zipbox_i18n::tf(
+                    "已忽略 {} 个不支持的文件",
+                    &[&(unsupported.len()).to_string()[..]],
+                ),
                 ToastKind::Info,
                 cx,
             );
@@ -1436,9 +1447,21 @@ impl ZipBoxApp {
             return;
         }
         let current_dir = picker_directory(initial_dir);
-        let path_input = new_input(cx, window, "路径", &current_dir.to_string_lossy(), false);
-        let name_input = new_input(cx, window, "文件名", suggested_name.unwrap_or(""), false);
-        let new_folder_input = new_input(cx, window, "新建文件夹名称", "", false);
+        let path_input = new_input(
+            cx,
+            window,
+            zipbox_i18n::tr("路径"),
+            &current_dir.to_string_lossy(),
+            false,
+        );
+        let name_input = new_input(
+            cx,
+            window,
+            zipbox_i18n::tr("文件名"),
+            suggested_name.unwrap_or(""),
+            false,
+        );
+        let new_folder_input = new_input(cx, window, zipbox_i18n::tr("新建文件夹名称"), "", false);
         cx.subscribe_in(&path_input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.navigate_picker_path(window, cx);
@@ -1525,7 +1548,12 @@ impl ZipBoxApp {
                     });
                 }
             }
-            Err(io_error) => error = Some(format!("无法读取文件夹：{io_error}")),
+            Err(io_error) => {
+                error = Some(zipbox_i18n::tf(
+                    "无法读取文件夹：{}",
+                    &[&(io_error).to_string()[..]],
+                ))
+            }
         }
         entries.sort_by(|a, b| {
             b.is_dir
@@ -1558,7 +1586,10 @@ impl ZipBoxApp {
             return;
         };
         if !path.is_dir() {
-            picker.error = Some(format!("不是有效的文件夹：{}", path.display()));
+            picker.error = Some(zipbox_i18n::tf(
+                "不是有效的文件夹：{}",
+                &[&(path.display()).to_string()[..]],
+            ));
             cx.notify();
             return;
         }
@@ -1596,7 +1627,10 @@ impl ZipBoxApp {
                 cx.notify();
             }
         } else if let Some(picker) = &mut self.file_picker {
-            picker.error = Some(format!("路径不存在：{}", path.display()));
+            picker.error = Some(zipbox_i18n::tf(
+                "路径不存在：{}",
+                &[&(path.display()).to_string()[..]],
+            ));
             cx.notify();
         }
     }
@@ -1831,7 +1865,7 @@ impl ZipBoxApp {
             || name == ".."
         {
             if let Some(picker) = &mut self.file_picker {
-                picker.error = Some("请输入有效的文件夹名称".to_string());
+                picker.error = Some(zipbox_i18n::tr("请输入有效的文件夹名称").to_string());
             }
             cx.notify();
             return;
@@ -1839,7 +1873,7 @@ impl ZipBoxApp {
         let target = picker.current_dir.join(&name);
         if target.exists() {
             if let Some(picker) = &mut self.file_picker {
-                picker.error = Some("同名文件或文件夹已存在".to_string());
+                picker.error = Some(zipbox_i18n::tr("同名文件或文件夹已存在").to_string());
             }
             cx.notify();
             return;
@@ -1864,7 +1898,10 @@ impl ZipBoxApp {
             }
             Err(io_error) => {
                 if let Some(picker) = &mut self.file_picker {
-                    picker.error = Some(format!("无法创建文件夹：{io_error}"));
+                    picker.error = Some(zipbox_i18n::tf(
+                        "无法创建文件夹：{}",
+                        &[&(io_error).to_string()[..]],
+                    ));
                 }
                 cx.notify();
             }
@@ -1905,11 +1942,11 @@ impl ZipBoxApp {
         match purpose {
             FilePickerPurpose::OpenArchives => {
                 let Some(file) = selected.into_iter().find(|path| path.is_file()) else {
-                    self.set_picker_error("请选择一个压缩包", cx);
+                    self.set_picker_error(zipbox_i18n::tr("请选择一个压缩包"), cx);
                     return;
                 };
                 if ArchiveFormat::detect_file(&file).is_none() {
-                    self.set_picker_error("所选文件不是支持的压缩格式", cx);
+                    self.set_picker_error(zipbox_i18n::tr("所选文件不是支持的压缩格式"), cx);
                     return;
                 }
                 self.file_picker = None;
@@ -1921,7 +1958,7 @@ impl ZipBoxApp {
             }
             FilePickerPurpose::AddFiles { tab_id } => {
                 if selected.is_empty() {
-                    self.set_picker_error("请选择要添加的文件或文件夹", cx);
+                    self.set_picker_error(zipbox_i18n::tr("请选择要添加的文件或文件夹"), cx);
                     return;
                 }
                 self.file_picker = None;
@@ -1934,12 +1971,12 @@ impl ZipBoxApp {
                     .filter(|path| path.is_dir())
                     .collect::<Vec<_>>();
                 if dirs.len() > 1 {
-                    self.set_picker_error("一次只能选择一个文件夹", cx);
+                    self.set_picker_error(zipbox_i18n::tr("一次只能选择一个文件夹"), cx);
                     return;
                 }
                 let target = dirs.into_iter().next().unwrap_or(current_dir);
                 if !target.is_dir() {
-                    self.set_picker_error("请选择有效的文件夹", cx);
+                    self.set_picker_error(zipbox_i18n::tr("请选择有效的文件夹"), cx);
                     return;
                 }
                 if purpose == FilePickerPurpose::ExtractDestination {
@@ -1967,7 +2004,7 @@ impl ZipBoxApp {
             }
             FilePickerPurpose::SaveArchiveAs { tab_id } => {
                 if name.is_empty() || name.contains('/') || name.contains('\\') {
-                    self.set_picker_error("请输入有效的文件名", cx);
+                    self.set_picker_error(zipbox_i18n::tr("请输入有效的文件名"), cx);
                     return;
                 }
                 let Some(tab) = self.tab_by_id(tab_id) else {
@@ -1997,7 +2034,7 @@ impl ZipBoxApp {
                 };
                 let target = target_dir.join(file_name);
                 if target.exists() {
-                    self.set_picker_error("同名文件已存在", cx);
+                    self.set_picker_error(zipbox_i18n::tr("同名文件已存在"), cx);
                     return;
                 }
                 self.file_picker = None;
@@ -2018,7 +2055,10 @@ impl ZipBoxApp {
         if let Some(state) = &mut self.archive_window {
             state.set_source(&path, window);
         }
-        let title = format!("正在打开 {}", ArchiveWindowState::display_name(&path));
+        let title = zipbox_i18n::tf(
+            "正在打开 {}",
+            &[&(ArchiveWindowState::display_name(&path)).to_string()[..]],
+        );
         let path_for_work = path.clone();
         let path_for_done = path.clone();
         self.run_job(
@@ -2057,12 +2097,13 @@ impl ZipBoxApp {
                         PasswordPurpose::OpenPath {
                             path: path_for_done.clone(),
                         },
-                        format!(
+                        zipbox_i18n::tf(
                             "“{}”已加密，请输入密码",
-                            path_for_done
+                            &[&(path_for_done
                                 .file_name()
                                 .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_default()
+                                .unwrap_or_default())
+                            .to_string()[..]],
                         ),
                         window,
                         cx,
@@ -2166,6 +2207,69 @@ impl ZipBoxApp {
             self.hover_task = None;
         }
         cx.notify();
+    }
+
+    pub(crate) fn persist_settings_update(
+        &mut self,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut Settings),
+    ) {
+        let mut settings = Settings::load();
+        update(&mut settings);
+        settings.save();
+        self.settings = settings.clone();
+        cx.set_global(settings);
+        cx.notify();
+    }
+
+    pub(crate) fn set_language_mode(&mut self, mode: LanguageMode, cx: &mut Context<Self>) {
+        let mut settings = Settings::load();
+        settings.language = mode;
+        settings.save();
+        self.settings = settings.clone();
+        zipbox_i18n::set_language(mode.resolve(platform::system_language()));
+        cx.set_global(settings);
+        cx.notify();
+    }
+
+    pub(crate) fn set_compression_default_format(
+        &mut self,
+        format: engine::CreateFormat,
+        cx: &mut Context<Self>,
+    ) {
+        self.persist_settings_update(cx, |settings| settings.compression_format = format);
+    }
+
+    pub(crate) fn set_compression_default_level(
+        &mut self,
+        level: engine::CompressionLevel,
+        cx: &mut Context<Self>,
+    ) {
+        self.persist_settings_update(cx, |settings| settings.compression_level = level);
+    }
+
+    pub(crate) fn set_compression_default_method(
+        &mut self,
+        method: engine::ZipMethod,
+        cx: &mut Context<Self>,
+    ) {
+        self.persist_settings_update(cx, |settings| settings.compression_method = method);
+    }
+
+    pub(crate) fn set_compression_default_include_hidden(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.persist_settings_update(cx, |settings| settings.compression_include_hidden = enabled);
+    }
+
+    pub(crate) fn set_compression_default_exclude_junk(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.persist_settings_update(cx, |settings| settings.compression_exclude_junk = enabled);
     }
 
     pub(crate) fn set_preview_sidebar_default(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -2343,18 +2447,26 @@ impl ZipBoxApp {
     {
         if exclusive {
             if self.has_jobs() {
-                self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+                self.show_toast(
+                    zipbox_i18n::tr("请先等待当前任务完成"),
+                    ToastKind::Warning,
+                    cx,
+                );
                 return 0;
             }
         } else if self.has_exclusive_jobs() {
-            self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("请先等待当前任务完成"),
+                ToastKind::Warning,
+                cx,
+            );
             return 0;
         }
         self.next_job_id += 1;
         let job_id = self.next_job_id;
         let title = title.into();
         let progress = Arc::new(Mutex::new(ProgressUpdate {
-            current: "准备中…".to_string(),
+            current: zipbox_i18n::tr("准备中…").to_string(),
             ..Default::default()
         }));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2378,14 +2490,14 @@ impl ZipBoxApp {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     work(worker_progress, worker_cancel)
                 }))
-                .unwrap_or_else(|_| Err(EngineError::message("任务意外中止")));
+                .unwrap_or_else(|_| Err(EngineError::message(zipbox_i18n::tr("任务意外中止"))));
                 let _ = sender.send(result);
             });
             let done_title = title;
             cx.spawn_in(window, async move |this, cx| {
                 let result = receiver
                     .await
-                    .unwrap_or_else(|_| Err(EngineError::message("任务意外中止")));
+                    .unwrap_or_else(|_| Err(EngineError::message(zipbox_i18n::tr("任务意外中止"))));
                 let _ = cx.update(|window, app| {
                     let _ = this.update(app, |this, cx| {
                         let title = this
@@ -2400,8 +2512,8 @@ impl ZipBoxApp {
                             Err(_) => JobOutcome::Failed,
                         };
                         let summary = match &result {
-                            Ok(_) => "已完成".to_string(),
-                            Err(EngineError::Cancelled) => "已取消".to_string(),
+                            Ok(_) => zipbox_i18n::tr("已完成").to_string(),
+                            Err(EngineError::Cancelled) => zipbox_i18n::tr("已取消").to_string(),
                             Err(error) => error.to_string(),
                         };
                         this.jobs.retain(|job| job.id != job_id);
@@ -2417,12 +2529,14 @@ impl ZipBoxApp {
                             && (this.archive_window.is_none() || this.active_tab().is_some())
                         {
                             match error {
-                                EngineError::Cancelled => {
-                                    this.show_toast("操作已取消", ToastKind::Info, cx)
-                                }
+                                EngineError::Cancelled => this.show_toast(
+                                    zipbox_i18n::tr("操作已取消"),
+                                    ToastKind::Info,
+                                    cx,
+                                ),
                                 EngineError::PasswordRequired | EngineError::WrongPassword => {}
                                 other => this.show_toast(
-                                    format!("任务失败：{other}"),
+                                    zipbox_i18n::tf("任务失败：{}", &[&(other).to_string()[..]]),
                                     ToastKind::Error,
                                     cx,
                                 ),
@@ -2491,7 +2605,7 @@ impl ZipBoxApp {
             self.finished_jobs.push_front(FinishedJob {
                 title: job.title,
                 outcome: JobOutcome::Cancelled,
-                summary: "已取消".to_string(),
+                summary: zipbox_i18n::tr("已取消").to_string(),
             });
             while self.finished_jobs.len() > MAX_FINISHED_JOBS {
                 self.finished_jobs.pop_back();
@@ -3149,7 +3263,11 @@ impl ZipBoxApp {
             return;
         }
         if self.has_jobs() {
-            self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("请先等待当前任务完成"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         self.load_quick_look(tab_id, path, window, cx);
@@ -3293,7 +3411,8 @@ impl ZipBoxApp {
         let replacement = encoding.encode(&saved);
         if replacement.len() > engine::QUICK_LOOK_TEXT_LIMIT || saved.contains('\0') {
             if let Some(edit) = self.quicklook.as_mut().and_then(|q| q.edit.as_mut()) {
-                edit.error = Some("只能保存不超过 768 KB 且不含空字符的文本".into());
+                edit.error =
+                    Some(zipbox_i18n::tr("只能保存不超过 768 KB 且不含空字符的文本").into());
             }
             cx.notify();
             return;
@@ -3315,7 +3434,7 @@ impl ZipBoxApp {
                     level_index,
                     after: UnlockAfter::SaveQuickLook,
                 },
-                "此压缩包已加密，请输入密码后保存",
+                zipbox_i18n::tr("此压缩包已加密，请输入密码后保存"),
                 window,
                 cx,
             );
@@ -3336,7 +3455,7 @@ impl ZipBoxApp {
         let job_id = self.run_exclusive_job(
             window,
             cx,
-            "正在保存到压缩包",
+            zipbox_i18n::tr("正在保存到压缩包"),
             move |progress, cancel| {
                 let mut report = |update| {
                     if let Ok(mut slot) = progress.lock() {
@@ -3395,7 +3514,10 @@ impl ZipBoxApp {
                         let _ = std::fs::remove_file(&backup_for_done);
                         if let Some(edit) = &mut quicklook.edit {
                             edit.saving = false;
-                            edit.error = Some(format!("保存未完成：{error}"));
+                            edit.error = Some(zipbox_i18n::tf(
+                                "保存未完成：{}",
+                                &[&(error).to_string()[..]],
+                            ));
                         }
                     }
                 }
@@ -3426,9 +3548,9 @@ impl ZipBoxApp {
         }
         if quicklook.dirty(cx) {
             self.modal = Some(Modal::Confirm(ConfirmModal {
-                title: "放弃未保存的修改？".into(),
-                message: "放弃后，压缩包中的文件将保持原样。".into(),
-                confirm_label: "放弃修改".into(),
+                title: zipbox_i18n::tr("放弃未保存的修改？").into(),
+                message: zipbox_i18n::tr("放弃后，压缩包中的文件将保持原样。").into(),
+                confirm_label: zipbox_i18n::tr("放弃修改").into(),
                 danger: true,
                 action: ConfirmAction::DiscardQuickLook { close },
             }));
@@ -3508,7 +3630,7 @@ impl ZipBoxApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = new_input(cx, window, "输入密码", "", true);
+        let input = new_input(cx, window, zipbox_i18n::tr("输入密码"), "", true);
         Self::watch_modal_input(&input, cx);
         let handle = input.read(cx).focus_handle(cx);
         self.modal = Some(Modal::Password(PasswordModal {
@@ -3549,7 +3671,7 @@ impl ZipBoxApp {
         let password = modal.input.read(cx).value().to_string();
         if password.is_empty() {
             if let Some(Modal::Password(modal)) = &mut self.modal {
-                modal.error = Some("请输入密码".to_string());
+                modal.error = Some(zipbox_i18n::tr("请输入密码").to_string());
             }
             cx.notify();
             return;
@@ -3595,7 +3717,7 @@ impl ZipBoxApp {
                 self.run_job(
                     window,
                     cx,
-                    format!("正在打开 {display}"),
+                    zipbox_i18n::tf("正在打开 {}", &[&(display).to_string()[..]]),
                     {
                         let cache_path = cache_path.clone();
                         let password = password.clone();
@@ -3629,7 +3751,11 @@ impl ZipBoxApp {
                                     window,
                                     cx,
                                 );
-                                this.show_toast("已进入内部压缩包", ToastKind::Success, cx);
+                                this.show_toast(
+                                    zipbox_i18n::tr("已进入内部压缩包"),
+                                    ToastKind::Success,
+                                    cx,
+                                );
                             }
                             Err(EngineError::PasswordRequired | EngineError::WrongPassword) => {
                                 this.show_password_modal(
@@ -3639,14 +3765,20 @@ impl ZipBoxApp {
                                         cache_path: cache_path.clone(),
                                         display_name: display_name.clone(),
                                     },
-                                    format!("“{display_name}”已加密，请重试密码"),
+                                    zipbox_i18n::tf(
+                                        "“{}”已加密，请重试密码",
+                                        &[&(display_name).to_string()[..]],
+                                    ),
                                     window,
                                     cx,
                                 );
                             }
                             Err(error) => {
                                 this.show_toast(
-                                    format!("打开内部压缩包失败：{error}"),
+                                    zipbox_i18n::tf(
+                                        "打开内部压缩包失败：{}",
+                                        &[&(error).to_string()[..]],
+                                    ),
                                     ToastKind::Error,
                                     cx,
                                 );
@@ -3668,13 +3800,13 @@ impl ZipBoxApp {
         let display = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "压缩包".to_string());
+            .unwrap_or_else(|| zipbox_i18n::tr("压缩包").to_string());
         let path_done = path.clone();
         let password_done = password.clone();
         self.run_job(
             window,
             cx,
-            format!("正在打开 {display}"),
+            zipbox_i18n::tf("正在打开 {}", &[&(display).to_string()[..]]),
             {
                 let password = password.clone();
                 move |progress, cancel| {
@@ -3700,12 +3832,12 @@ impl ZipBoxApp {
                 Err(EngineError::PasswordRequired | EngineError::WrongPassword) => {
                     this.show_password_modal(
                         PasswordPurpose::OpenPath { path: path_done },
-                        "此压缩包已加密。",
+                        zipbox_i18n::tr("此压缩包已加密。"),
                         window,
                         cx,
                     );
                     if let Some(Modal::Password(modal)) = &mut this.modal {
-                        modal.error = Some("密码不正确，请重新输入。".to_owned());
+                        modal.error = Some(zipbox_i18n::tr("密码不正确，请重新输入。").to_owned());
                     }
                 }
                 Err(error) => {
@@ -3741,7 +3873,12 @@ impl ZipBoxApp {
                 level_index,
                 after: UnlockAfter::OpenNested(entry_path),
             };
-            self.show_password_modal(purpose, "内部文件已加密，请输入密码", window, cx);
+            self.show_password_modal(
+                purpose,
+                zipbox_i18n::tr("内部文件已加密，请输入密码"),
+                window,
+                cx,
+            );
             return;
         }
         let archive = archive.clone();
@@ -3763,7 +3900,7 @@ impl ZipBoxApp {
         self.run_job(
             window,
             cx,
-            format!("正在打开 {display_name}"),
+            zipbox_i18n::tf("正在打开 {}", &[&(display_name).to_string()[..]]),
             move |progress, cancel| {
                 let mut report = |update: ProgressUpdate| {
                     if let Ok(mut slot) = progress.lock() {
@@ -3787,7 +3924,11 @@ impl ZipBoxApp {
                 Ok((cache_path, opened)) => match opened {
                     Ok(archive) => {
                         this.push_nested_level(tab_id, archive, None, window, cx);
-                        this.show_toast(format!("已进入 {display_done}"), ToastKind::Success, cx);
+                        this.show_toast(
+                            zipbox_i18n::tf("已进入 {}", &[&(display_done).to_string()[..]]),
+                            ToastKind::Success,
+                            cx,
+                        );
                     }
                     Err(EngineError::PasswordRequired | EngineError::WrongPassword) => {
                         this.show_password_modal(
@@ -3797,7 +3938,10 @@ impl ZipBoxApp {
                                 cache_path,
                                 display_name: display_done.clone(),
                             },
-                            format!("“{display_done}”已加密，请输入密码"),
+                            zipbox_i18n::tf(
+                                "“{}”已加密，请输入密码",
+                                &[&(display_done).to_string()[..]],
+                            ),
                             window,
                             cx,
                         );
@@ -3805,7 +3949,7 @@ impl ZipBoxApp {
                     }
                     Err(error) => {
                         this.show_toast(
-                            format!("无法打开内部压缩包：{error}"),
+                            zipbox_i18n::tf("无法打开内部压缩包：{}", &[&(error).to_string()[..]]),
                             ToastKind::Error,
                             cx,
                         );
@@ -3818,13 +3962,17 @@ impl ZipBoxApp {
                             level_index,
                             after: UnlockAfter::OpenNested(entry_path.clone()),
                         },
-                        "密码不正确，请重新输入",
+                        zipbox_i18n::tr("密码不正确，请重新输入"),
                         window,
                         cx,
                     );
                 }
                 Err(error) => {
-                    this.show_toast(format!("打开内部压缩包失败：{error}"), ToastKind::Error, cx);
+                    this.show_toast(
+                        zipbox_i18n::tf("打开内部压缩包失败：{}", &[&(error).to_string()[..]]),
+                        ToastKind::Error,
+                        cx,
+                    );
                 }
             },
         );
@@ -4122,7 +4270,7 @@ fn compression_target(sources: &[PathBuf]) -> (PathBuf, String) {
     };
     (
         parent.to_path_buf(),
-        name.unwrap_or_else(|| "归档".to_string()),
+        name.unwrap_or_else(|| zipbox_i18n::tr("归档").to_string()),
     )
 }
 
@@ -4133,7 +4281,7 @@ fn compression_filename(name: &str, format: engine::CreateFormat) -> Result<Stri
             .chars()
             .any(|c| c.is_control() || "/\\:*?\"<>|".contains(c))
     {
-        return Err("请输入有效的压缩包名称");
+        return Err(zipbox_i18n::tr("请输入有效的压缩包名称"));
     }
     let extension = format.extension();
     if name
@@ -4265,12 +4413,18 @@ impl ZipBoxApp {
             ShellExtraction::Here => parent.to_path_buf(),
             ShellExtraction::InFolder => unique_dir(&parent.join(archive_stem(&base_path))),
         };
-        let dest = new_input(cx, window, "解压到", &dest_value.to_string_lossy(), false);
+        let dest = new_input(
+            cx,
+            window,
+            zipbox_i18n::tr("解压到"),
+            &dest_value.to_string_lossy(),
+            false,
+        );
         let password = if archive.encrypted {
             Some(new_input(
                 cx,
                 window,
-                "压缩包密码",
+                zipbox_i18n::tr("压缩包密码"),
                 tab.level().password.as_deref().unwrap_or(""),
                 true,
             ))
@@ -4322,7 +4476,11 @@ impl ZipBoxApp {
 
     pub fn submit_extract(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_exclusive_jobs() {
-            self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("请先等待当前任务完成"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let Some(Modal::Extract(modal)) = &self.modal else {
@@ -4403,7 +4561,7 @@ impl ZipBoxApp {
         self.run_job(
             window,
             cx,
-            "正在解压",
+            zipbox_i18n::tr("正在解压"),
             move |progress, cancel| {
                 let mut report = |update: ProgressUpdate| {
                     if let Ok(mut slot) = progress.lock() {
@@ -4428,9 +4586,13 @@ impl ZipBoxApp {
                     {
                         level.password = Some(password.clone());
                     }
-                    let mut message = format!("已解压 {} 个文件", report.files);
+                    let mut message =
+                        zipbox_i18n::tf("已解压 {} 个文件", &[&(report.files).to_string()[..]]);
                     if !report.warnings.is_empty() {
-                        message.push_str(&format!("，{} 条提示", report.warnings.len()));
+                        message.push_str(&zipbox_i18n::tf(
+                            "，{} 条提示",
+                            &[&(report.warnings.len()).to_string()[..]],
+                        ));
                     }
                     this.show_toast(message, ToastKind::Success, cx);
                     if open_after {
@@ -4448,7 +4610,8 @@ impl ZipBoxApp {
                         && let Some(Modal::Extract(mut form)) = extract_form
                     {
                         let input = form.password.get_or_insert_with(|| {
-                            let input = new_input(cx, window, "压缩包密码", "", true);
+                            let input =
+                                new_input(cx, window, zipbox_i18n::tr("压缩包密码"), "", true);
                             Self::watch_modal_input(&input, cx);
                             input
                         });
@@ -4458,10 +4621,18 @@ impl ZipBoxApp {
                         this.modal = Some(Modal::Extract(form));
                         focus.focus(window, cx);
                     } else {
-                        this.show_toast("密码不正确，请重试", ToastKind::Error, cx);
+                        this.show_toast(
+                            zipbox_i18n::tr("密码不正确，请重试"),
+                            ToastKind::Error,
+                            cx,
+                        );
                     }
                 }
-                Err(error) => this.show_toast(format!("解压失败：{error}"), ToastKind::Error, cx),
+                Err(error) => this.show_toast(
+                    zipbox_i18n::tf("解压失败：{}", &[&(error).to_string()[..]]),
+                    ToastKind::Error,
+                    cx,
+                ),
             },
         );
     }
@@ -4471,7 +4642,11 @@ impl ZipBoxApp {
             return;
         };
         if !tab.editable() {
-            self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("此压缩包暂不支持编辑"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let tab_id = tab.id;
@@ -4502,7 +4677,11 @@ impl ZipBoxApp {
             return;
         };
         if !tab.editable() {
-            self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("此压缩包暂不支持编辑"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let dest = tab.archive().display_path.clone();
@@ -4511,7 +4690,14 @@ impl ZipBoxApp {
             add_prefix: tab.current_dir.clone(),
             ..Default::default()
         };
-        self.start_edit_job(tab_id, edits, dest, "正在添加文件", window, cx);
+        self.start_edit_job(
+            tab_id,
+            edits,
+            dest,
+            zipbox_i18n::tr("正在添加文件"),
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn can_accept_file_drop(&self) -> bool {
@@ -4546,11 +4732,19 @@ impl ZipBoxApp {
             return;
         }
         if self.has_jobs() {
-            self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("请先等待当前任务完成"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let Some(tab) = self.active_tab() else {
-            self.show_toast("没有可添加文件的压缩包", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("没有可添加文件的压缩包"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         };
         let tab_id = tab.id;
@@ -4558,32 +4752,43 @@ impl ZipBoxApp {
         let current_dir = tab.current_dir.clone();
         let archive_path = tab.archive().display_path.clone();
         if !editable {
-            self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("此压缩包暂不支持编辑"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let total = paths.len();
         let sources = filter_self_drop_sources(paths, &archive_path);
         if sources.is_empty() {
             self.show_toast(
-                "不能将压缩包自身或所在文件夹添加到压缩包",
+                zipbox_i18n::tr("不能将压缩包自身或所在文件夹添加到压缩包"),
                 ToastKind::Warning,
                 cx,
             );
             return;
         }
         let destination = if current_dir.is_empty() {
-            "根目录".to_string()
+            zipbox_i18n::tr("根目录").to_string()
         } else {
             format!("“{current_dir}”")
         };
         let ignored = total.saturating_sub(sources.len());
         let note = if ignored > 0 {
-            "，已忽略压缩包自身或所在文件夹"
+            zipbox_i18n::tr("，已忽略压缩包自身或所在文件夹")
         } else {
             ""
         };
         self.show_toast(
-            format!("正在向 {destination} 添加 {} 个来源{note}", sources.len()),
+            zipbox_i18n::tf(
+                "正在向 {} 添加 {} 个来源{}",
+                &[
+                    &(destination).to_string()[..],
+                    &(sources.len()).to_string()[..],
+                    &(note).to_string()[..],
+                ],
+            ),
             ToastKind::Info,
             cx,
         );
@@ -4603,7 +4808,11 @@ impl ZipBoxApp {
             return;
         };
         if !tab.editable() {
-            self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("此压缩包暂不支持编辑"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let archive = tab.archive().clone();
@@ -4616,7 +4825,7 @@ impl ZipBoxApp {
                     level_index,
                     after: UnlockAfter::Edit { edits, dest, title },
                 },
-                "此压缩包已加密，请输入密码后编辑",
+                zipbox_i18n::tr("此压缩包已加密，请输入密码后编辑"),
                 window,
                 cx,
             );
@@ -4716,24 +4925,37 @@ impl ZipBoxApp {
                     this.hover = None;
                     this.invalidate_thumbnails(tab_id);
                     this.sync_search_input(window, cx);
-                    let mut message = format!(
+                    let mut message = zipbox_i18n::tf(
                         "已保存到 {}：添加 {} 个，删除 {} 个，重命名 {} 个",
-                        edit.path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "压缩包".to_string()),
-                        edit.added,
-                        edit.removed,
-                        edit.renamed
+                        &[
+                            &(edit
+                                .path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().to_string())
+                                .unwrap_or_else(|| zipbox_i18n::tr("压缩包").to_string()))
+                            .to_string()[..],
+                            &(edit.added).to_string()[..],
+                            &(edit.removed).to_string()[..],
+                            &(edit.renamed).to_string()[..],
+                        ],
                     );
                     if edit.created > 0 {
-                        message.push_str(&format!("，新建文件夹 {} 个", edit.created));
+                        message.push_str(&zipbox_i18n::tf(
+                            "，新建文件夹 {} 个",
+                            &[&(edit.created).to_string()[..]],
+                        ));
                     }
                     if edit.copied > 0 {
-                        message.push_str(&format!("，复制 {} 项", edit.copied));
+                        message.push_str(&zipbox_i18n::tf(
+                            "，复制 {} 项",
+                            &[&(edit.copied).to_string()[..]],
+                        ));
                     }
                     if !edit.warnings.is_empty() {
-                        message.push_str(&format!("，{} 条提示", edit.warnings.len()));
+                        message.push_str(&zipbox_i18n::tf(
+                            "，{} 条提示",
+                            &[&(edit.warnings.len()).to_string()[..]],
+                        ));
                     }
                     let _ = edit.files;
                     this.show_toast(message, ToastKind::Success, cx);
@@ -4748,7 +4970,11 @@ impl ZipBoxApp {
                     if let Some(backup) = &backup_for_done {
                         let _ = std::fs::remove_file(backup);
                     }
-                    this.show_toast(format!("保存压缩包失败：{error}"), ToastKind::Error, cx)
+                    this.show_toast(
+                        zipbox_i18n::tf("保存压缩包失败：{}", &[&(error).to_string()[..]]),
+                        ToastKind::Error,
+                        cx,
+                    )
                 }
             },
         );
@@ -4765,7 +4991,11 @@ impl ZipBoxApp {
             return;
         };
         if !tab.editable() {
-            self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("此压缩包暂不支持编辑"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         if paths.is_empty() {
@@ -4783,12 +5013,12 @@ impl ZipBoxApp {
             .count()
             .max(paths.len());
         self.modal = Some(Modal::Confirm(ConfirmModal {
-            title: "删除条目".to_string(),
-            message: format!(
+            title: zipbox_i18n::tr("删除条目").to_string(),
+            message: zipbox_i18n::tf(
                 "将从压缩包中删除 {} 个条目（文件夹会连带其内容）。此操作会立即写入压缩包。",
-                affected
+                &[&(affected).to_string()[..]],
             ),
-            confirm_label: "删除".to_string(),
+            confirm_label: zipbox_i18n::tr("删除").to_string(),
             danger: true,
             action: ConfirmAction::DeleteEntries { tab_id, paths },
         }));
@@ -4798,7 +5028,11 @@ impl ZipBoxApp {
 
     pub fn submit_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_jobs() {
-            self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("请先等待当前任务完成"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let Some(Modal::Confirm(modal)) = self.modal.take() else {
@@ -4814,7 +5048,14 @@ impl ZipBoxApp {
                     removals: paths,
                     ..Default::default()
                 };
-                self.start_edit_job(tab_id, edits, dest, "正在删除条目", window, cx);
+                self.start_edit_job(
+                    tab_id,
+                    edits,
+                    dest,
+                    zipbox_i18n::tr("正在删除条目"),
+                    window,
+                    cx,
+                );
             }
             ConfirmAction::DiscardQuickLook { close } => {
                 self.discard_quick_look_edit(close, window, cx);
@@ -4834,7 +5075,11 @@ impl ZipBoxApp {
             return;
         };
         if !tab.editable() {
-            self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("此压缩包暂不支持编辑"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let Some(entry) = tab.archive().entry_by_path(&path) else {
@@ -4842,7 +5087,7 @@ impl ZipBoxApp {
         };
         let name = entry.name().to_string();
         let is_dir = entry.is_dir;
-        let input = new_input(cx, window, "新名称", &name, false);
+        let input = new_input(cx, window, zipbox_i18n::tr("新名称"), &name, false);
         Self::watch_modal_input(&input, cx);
         let handle = input.read(cx).focus_handle(cx);
         self.modal = Some(Modal::Rename(RenameModal {
@@ -4858,7 +5103,11 @@ impl ZipBoxApp {
 
     pub fn submit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_jobs() {
-            self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("请先等待当前任务完成"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let Some(Modal::Rename(modal)) = &self.modal else {
@@ -4867,14 +5116,14 @@ impl ZipBoxApp {
         let new_name = modal.input.read(cx).value().trim().to_string();
         if new_name.is_empty() || new_name == "." || new_name == ".." {
             if let Some(Modal::Rename(modal)) = &mut self.modal {
-                modal.error = Some("请输入有效名称".to_string());
+                modal.error = Some(zipbox_i18n::tr("请输入有效名称").to_string());
             }
             cx.notify();
             return;
         }
         if new_name.contains('/') || new_name.contains('\\') {
             if let Some(Modal::Rename(modal)) = &mut self.modal {
-                modal.error = Some("名称不能包含斜杠".to_string());
+                modal.error = Some(zipbox_i18n::tr("名称不能包含斜杠").to_string());
             }
             cx.notify();
             return;
@@ -4910,7 +5159,7 @@ impl ZipBoxApp {
         });
         if collision {
             if let Some(Modal::Rename(modal)) = &mut self.modal {
-                modal.error = Some("同名条目已存在".to_string());
+                modal.error = Some(zipbox_i18n::tr("同名条目已存在").to_string());
             }
             cx.notify();
             return;
@@ -4933,7 +5182,7 @@ impl ZipBoxApp {
         };
         if renames.is_empty() {
             if let Some(Modal::Rename(modal)) = &mut self.modal {
-                modal.error = Some("找不到要重命名的条目".to_string());
+                modal.error = Some(zipbox_i18n::tr("找不到要重命名的条目").to_string());
             }
             cx.notify();
             return;
@@ -4944,7 +5193,14 @@ impl ZipBoxApp {
             ..Default::default()
         };
         self.modal = None;
-        self.start_edit_job(tab_id, edits, dest, "正在重命名", window, cx);
+        self.start_edit_job(
+            tab_id,
+            edits,
+            dest,
+            zipbox_i18n::tr("正在重命名"),
+            window,
+            cx,
+        );
     }
 
     pub fn rename_selected_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4962,11 +5218,15 @@ impl ZipBoxApp {
             .as_deref()
             .is_some_and(|path| tab.archive().entry_by_path(path).is_some());
         if !editable {
-            self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("此压缩包暂不支持编辑"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let Some(path) = path.filter(|_| has_entry) else {
-            self.show_toast("请选择一个条目重命名", ToastKind::Info, cx);
+            self.show_toast(zipbox_i18n::tr("请选择一个条目重命名"), ToastKind::Info, cx);
             return;
         };
         self.open_rename_dialog(tab_id, path, window, cx);
@@ -4985,7 +5245,11 @@ impl ZipBoxApp {
         };
         let tab_id = tab.id;
         if !tab.editable() {
-            self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("此压缩包暂不支持编辑"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         self.open_new_folder_dialog(tab_id, window, cx);
@@ -5001,10 +5265,14 @@ impl ZipBoxApp {
             return;
         };
         if !tab.editable() {
-            self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("此压缩包暂不支持编辑"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
-        let input = new_input(cx, window, "新建文件夹名称", "", false);
+        let input = new_input(cx, window, zipbox_i18n::tr("新建文件夹名称"), "", false);
         Self::watch_modal_input(&input, cx);
         self.modal = Some(Modal::NewFolder(NewFolderModal {
             tab_id,
@@ -5017,7 +5285,11 @@ impl ZipBoxApp {
 
     pub fn submit_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_jobs() {
-            self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("请先等待当前任务完成"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let Some(Modal::NewFolder(modal)) = &self.modal else {
@@ -5031,7 +5303,7 @@ impl ZipBoxApp {
             || name.contains('\\')
         {
             if let Some(Modal::NewFolder(modal)) = &mut self.modal {
-                modal.error = Some("请输入有效的文件夹名称".to_string());
+                modal.error = Some(zipbox_i18n::tr("请输入有效的文件夹名称").to_string());
             }
             cx.notify();
             return;
@@ -5044,7 +5316,7 @@ impl ZipBoxApp {
         let path = join_archive_path(&current_dir, &name);
         if archive_path_taken(tab.archive(), &path) {
             if let Some(Modal::NewFolder(modal)) = &mut self.modal {
-                modal.error = Some("同名文件夹已存在".to_string());
+                modal.error = Some(zipbox_i18n::tr("同名文件夹已存在").to_string());
             }
             cx.notify();
             return;
@@ -5058,7 +5330,7 @@ impl ZipBoxApp {
                 ..Default::default()
             },
             dest,
-            "正在新建文件夹",
+            zipbox_i18n::tr("正在新建文件夹"),
             window,
             cx,
         );
@@ -5075,16 +5347,30 @@ impl ZipBoxApp {
             return;
         };
         if !tab.editable() {
-            self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("此压缩包暂不支持编辑"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let paths = top_level_archive_paths(&paths);
         if paths.len() < 2 {
-            self.show_toast("请选择至少两个条目后再批量重命名", ToastKind::Info, cx);
+            self.show_toast(
+                zipbox_i18n::tr("请选择至少两个条目后再批量重命名"),
+                ToastKind::Info,
+                cx,
+            );
             return;
         }
-        let find = new_input(cx, window, "查找", "", false);
-        let replace = new_input(cx, window, "替换为（留空则删除）", "", false);
+        let find = new_input(cx, window, zipbox_i18n::tr("查找"), "", false);
+        let replace = new_input(
+            cx,
+            window,
+            zipbox_i18n::tr("替换为（留空则删除）"),
+            "",
+            false,
+        );
         Self::watch_modal_input(&find, cx);
         Self::watch_modal_input(&replace, cx);
         self.modal = Some(Modal::BatchRename(BatchRenameModal {
@@ -5100,7 +5386,11 @@ impl ZipBoxApp {
 
     pub fn submit_batch_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_jobs() {
-            self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("请先等待当前任务完成"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let Some(Modal::BatchRename(modal)) = &self.modal else {
@@ -5110,14 +5400,14 @@ impl ZipBoxApp {
         let replace = modal.replace.read(cx).value().to_string();
         if find.is_empty() {
             if let Some(Modal::BatchRename(modal)) = &mut self.modal {
-                modal.error = Some("请输入要查找的文字".to_string());
+                modal.error = Some(zipbox_i18n::tr("请输入要查找的文字").to_string());
             }
             cx.notify();
             return;
         }
         if find == replace {
             if let Some(Modal::BatchRename(modal)) = &mut self.modal {
-                modal.error = Some("查找和替换内容相同".to_string());
+                modal.error = Some(zipbox_i18n::tr("查找和替换内容相同").to_string());
             }
             cx.notify();
             return;
@@ -5152,7 +5442,10 @@ impl ZipBoxApp {
                 || new_name.contains('\\')
             {
                 if let Some(Modal::BatchRename(modal)) = &mut self.modal {
-                    modal.error = Some(format!("“{old_name}”替换后的名称无效"));
+                    modal.error = Some(zipbox_i18n::tf(
+                        "“{}”替换后的名称无效",
+                        &[&(old_name).to_string()[..]],
+                    ));
                 }
                 cx.notify();
                 return;
@@ -5170,7 +5463,10 @@ impl ZipBoxApp {
                 };
                 if taken.contains(&target) {
                     if let Some(Modal::BatchRename(modal)) = &mut self.modal {
-                        modal.error = Some(format!("目标名称已存在：{target}"));
+                        modal.error = Some(zipbox_i18n::tf(
+                            "目标名称已存在：{}",
+                            &[&(target).to_string()[..]],
+                        ));
                     }
                     cx.notify();
                     return;
@@ -5182,7 +5478,7 @@ impl ZipBoxApp {
         }
         if renames.is_empty() {
             if let Some(Modal::BatchRename(modal)) = &mut self.modal {
-                modal.error = Some("没有条目匹配查找内容".to_string());
+                modal.error = Some(zipbox_i18n::tr("没有条目匹配查找内容").to_string());
             }
             cx.notify();
             return;
@@ -5196,7 +5492,7 @@ impl ZipBoxApp {
                 ..Default::default()
             },
             dest,
-            "正在批量重命名",
+            zipbox_i18n::tr("正在批量重命名"),
             window,
             cx,
         );
@@ -5262,25 +5558,33 @@ impl ZipBoxApp {
 
     fn undo_last_edit(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_jobs() {
-            self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("请先等待当前任务完成"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let Some(tab) = self.tab_by_id(tab_id) else {
             return;
         };
         if !tab.editable() {
-            self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("此压缩包暂不支持编辑"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let Some(backup) = self
             .tab_by_id_mut(tab_id)
             .and_then(|tab| tab.undo_history.pop())
         else {
-            self.show_toast("没有可撤销的编辑", ToastKind::Info, cx);
+            self.show_toast(zipbox_i18n::tr("没有可撤销的编辑"), ToastKind::Info, cx);
             return;
         };
         if !backup.is_file() {
-            self.show_toast("编辑备份已失效", ToastKind::Warning, cx);
+            self.show_toast(zipbox_i18n::tr("编辑备份已失效"), ToastKind::Warning, cx);
             cx.notify();
             return;
         }
@@ -5296,7 +5600,7 @@ impl ZipBoxApp {
         self.run_exclusive_job(
             window,
             cx,
-            "正在撤销编辑",
+            zipbox_i18n::tr("正在撤销编辑"),
             move |progress, cancel| {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(EngineError::Cancelled);
@@ -5309,7 +5613,12 @@ impl ZipBoxApp {
                 let temp = tempfile::Builder::new()
                     .prefix(".zipbox-undo-")
                     .tempfile_in(parent)
-                    .map_err(|error| EngineError::message(format!("无法创建撤销文件：{error}")))?;
+                    .map_err(|error| {
+                        EngineError::message(zipbox_i18n::tf(
+                            "无法创建撤销文件：{}",
+                            &[&(error).to_string()[..]],
+                        ))
+                    })?;
                 std::fs::copy(&backup_for_job, temp.path())?;
                 temp.as_file().sync_all().ok();
                 if cancel.load(Ordering::Relaxed) {
@@ -5367,9 +5676,12 @@ impl ZipBoxApp {
                     this.invalidate_thumbnails(tab_id);
                     this.sync_search_input(window, cx);
                     let message = if remaining > 0 {
-                        format!("已撤销编辑（还可撤销 {remaining} 次）")
+                        zipbox_i18n::tf(
+                            "已撤销编辑（还可撤销 {} 次）",
+                            &[&(remaining).to_string()[..]],
+                        )
                     } else {
-                        "已撤销上次编辑".to_string()
+                        zipbox_i18n::tr("已撤销上次编辑").to_string()
                     };
                     this.show_toast(message, ToastKind::Success, cx);
                     cx.notify();
@@ -5381,7 +5693,11 @@ impl ZipBoxApp {
                         tab.undo_history.push(backup_for_done.clone());
                     }
                     if !matches!(error, EngineError::Cancelled) {
-                        this.show_toast(format!("撤销失败：{error}"), ToastKind::Error, cx);
+                        this.show_toast(
+                            zipbox_i18n::tf("撤销失败：{}", &[&(error).to_string()[..]]),
+                            ToastKind::Error,
+                            cx,
+                        );
                     }
                 }
             },
@@ -5399,7 +5715,11 @@ impl ZipBoxApp {
             return;
         };
         if !tab.editable() {
-            self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("此压缩包暂不支持编辑"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let archive = tab.archive().clone();
@@ -5409,7 +5729,11 @@ impl ZipBoxApp {
         let mut reserved = BTreeSet::new();
         for root in roots {
             if target_dir == root || target_dir.starts_with(&format!("{root}/")) {
-                self.show_toast("不能把文件夹复制到自身内部", ToastKind::Warning, cx);
+                self.show_toast(
+                    zipbox_i18n::tr("不能把文件夹复制到自身内部"),
+                    ToastKind::Warning,
+                    cx,
+                );
                 return;
             }
             let Some(entry) = archive.entry_by_path(&root) else {
@@ -5434,7 +5758,7 @@ impl ZipBoxApp {
             }
         }
         if copies.is_empty() {
-            self.show_toast("没有可复制的条目", ToastKind::Info, cx);
+            self.show_toast(zipbox_i18n::tr("没有可复制的条目"), ToastKind::Info, cx);
             return;
         }
         let dest = archive.display_path.clone();
@@ -5445,7 +5769,7 @@ impl ZipBoxApp {
                 ..Default::default()
             },
             dest,
-            "正在复制条目",
+            zipbox_i18n::tr("正在复制条目"),
             window,
             cx,
         );
@@ -5462,7 +5786,11 @@ impl ZipBoxApp {
             return;
         };
         if !tab.editable() {
-            self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("此压缩包暂不支持编辑"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let archive = tab.archive().clone();
@@ -5473,7 +5801,11 @@ impl ZipBoxApp {
             .filter(|root| root.rsplit_once('/').map_or("", |(parent, _)| parent) != target_dir)
             .collect::<Vec<_>>();
         if moving.is_empty() {
-            self.show_toast("选中条目已在当前文件夹", ToastKind::Info, cx);
+            self.show_toast(
+                zipbox_i18n::tr("选中条目已在当前文件夹"),
+                ToastKind::Info,
+                cx,
+            );
             return;
         }
         let is_affected = |path: &str| {
@@ -5491,7 +5823,11 @@ impl ZipBoxApp {
         let mut renames = Vec::new();
         for root in &moving {
             if target_dir == *root || target_dir.starts_with(&format!("{root}/")) {
-                self.show_toast("不能把文件夹移动到自身内部", ToastKind::Warning, cx);
+                self.show_toast(
+                    zipbox_i18n::tr("不能把文件夹移动到自身内部"),
+                    ToastKind::Warning,
+                    cx,
+                );
                 return;
             }
             let name = root.rsplit('/').next().unwrap_or(root);
@@ -5502,7 +5838,11 @@ impl ZipBoxApp {
                     .iter()
                     .any(|path| path.starts_with(&format!("{new_root}/")))
             {
-                self.show_toast(format!("目标已存在：{new_root}"), ToastKind::Warning, cx);
+                self.show_toast(
+                    zipbox_i18n::tf("目标已存在：{}", &[&(new_root).to_string()[..]]),
+                    ToastKind::Warning,
+                    cx,
+                );
                 return;
             }
             targets.insert(new_root.clone());
@@ -5521,7 +5861,7 @@ impl ZipBoxApp {
             }
         }
         if renames.is_empty() {
-            self.show_toast("没有可移动的条目", ToastKind::Info, cx);
+            self.show_toast(zipbox_i18n::tr("没有可移动的条目"), ToastKind::Info, cx);
             return;
         }
         let dest = archive.display_path.clone();
@@ -5532,7 +5872,7 @@ impl ZipBoxApp {
                 ..Default::default()
             },
             dest,
-            "正在移动条目",
+            zipbox_i18n::tr("正在移动条目"),
             window,
             cx,
         );
@@ -5540,14 +5880,22 @@ impl ZipBoxApp {
 
     pub fn save_archive_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_jobs() {
-            self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("请先等待当前任务完成"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let Some(tab) = self.active_tab() else {
             return;
         };
         if !tab.editable() {
-            self.show_toast("此压缩包暂不支持另存为", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("此压缩包暂不支持另存为"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let tab_id = tab.id;
@@ -5580,7 +5928,7 @@ impl ZipBoxApp {
         self.run_exclusive_job(
             window,
             cx,
-            "正在另存为",
+            zipbox_i18n::tr("正在另存为"),
             move |progress, cancel| {
                 use std::io::{Read as _, Write as _};
                 let parent = target
@@ -5631,13 +5979,17 @@ impl ZipBoxApp {
             },
             move |this, result, _window, cx| match result {
                 Ok(path) => this.show_toast(
-                    format!("已另存为 {}", path.display()),
+                    zipbox_i18n::tf("已另存为 {}", &[&(path.display()).to_string()[..]]),
                     ToastKind::Success,
                     cx,
                 ),
                 Err(EngineError::Cancelled) => {}
                 Err(error) => {
-                    this.show_toast(format!("另存为失败：{error}"), ToastKind::Error, cx);
+                    this.show_toast(
+                        zipbox_i18n::tf("另存为失败：{}", &[&(error).to_string()[..]]),
+                        ToastKind::Error,
+                        cx,
+                    );
                 }
             },
         );
@@ -5653,7 +6005,11 @@ impl ZipBoxApp {
             return;
         };
         if !tab.editable() {
-            self.show_toast("此压缩包暂不支持转换", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("此压缩包暂不支持转换"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let archive = tab.archive().clone();
@@ -5662,12 +6018,18 @@ impl ZipBoxApp {
             _ => engine::CreateFormat::Zip,
         };
         let source_password = (archive.encrypted && tab.level().password.is_none())
-            .then(|| new_input(cx, window, "源压缩包密码", "", true));
+            .then(|| new_input(cx, window, zipbox_i18n::tr("源压缩包密码"), "", true));
         if let Some(input) = &source_password {
             Self::watch_modal_input(input, cx);
         }
-        let password = new_input(cx, window, "加密密码（留空不加密）", "", true);
-        let volume_mib = new_input(cx, window, "分卷大小（MiB）", "", false);
+        let password = new_input(
+            cx,
+            window,
+            zipbox_i18n::tr("加密密码（留空不加密）"),
+            "",
+            true,
+        );
+        let volume_mib = new_input(cx, window, zipbox_i18n::tr("分卷大小（MiB）"), "", false);
         Self::watch_modal_input(&password, cx);
         Self::watch_modal_input(&volume_mib, cx);
         self.modal = Some(Modal::Convert(ConvertModal {
@@ -5687,7 +6049,11 @@ impl ZipBoxApp {
 
     pub fn submit_convert(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.has_exclusive_jobs() {
-            self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("请先等待当前任务完成"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let Some(Modal::Convert(modal)) = &self.modal else {
@@ -5698,7 +6064,11 @@ impl ZipBoxApp {
         };
         if !tab.editable() {
             self.modal = None;
-            self.show_toast("此压缩包暂不支持转换", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("此压缩包暂不支持转换"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let archive = tab.archive().clone();
@@ -5724,18 +6094,21 @@ impl ZipBoxApp {
             match volume_value.trim().parse::<u64>() {
                 Ok(value) if value > 0 => match value.checked_mul(1024 * 1024) {
                     Some(bytes) => split_bytes = Some(bytes),
-                    None => error = Some("分卷大小过大".to_string()),
+                    None => error = Some(zipbox_i18n::tr("分卷大小过大").to_string()),
                 },
-                _ => error = Some("分卷大小请输入有效的正整数，单位为 MiB".to_string()),
+                _ => {
+                    error =
+                        Some(zipbox_i18n::tr("分卷大小请输入有效的正整数，单位为 MiB").to_string())
+                }
             }
         }
         if error.is_none() && archive.encrypted && source_password.is_none() {
-            error = Some("请输入源压缩包密码".to_string());
+            error = Some(zipbox_i18n::tr("请输入源压缩包密码").to_string());
         }
         if error.is_none() && !overwrite && destination.exists() {
-            error = Some(format!(
+            error = Some(zipbox_i18n::tf(
                 "目标文件已存在：{}；请开启「覆盖同名文件」",
-                destination.display()
+                &[&(destination.display()).to_string()[..]],
             ));
         }
         if let Some(message) = error {
@@ -5763,7 +6136,7 @@ impl ZipBoxApp {
         self.run_job(
             window,
             cx,
-            format!("正在转换为 {}", format.label()),
+            zipbox_i18n::tf("正在转换为 {}", &[&(format.label()).to_string()[..]]),
             move |progress, cancel| {
                 let mut report = |update: ProgressUpdate| {
                     if let Ok(mut slot) = progress.lock() {
@@ -5780,19 +6153,25 @@ impl ZipBoxApp {
             },
             move |this, result, _window, cx| match result {
                 Ok(created) => this.show_toast(
-                    format!(
+                    zipbox_i18n::tf(
                         "已转换为 {}：{} 个文件",
-                        created.path.display(),
-                        created.files
+                        &[
+                            &(created.path.display()).to_string()[..],
+                            &(created.files).to_string()[..],
+                        ],
                     ),
                     ToastKind::Success,
                     cx,
                 ),
                 Err(EngineError::Cancelled) => {
-                    this.show_toast("转换已取消", ToastKind::Info, cx);
+                    this.show_toast(zipbox_i18n::tr("转换已取消"), ToastKind::Info, cx);
                 }
                 Err(error) => {
-                    this.show_toast(format!("转换失败：{error}"), ToastKind::Error, cx);
+                    this.show_toast(
+                        zipbox_i18n::tf("转换失败：{}", &[&(error).to_string()[..]]),
+                        ToastKind::Error,
+                        cx,
+                    );
                 }
             },
         );
@@ -5815,7 +6194,11 @@ impl ZipBoxApp {
 
     pub fn test_archive(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_exclusive_jobs() {
-            self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("请先等待当前任务完成"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let Some(tab) = self.tab_by_id(tab_id) else {
@@ -5831,7 +6214,7 @@ impl ZipBoxApp {
                     level_index,
                     after: UnlockAfter::TestArchive,
                 },
-                "此压缩包已加密，请输入密码后测试",
+                zipbox_i18n::tr("此压缩包已加密，请输入密码后测试"),
                 window,
                 cx,
             );
@@ -5841,7 +6224,7 @@ impl ZipBoxApp {
         self.run_job(
             window,
             cx,
-            "正在测试压缩包",
+            zipbox_i18n::tr("正在测试压缩包"),
             move |progress, cancel| {
                 let mut report = |update: ProgressUpdate| {
                     if let Ok(mut slot) = progress.lock() {
@@ -5852,17 +6235,27 @@ impl ZipBoxApp {
             },
             move |this, result, _window, cx| match result {
                 Ok(report) => {
-                    let mut message = format!(
+                    let mut message = zipbox_i18n::tf(
                         "测试通过：{} 个文件，{} 个文件夹",
-                        report.files, report.dirs
+                        &[
+                            &(report.files).to_string()[..],
+                            &(report.dirs).to_string()[..],
+                        ],
                     );
                     if !report.warnings.is_empty() {
-                        message.push_str(&format!("，{} 条提示", report.warnings.len()));
+                        message.push_str(&zipbox_i18n::tf(
+                            "，{} 条提示",
+                            &[&(report.warnings.len()).to_string()[..]],
+                        ));
                     }
                     this.show_toast(message, ToastKind::Success, cx);
                 }
                 Err(EngineError::Cancelled) => {}
-                Err(error) => this.show_toast(format!("测试失败：{error}"), ToastKind::Error, cx),
+                Err(error) => this.show_toast(
+                    zipbox_i18n::tf("测试失败：{}", &[&(error).to_string()[..]]),
+                    ToastKind::Error,
+                    cx,
+                ),
             },
         );
     }
@@ -5915,7 +6308,9 @@ impl ZipBoxApp {
         let options = (|| -> Result<engine::CreateOptions, &'static str> {
             let dest = folder.join(compression_filename(name.trim(), format)?);
             if !overwrite && dest.symlink_metadata().is_ok() {
-                return Err("同名压缩包已存在；请更换名称或位置，或开启「覆盖同名压缩包」");
+                return Err(zipbox_i18n::tr(
+                    "同名压缩包已存在；请更换名称或位置，或开启「覆盖同名压缩包」",
+                ));
             }
             let mut options = compression_options(
                 sources,
@@ -5940,7 +6335,7 @@ impl ZipBoxApp {
                             .ok()
                             .filter(|n| *n > 0)
                             .and_then(|n| n.checked_mul(1024 * 1024))
-                            .ok_or("分卷大小请输入有效的正整数，单位为 MiB")?,
+                            .ok_or(zipbox_i18n::tr("分卷大小请输入有效的正整数，单位为 MiB"))?,
                     ),
                 };
             }
@@ -6033,7 +6428,10 @@ impl ZipBoxApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let title = format!("正在压缩为 {}", options.format.label());
+        let title = zipbox_i18n::tf(
+            "正在压缩为 {}",
+            &[&(options.format.label()).to_string()[..]],
+        );
         self.run_job(
             window,
             cx,
@@ -6188,7 +6586,10 @@ impl ZipBoxApp {
                     }
                     match result {
                         Ok(true) => this.show_toast(
-                            format!("已设置 .{extension} 的默认打开方式"),
+                            zipbox_i18n::tf(
+                                "已设置 .{} 的默认打开方式",
+                                &[&(extension).to_string()[..]],
+                            ),
                             ToastKind::Success,
                             cx,
                         ),
@@ -6481,7 +6882,11 @@ impl ZipBoxApp {
         }
         let level = tab.level();
         if level.archive.encrypted && level.password.is_none() {
-            self.show_toast("请先输入密码后再发送到暂存区", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("请先输入密码后再发送到暂存区"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let session = crate::staging::DragSession {
@@ -6558,7 +6963,7 @@ impl ZipBoxApp {
             path
         };
         cx.write_to_clipboard(ClipboardItem::new_string(value));
-        self.show_toast("路径已复制", ToastKind::Success, cx);
+        self.show_toast(zipbox_i18n::tr("路径已复制"), ToastKind::Success, cx);
     }
 
     pub fn quick_look_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -6639,7 +7044,11 @@ impl ZipBoxApp {
         cx: &mut Context<Self>,
     ) {
         if entry.encrypted && password.is_none() {
-            self.show_toast("请先输入密码后再打开", ToastKind::Warning, cx);
+            self.show_toast(
+                zipbox_i18n::tr("请先输入密码后再打开"),
+                ToastKind::Warning,
+                cx,
+            );
             return;
         }
         let cache_dir = self.cache_directory().join("open");
@@ -6687,7 +7096,14 @@ impl ZipBoxApp {
                 .await;
             if let Err(error) = result {
                 let _ = this.update(cx, |this, cx| {
-                    this.show_toast(format!("无法打开 {display}：{error}"), ToastKind::Error, cx);
+                    this.show_toast(
+                        zipbox_i18n::tf(
+                            "无法打开 {}：{}",
+                            &[&(display).to_string()[..], &(error).to_string()[..]],
+                        ),
+                        ToastKind::Error,
+                        cx,
+                    );
                 });
             }
         })
@@ -6810,7 +7226,11 @@ impl ZipBoxApp {
                     }
                 };
                 if let Some(error) = error_message {
-                    this.show_toast(format!("无法旋转图片：{error}"), ToastKind::Error, cx);
+                    this.show_toast(
+                        zipbox_i18n::tf("无法旋转图片：{}", &[&(error).to_string()[..]]),
+                        ToastKind::Error,
+                        cx,
+                    );
                 }
                 cx.notify();
             });
@@ -6834,7 +7254,7 @@ impl ZipBoxApp {
                 level_index,
                 after: UnlockAfter::QuickLook(path),
             },
-            "此文件已加密，请输入密码",
+            zipbox_i18n::tr("此文件已加密，请输入密码"),
             window,
             cx,
         );

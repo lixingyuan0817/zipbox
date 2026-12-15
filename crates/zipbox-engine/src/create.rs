@@ -105,10 +105,10 @@ pub enum CompressionLevel {
 impl CompressionLevel {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Store => "仅存储",
-            Self::Fast => "快速",
-            Self::Normal => "标准",
-            Self::Ultra => "极限",
+            Self::Store => zipbox_i18n::tr("仅存储"),
+            Self::Fast => zipbox_i18n::tr("快速"),
+            Self::Normal => zipbox_i18n::tr("标准"),
+            Self::Ultra => zipbox_i18n::tr("极限"),
         }
     }
 
@@ -180,7 +180,7 @@ impl ZipMethod {
     pub fn label(self) -> &'static str {
         match self {
             Self::Deflate => "Deflate",
-            Self::Store => "仅存储",
+            Self::Store => zipbox_i18n::tr("仅存储"),
             Self::Zstd => "Zstandard",
         }
     }
@@ -389,11 +389,17 @@ fn collect_plan(
             base_name = staged_root_name(&base_name, &options.sources, &seen);
         }
         let Ok(meta) = std::fs::symlink_metadata(source) else {
-            warnings.push(format!("无法读取：{}", source.display()));
+            warnings.push(zipbox_i18n::tf(
+                "无法读取：{}",
+                &[&(source.display()).to_string()[..]],
+            ));
             continue;
         };
         if meta.file_type().is_symlink() {
-            warnings.push(format!("已跳过符号链接：{}", source.display()));
+            warnings.push(zipbox_i18n::tf(
+                "已跳过符号链接：{}",
+                &[&(source.display()).to_string()[..]],
+            ));
             continue;
         }
         if meta.is_file() {
@@ -420,7 +426,7 @@ fn collect_plan(
             continue;
         }
         let root_name = normalize_entry_path(&base_name)
-            .ok_or_else(|| EngineError::message("文件夹名称无效"))?;
+            .ok_or_else(|| EngineError::message(zipbox_i18n::tr("文件夹名称无效")))?;
         if seen.insert(root_name.clone()) {
             plan.push(PlannedEntry {
                 name: root_name.clone(),
@@ -442,7 +448,7 @@ fn collect_plan(
             let walk_entry = match walk_entry {
                 Ok(e) => e,
                 Err(e) => {
-                    warnings.push(format!("扫描失败：{e}"));
+                    warnings.push(zipbox_i18n::tf("扫描失败：{}", &[&(e).to_string()[..]]));
                     continue;
                 }
             };
@@ -465,16 +471,25 @@ fn collect_plan(
             };
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             let Some(name) = normalize_entry_path(&format!("{root_name}/{rel_str}")) else {
-                warnings.push(format!("已跳过不安全的路径：{}", path.display()));
+                warnings.push(zipbox_i18n::tf(
+                    "已跳过不安全的路径：{}",
+                    &[&(path.display()).to_string()[..]],
+                ));
                 continue;
             };
             let file_type = walk_entry.file_type();
             if file_type.is_symlink() {
-                warnings.push(format!("已跳过符号链接：{}", path.display()));
+                warnings.push(zipbox_i18n::tf(
+                    "已跳过符号链接：{}",
+                    &[&(path.display()).to_string()[..]],
+                ));
                 continue;
             }
             let Ok(meta) = walk_entry.metadata() else {
-                warnings.push(format!("无法读取：{}", path.display()));
+                warnings.push(zipbox_i18n::tf(
+                    "无法读取：{}",
+                    &[&(path.display()).to_string()[..]],
+                ));
                 continue;
             };
             if file_type.is_dir() {
@@ -547,8 +562,12 @@ fn copy_stream(
         if n == 0 {
             break;
         }
-        dst.write_all(&buffer[..n])
-            .map_err(|e| EngineError::message(format!("写入压缩包失败：{e}")))?;
+        dst.write_all(&buffer[..n]).map_err(|e| {
+            EngineError::message(zipbox_i18n::tf(
+                "写入压缩包失败：{}",
+                &[&(e).to_string()[..]],
+            ))
+        })?;
         written += n as u64;
         tracker.add(n as u64);
     }
@@ -594,16 +613,21 @@ fn write_zip(
         if entry.is_dir {
             writer
                 .add_directory(&entry.name, file_options)
-                .map_err(|e| EngineError::message(format!("写入目录失败：{e}")))?;
+                .map_err(|e| {
+                    EngineError::message(zipbox_i18n::tf(
+                        "写入目录失败：{}",
+                        &[&(e).to_string()[..]],
+                    ))
+                })?;
             dirs += 1;
             continue;
         }
         if let Some(password) = password {
             file_options = file_options.with_aes_encryption(zip::AesMode::Aes256, password);
         }
-        writer
-            .start_file(&entry.name, file_options)
-            .map_err(|e| EngineError::message(format!("写入条目失败：{e}")))?;
+        writer.start_file(&entry.name, file_options).map_err(|e| {
+            EngineError::message(zipbox_i18n::tf("写入条目失败：{}", &[&(e).to_string()[..]]))
+        })?;
         let Some(source) = &entry.source else {
             continue;
         };
@@ -613,9 +637,12 @@ fn write_zip(
         tracker.finish();
         files += 1;
     }
-    writer
-        .finish()
-        .map_err(|e| EngineError::message(format!("完成 ZIP 失败：{e}")))?;
+    writer.finish().map_err(|e| {
+        EngineError::message(zipbox_i18n::tf(
+            "完成 ZIP 失败：{}",
+            &[&(e).to_string()[..]],
+        ))
+    })?;
     Ok((files, dirs))
 }
 
@@ -631,8 +658,12 @@ fn write_7z(
         encoder_options::{AesEncoderOptions, Lzma2Options},
     };
     let password = options.password_ref();
-    let mut writer = ArchiveWriter::new(temp.as_file_mut())
-        .map_err(|e| EngineError::message(format!("初始化 7Z 失败：{e}")))?;
+    let mut writer = ArchiveWriter::new(temp.as_file_mut()).map_err(|e| {
+        EngineError::message(zipbox_i18n::tf(
+            "初始化 7Z 失败：{}",
+            &[&(e).to_string()[..]],
+        ))
+    })?;
     let mut methods: Vec<EncoderConfiguration> = Vec::new();
     if let Some(password) = password {
         methods.push(AesEncoderOptions::new(Password::from(password)).into());
@@ -658,7 +689,12 @@ fn write_7z(
         if entry.is_dir {
             writer
                 .push_archive_entry::<File>(seven_entry, None)
-                .map_err(|e| EngineError::message(format!("写入 7Z 目录失败：{e}")))?;
+                .map_err(|e| {
+                    EngineError::message(zipbox_i18n::tf(
+                        "写入 7Z 目录失败：{}",
+                        &[&(e).to_string()[..]],
+                    ))
+                })?;
             dirs += 1;
             continue;
         }
@@ -674,14 +710,17 @@ fn write_7z(
             if cancel.load(Ordering::Relaxed) {
                 return Err(EngineError::Cancelled);
             }
-            return Err(EngineError::message(format!("写入 7Z 失败：{e}")));
+            return Err(EngineError::message(zipbox_i18n::tf(
+                "写入 7Z 失败：{}",
+                &[&(e).to_string()[..]],
+            )));
         }
         tracker.finish();
         files += 1;
     }
-    writer
-        .finish()
-        .map_err(|e| EngineError::message(format!("完成 7Z 失败：{e}")))?;
+    writer.finish().map_err(|e| {
+        EngineError::message(zipbox_i18n::tf("完成 7Z 失败：{}", &[&(e).to_string()[..]]))
+    })?;
     Ok((files, dirs))
 }
 
@@ -713,7 +752,12 @@ fn write_tar_entries<W: Write>(
             header.set_cksum();
             builder
                 .append_data(&mut header, format!("{}/", entry.name), std::io::empty())
-                .map_err(|e| EngineError::message(format!("写入 TAR 目录失败：{e}")))?;
+                .map_err(|e| {
+                    EngineError::message(zipbox_i18n::tf(
+                        "写入 TAR 目录失败：{}",
+                        &[&(e).to_string()[..]],
+                    ))
+                })?;
             dirs += 1;
             continue;
         }
@@ -731,13 +775,21 @@ fn write_tar_entries<W: Write>(
         };
         builder
             .append_data(&mut header, &entry.name, &mut reader)
-            .map_err(|e| EngineError::message(format!("写入 TAR 失败：{e}")))?;
+            .map_err(|e| {
+                EngineError::message(zipbox_i18n::tf(
+                    "写入 TAR 失败：{}",
+                    &[&(e).to_string()[..]],
+                ))
+            })?;
         tracker.finish();
         files += 1;
     }
-    let writer = builder
-        .into_inner()
-        .map_err(|e| EngineError::message(format!("完成 TAR 失败：{e}")))?;
+    let writer = builder.into_inner().map_err(|e| {
+        EngineError::message(zipbox_i18n::tf(
+            "完成 TAR 失败：{}",
+            &[&(e).to_string()[..]],
+        ))
+    })?;
     Ok((writer, files, dirs))
 }
 
@@ -764,9 +816,12 @@ fn write_tar_gz(
         flate2::Compression::new(options.level.gzip()),
     );
     let (encoder, files, dirs) = write_tar_entries(encoder, plan, tracker, cancel)?;
-    encoder
-        .finish()
-        .map_err(|e| EngineError::message(format!("完成 GZIP 失败：{e}")))?;
+    encoder.finish().map_err(|e| {
+        EngineError::message(zipbox_i18n::tf(
+            "完成 GZIP 失败：{}",
+            &[&(e).to_string()[..]],
+        ))
+    })?;
     Ok((files, dirs))
 }
 
@@ -782,9 +837,12 @@ fn write_tar_bz2(
         bzip2::Compression::new(options.level.bzip2()),
     );
     let (encoder, files, dirs) = write_tar_entries(encoder, plan, tracker, cancel)?;
-    encoder
-        .finish()
-        .map_err(|e| EngineError::message(format!("完成 BZIP2 失败：{e}")))?;
+    encoder.finish().map_err(|e| {
+        EngineError::message(zipbox_i18n::tf(
+            "完成 BZIP2 失败：{}",
+            &[&(e).to_string()[..]],
+        ))
+    })?;
     Ok((files, dirs))
 }
 
@@ -797,9 +855,9 @@ fn write_tar_xz(
 ) -> EngineResult<(usize, usize)> {
     let encoder = xz2::write::XzEncoder::new(temp.as_file_mut(), options.level.xz());
     let (encoder, files, dirs) = write_tar_entries(encoder, plan, tracker, cancel)?;
-    encoder
-        .finish()
-        .map_err(|e| EngineError::message(format!("完成 XZ 失败：{e}")))?;
+    encoder.finish().map_err(|e| {
+        EngineError::message(zipbox_i18n::tf("完成 XZ 失败：{}", &[&(e).to_string()[..]]))
+    })?;
     Ok((files, dirs))
 }
 
@@ -812,11 +870,19 @@ fn write_tar_zst(
 ) -> EngineResult<(usize, usize)> {
     let encoder =
         zstd::stream::write::Encoder::new(temp.as_file_mut(), options.level.zstd() as i32)
-            .map_err(|e| EngineError::message(format!("ZSTD 初始化失败：{e}")))?;
+            .map_err(|e| {
+                EngineError::message(zipbox_i18n::tf(
+                    "ZSTD 初始化失败：{}",
+                    &[&(e).to_string()[..]],
+                ))
+            })?;
     let (encoder, files, dirs) = write_tar_entries(encoder, plan, tracker, cancel)?;
-    encoder
-        .finish()
-        .map_err(|e| EngineError::message(format!("完成 ZSTD 失败：{e}")))?;
+    encoder.finish().map_err(|e| {
+        EngineError::message(zipbox_i18n::tf(
+            "完成 ZSTD 失败：{}",
+            &[&(e).to_string()[..]],
+        ))
+    })?;
     Ok((files, dirs))
 }
 
@@ -828,13 +894,15 @@ fn write_single_stream(
     cancel: &AtomicBool,
 ) -> EngineResult<(usize, usize)> {
     if plan.len() != 1 || plan[0].is_dir {
-        return Err(EngineError::message("单文件压缩只能选择一个文件"));
+        return Err(EngineError::message(zipbox_i18n::tr(
+            "单文件压缩只能选择一个文件",
+        )));
     }
     let entry = &plan[0];
     let source = entry
         .source
         .as_ref()
-        .ok_or_else(|| EngineError::message("找不到要压缩的文件"))?;
+        .ok_or_else(|| EngineError::message(zipbox_i18n::tr("找不到要压缩的文件")))?;
     tracker.start(&entry.name);
     let file = File::open(source)?;
     {
@@ -849,43 +917,76 @@ fn write_single_stream(
                     temp.as_file_mut(),
                     flate2::Compression::new(options.level.gzip()),
                 );
-                std::io::copy(&mut reader, &mut encoder)
-                    .map_err(|e| EngineError::message(format!("写入 GZIP 失败：{e}")))?;
-                encoder
-                    .finish()
-                    .map_err(|e| EngineError::message(format!("完成 GZIP 失败：{e}")))?;
+                std::io::copy(&mut reader, &mut encoder).map_err(|e| {
+                    EngineError::message(zipbox_i18n::tf(
+                        "写入 GZIP 失败：{}",
+                        &[&(e).to_string()[..]],
+                    ))
+                })?;
+                encoder.finish().map_err(|e| {
+                    EngineError::message(zipbox_i18n::tf(
+                        "完成 GZIP 失败：{}",
+                        &[&(e).to_string()[..]],
+                    ))
+                })?;
             }
             CreateFormat::Bzip2 => {
                 let mut encoder = bzip2::write::BzEncoder::new(
                     temp.as_file_mut(),
                     bzip2::Compression::new(options.level.bzip2()),
                 );
-                std::io::copy(&mut reader, &mut encoder)
-                    .map_err(|e| EngineError::message(format!("写入 BZIP2 失败：{e}")))?;
-                encoder
-                    .finish()
-                    .map_err(|e| EngineError::message(format!("完成 BZIP2 失败：{e}")))?;
+                std::io::copy(&mut reader, &mut encoder).map_err(|e| {
+                    EngineError::message(zipbox_i18n::tf(
+                        "写入 BZIP2 失败：{}",
+                        &[&(e).to_string()[..]],
+                    ))
+                })?;
+                encoder.finish().map_err(|e| {
+                    EngineError::message(zipbox_i18n::tf(
+                        "完成 BZIP2 失败：{}",
+                        &[&(e).to_string()[..]],
+                    ))
+                })?;
             }
             CreateFormat::Xz => {
                 let mut encoder =
                     xz2::write::XzEncoder::new(temp.as_file_mut(), options.level.xz());
-                std::io::copy(&mut reader, &mut encoder)
-                    .map_err(|e| EngineError::message(format!("写入 XZ 失败：{e}")))?;
-                encoder
-                    .finish()
-                    .map_err(|e| EngineError::message(format!("完成 XZ 失败：{e}")))?;
+                std::io::copy(&mut reader, &mut encoder).map_err(|e| {
+                    EngineError::message(zipbox_i18n::tf(
+                        "写入 XZ 失败：{}",
+                        &[&(e).to_string()[..]],
+                    ))
+                })?;
+                encoder.finish().map_err(|e| {
+                    EngineError::message(zipbox_i18n::tf(
+                        "完成 XZ 失败：{}",
+                        &[&(e).to_string()[..]],
+                    ))
+                })?;
             }
             CreateFormat::Zstd => {
                 let mut encoder = zstd::stream::write::Encoder::new(
                     temp.as_file_mut(),
                     options.level.zstd() as i32,
                 )
-                .map_err(|e| EngineError::message(format!("ZSTD 初始化失败：{e}")))?;
-                std::io::copy(&mut reader, &mut encoder)
-                    .map_err(|e| EngineError::message(format!("写入 ZSTD 失败：{e}")))?;
-                encoder
-                    .finish()
-                    .map_err(|e| EngineError::message(format!("完成 ZSTD 失败：{e}")))?;
+                .map_err(|e| {
+                    EngineError::message(zipbox_i18n::tf(
+                        "ZSTD 初始化失败：{}",
+                        &[&(e).to_string()[..]],
+                    ))
+                })?;
+                std::io::copy(&mut reader, &mut encoder).map_err(|e| {
+                    EngineError::message(zipbox_i18n::tf(
+                        "写入 ZSTD 失败：{}",
+                        &[&(e).to_string()[..]],
+                    ))
+                })?;
+                encoder.finish().map_err(|e| {
+                    EngineError::message(zipbox_i18n::tf(
+                        "完成 ZSTD 失败：{}",
+                        &[&(e).to_string()[..]],
+                    ))
+                })?;
             }
             _ => return Err(EngineError::UnsupportedFormat),
         }
@@ -918,10 +1019,12 @@ fn split_temp_file(
     progress: &mut dyn FnMut(ProgressUpdate),
 ) -> EngineResult<Vec<PathBuf>> {
     if chunk_size < 64 * 1024 {
-        return Err(EngineError::message("分卷大小不能小于 64 KB"));
+        return Err(EngineError::message(zipbox_i18n::tr(
+            "分卷大小不能小于 64 KB",
+        )));
     }
     let Some(name) = dest.file_name().map(|n| n.to_string_lossy().to_string()) else {
-        return Err(EngineError::message("目标文件名称无效"));
+        return Err(EngineError::message(zipbox_i18n::tr("目标文件名称无效")));
     };
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
@@ -997,7 +1100,7 @@ fn split_temp_file(
 
 fn output_error(error: std::io::Error) -> EngineError {
     if error.kind() == std::io::ErrorKind::AlreadyExists {
-        EngineError::message("目标文件或分卷已存在，请选择其他文件名")
+        EngineError::message(zipbox_i18n::tr("目标文件或分卷已存在，请选择其他文件名"))
     } else {
         EngineError::Io(error)
     }
@@ -1034,10 +1137,10 @@ pub fn convert_archive(
         .is_some_and(|password| !password.is_empty())
         && !options.format.supports_password()
     {
-        return Err(EngineError::message("此格式不支持密码"));
+        return Err(EngineError::message(zipbox_i18n::tr("此格式不支持密码")));
     }
     if options.split_bytes.is_some() && !options.format.supports_split() {
-        return Err(EngineError::message("此格式不支持分卷"));
+        return Err(EngineError::message(zipbox_i18n::tr("此格式不支持分卷")));
     }
     let temp = tempfile::Builder::new()
         .prefix("zipbox-convert-")
@@ -1045,7 +1148,7 @@ pub fn convert_archive(
     let extracted = {
         let mut report = |update: ProgressUpdate| {
             progress(ProgressUpdate {
-                current: format!("正在读取 {}", update.current),
+                current: zipbox_i18n::tf("正在读取 {}", &[&(update.current).to_string()[..]]),
                 ..update
             });
         };
@@ -1064,7 +1167,9 @@ pub fn convert_archive(
         .collect();
     entries.sort();
     if entries.is_empty() {
-        return Err(EngineError::message("压缩包为空，无法转换"));
+        return Err(EngineError::message(zipbox_i18n::tr(
+            "压缩包为空，无法转换",
+        )));
     }
     let create_options = CreateOptions {
         sources: entries,
@@ -1127,16 +1232,20 @@ fn create_archive_impl(
         }
     }
     if options.sources.is_empty() {
-        return Err(EngineError::message("请选择要压缩的文件或文件夹"));
+        return Err(EngineError::message(zipbox_i18n::tr(
+            "请选择要压缩的文件或文件夹",
+        )));
     }
     if options.password_ref().is_some() && !options.format.supports_password() {
-        return Err(EngineError::message("此格式不支持密码"));
+        return Err(EngineError::message(zipbox_i18n::tr("此格式不支持密码")));
     }
     if options.split_bytes.is_some() && !options.format.supports_split() {
-        return Err(EngineError::message("此格式不支持分卷"));
+        return Err(EngineError::message(zipbox_i18n::tr("此格式不支持分卷")));
     }
     if !options.format.supports_sources(&options.sources) {
-        return Err(EngineError::message("单文件压缩只能选择一个文件"));
+        return Err(EngineError::message(zipbox_i18n::tr(
+            "单文件压缩只能选择一个文件",
+        )));
     }
     let parent = options
         .dest
@@ -1148,14 +1257,14 @@ fn create_archive_impl(
     progress(ProgressUpdate {
         done: 0,
         total: 0,
-        current: "正在分析文件…".to_string(),
+        current: zipbox_i18n::tr("正在分析文件…").to_string(),
         files_done: 0,
         files_total: 0,
     });
     let (plan, total, mut warnings) =
         collect_plan(options, progress, cancel, mode == CreateMode::Staged)?;
     if plan.is_empty() {
-        return Err(EngineError::message("没有可压缩的文件"));
+        return Err(EngineError::message(zipbox_i18n::tr("没有可压缩的文件")));
     }
     let files_total = plan.iter().filter(|e| !e.is_dir).count();
     #[cfg(unix)]
@@ -1164,7 +1273,12 @@ fn create_archive_impl(
     let mut temp = tempfile::Builder::new()
         .prefix(".zipbox-building-")
         .tempfile_in(&parent)
-        .map_err(|e| EngineError::message(format!("无法创建临时文件：{e}")))?;
+        .map_err(|e| {
+            EngineError::message(zipbox_i18n::tf(
+                "无法创建临时文件：{}",
+                &[&(e).to_string()[..]],
+            ))
+        })?;
     let result = match options.format {
         CreateFormat::Zip => write_zip(&mut temp, &plan, options, &mut tracker, cancel),
         CreateFormat::SevenZ => write_7z(&mut temp, &plan, options, &mut tracker, cancel),

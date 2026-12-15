@@ -158,11 +158,17 @@ fn add_plan(
             continue;
         };
         let Ok(meta) = std::fs::symlink_metadata(source) else {
-            warnings.push(format!("无法读取：{}", source.display()));
+            warnings.push(zipbox_i18n::tf(
+                "无法读取：{}",
+                &[&(source.display()).to_string()[..]],
+            ));
             continue;
         };
         if meta.file_type().is_symlink() {
-            warnings.push(format!("已跳过符号链接：{}", source.display()));
+            warnings.push(zipbox_i18n::tf(
+                "已跳过符号链接：{}",
+                &[&(source.display()).to_string()[..]],
+            ));
             continue;
         }
         let base_name = if prefix.is_empty() {
@@ -191,7 +197,7 @@ fn add_plan(
             let item = match item {
                 Ok(i) => i,
                 Err(e) => {
-                    warnings.push(format!("扫描失败：{e}"));
+                    warnings.push(zipbox_i18n::tf("扫描失败：{}", &[&(e).to_string()[..]]));
                     continue;
                 }
             };
@@ -233,7 +239,9 @@ pub fn save_edits(
     match archive.format {
         ArchiveFormat::Zip => save_zip_edits(archive, edits, dest, password, progress, cancel),
         ArchiveFormat::SevenZ => save_7z_edits(archive, edits, dest, password, progress, cancel),
-        _ => Err(EngineError::message("只有 ZIP 和 7Z 压缩包支持编辑")),
+        _ => Err(EngineError::message(zipbox_i18n::tr(
+            "只有 ZIP 和 7Z 压缩包支持编辑",
+        ))),
     }
 }
 
@@ -246,7 +254,9 @@ fn save_zip_edits(
     cancel: &AtomicBool,
 ) -> EngineResult<EditResult> {
     if archive.is_split {
-        return Err(EngineError::message("分卷压缩包暂不支持编辑"));
+        return Err(EngineError::message(zipbox_i18n::tr(
+            "分卷压缩包暂不支持编辑",
+        )));
     }
     let password = password.filter(|value| !value.is_empty());
     if archive.encrypted && password.is_none() {
@@ -288,7 +298,12 @@ fn save_zip_edits(
     let mut temp = tempfile::Builder::new()
         .prefix(".zipbox-editing-")
         .tempfile_in(&parent)
-        .map_err(|e| EngineError::message(format!("无法创建临时文件：{e}")))?;
+        .map_err(|e| {
+            EngineError::message(zipbox_i18n::tf(
+                "无法创建临时文件：{}",
+                &[&(e).to_string()[..]],
+            ))
+        })?;
     let mut added = 0usize;
     let mut removed = 0usize;
     let mut renamed = 0usize;
@@ -298,8 +313,9 @@ fn save_zip_edits(
 
     {
         let source_file = File::open(&archive.physical_path)?;
-        let mut source = zip::ZipArchive::new(source_file)
-            .map_err(|e| EngineError::message(format!("无法读取 ZIP：{e}")))?;
+        let mut source = zip::ZipArchive::new(source_file).map_err(|e| {
+            EngineError::message(zipbox_i18n::tf("无法读取 ZIP：{}", &[&(e).to_string()[..]]))
+        })?;
         if archive.encrypted
             && let Some(target) = archive
                 .entries
@@ -313,7 +329,12 @@ fn save_zip_edits(
         let mut writer = zip::ZipWriter::new(temp.as_file_mut());
         writer
             .set_raw_comment(source.comment().into())
-            .map_err(|e| EngineError::message(format!("写入 ZIP 注释失败：{e}")))?;
+            .map_err(|e| {
+                EngineError::message(zipbox_i18n::tf(
+                    "写入 ZIP 注释失败：{}",
+                    &[&(e).to_string()[..]],
+                ))
+            })?;
         let rename_map: HashMap<&str, &str> = edits
             .renames
             .iter()
@@ -323,9 +344,9 @@ fn save_zip_edits(
             if cancel.load(Ordering::Relaxed) {
                 return Err(EngineError::Cancelled);
             }
-            let raw = source
-                .by_index_raw(index)
-                .map_err(|e| EngineError::message(format!("读取条目失败：{e}")))?;
+            let raw = source.by_index_raw(index).map_err(|e| {
+                EngineError::message(zipbox_i18n::tf("读取条目失败：{}", &[&(e).to_string()[..]]))
+            })?;
             let raw_name = raw.name_raw().to_vec();
             let fallback = raw.name().ok().map(|n| n.into_owned());
             let name = super::read::decode_zip_name(&raw_name, fallback.as_deref());
@@ -354,9 +375,9 @@ fn save_zip_edits(
             {
                 files += 1;
             }
-            writer
-                .raw_copy_file_rename(raw, &new_name)
-                .map_err(|e| EngineError::message(format!("复制条目失败：{e}")))?;
+            writer.raw_copy_file_rename(raw, &new_name).map_err(|e| {
+                EngineError::message(zipbox_i18n::tf("复制条目失败：{}", &[&(e).to_string()[..]]))
+            })?;
         }
         for (name, source_path, is_dir, _) in &additions {
             if cancel.load(Ordering::Relaxed) {
@@ -376,17 +397,20 @@ fn save_zip_edits(
                 options = options.unix_permissions(meta.permissions().mode());
             }
             if *is_dir {
-                writer
-                    .add_directory(name, options)
-                    .map_err(|e| EngineError::message(format!("添加目录失败：{e}")))?;
+                writer.add_directory(name, options).map_err(|e| {
+                    EngineError::message(zipbox_i18n::tf(
+                        "添加目录失败：{}",
+                        &[&(e).to_string()[..]],
+                    ))
+                })?;
                 continue;
             }
             if archive.encrypted {
                 options = options.with_aes_encryption(zip::AesMode::Aes256, password.unwrap_or(""));
             }
-            writer
-                .start_file(name, options)
-                .map_err(|e| EngineError::message(format!("添加文件失败：{e}")))?;
+            writer.start_file(name, options).map_err(|e| {
+                EngineError::message(zipbox_i18n::tf("添加文件失败：{}", &[&(e).to_string()[..]]))
+            })?;
             tracker.set_current(name);
             let mut file = File::open(source_path)?;
             let mut buffer = [0u8; 128 * 1024];
@@ -409,19 +433,19 @@ fn save_zip_edits(
                 return Err(EngineError::Cancelled);
             }
             let Some(dir) = normalize_entry_path(dir) else {
-                warnings.push("已跳过不安全的目录名".to_string());
+                warnings.push(zipbox_i18n::tr("已跳过不安全的目录名").to_string());
                 continue;
             };
             if archive.entry_by_path(&dir).is_some() {
-                warnings.push(format!("目录已存在：{dir}"));
+                warnings.push(zipbox_i18n::tf("目录已存在：{}", &[&(dir).to_string()[..]]));
                 continue;
             }
             let options = zip::write::SimpleFileOptions::default()
                 .last_modified_time(zip_datetime_now())
                 .unix_permissions(0o755);
-            writer
-                .add_directory(&dir, options)
-                .map_err(|e| EngineError::message(format!("创建目录失败：{e}")))?;
+            writer.add_directory(&dir, options).map_err(|e| {
+                EngineError::message(zipbox_i18n::tf("创建目录失败：{}", &[&(e).to_string()[..]]))
+            })?;
             created += 1;
         }
         let mut copy_targets = HashSet::new();
@@ -430,33 +454,48 @@ fn save_zip_edits(
                 return Err(EngineError::Cancelled);
             }
             let Some(target) = normalize_entry_path(target) else {
-                warnings.push(format!("已跳过不安全的复制目标：{target}"));
+                warnings.push(zipbox_i18n::tf(
+                    "已跳过不安全的复制目标：{}",
+                    &[&(target).to_string()[..]],
+                ));
                 continue;
             };
             if !copy_targets.insert(target.clone()) {
-                return Err(EngineError::message(format!("复制目标重复：{target}")));
+                return Err(EngineError::message(zipbox_i18n::tf(
+                    "复制目标重复：{}",
+                    &[&(target).to_string()[..]],
+                )));
             }
             if archive.entry_by_path(&target).is_some()
                 && !removal_matches(&edits.removals, &target)
             {
-                return Err(EngineError::message(format!("目标已存在：{target}")));
+                return Err(EngineError::message(zipbox_i18n::tf(
+                    "目标已存在：{}",
+                    &[&(target).to_string()[..]],
+                )));
             }
             if entry.is_dir {
                 let options = zip::write::SimpleFileOptions::default()
                     .last_modified_time(zip_datetime_unix(entry.modified))
                     .unix_permissions(entry.mode.unwrap_or(0o755));
-                writer
-                    .add_directory(&target, options)
-                    .map_err(|e| EngineError::message(format!("复制目录失败：{e}")))?;
+                writer.add_directory(&target, options).map_err(|e| {
+                    EngineError::message(zipbox_i18n::tf(
+                        "复制目录失败：{}",
+                        &[&(e).to_string()[..]],
+                    ))
+                })?;
                 copied += 1;
                 continue;
             }
-            let raw = source
-                .by_index_raw(entry.index)
-                .map_err(|e| EngineError::message(format!("读取复制条目失败：{e}")))?;
-            writer
-                .raw_copy_file_rename(raw, &target)
-                .map_err(|e| EngineError::message(format!("复制条目失败：{e}")))?;
+            let raw = source.by_index_raw(entry.index).map_err(|e| {
+                EngineError::message(zipbox_i18n::tf(
+                    "读取复制条目失败：{}",
+                    &[&(e).to_string()[..]],
+                ))
+            })?;
+            writer.raw_copy_file_rename(raw, &target).map_err(|e| {
+                EngineError::message(zipbox_i18n::tf("复制条目失败：{}", &[&(e).to_string()[..]]))
+            })?;
             tracker.set_current(&target);
             tracker.add(entry.size);
             tracker.finish();
@@ -464,9 +503,12 @@ fn save_zip_edits(
             files += 1;
             let _ = source_path;
         }
-        writer
-            .finish()
-            .map_err(|e| EngineError::message(format!("完成 ZIP 失败：{e}")))?;
+        writer.finish().map_err(|e| {
+            EngineError::message(zipbox_i18n::tf(
+                "完成 ZIP 失败：{}",
+                &[&(e).to_string()[..]],
+            ))
+        })?;
     }
     temp.as_file().sync_all().ok();
     if dest.exists() {
@@ -520,7 +562,9 @@ pub fn replace_entry(
             progress,
             cancel,
         ),
-        _ => Err(EngineError::message("此压缩包不支持原位编辑")),
+        _ => Err(EngineError::message(zipbox_i18n::tr(
+            "此压缩包不支持原位编辑",
+        ))),
     }
 }
 
@@ -534,27 +578,41 @@ fn replace_zip_entry(
     cancel: &AtomicBool,
 ) -> EngineResult<OpenedArchive> {
     if archive.is_split {
-        return Err(EngineError::message("此压缩包不支持原位编辑"));
+        return Err(EngineError::message(zipbox_i18n::tr(
+            "此压缩包不支持原位编辑",
+        )));
     }
     let password = password.filter(|value| !value.is_empty());
     if archive.encrypted && password.is_none() {
         return Err(EngineError::PasswordRequired);
     }
-    let changed = || EngineError::message("压缩包中的原文件已变更，请重新打开压缩包后再编辑");
-    let zip_error =
-        |error: zip::result::ZipError| EngineError::message(format!("更新 ZIP 失败：{error}"));
+    let changed = || {
+        EngineError::message(zipbox_i18n::tr(
+            "压缩包中的原文件已变更，请重新打开压缩包后再编辑",
+        ))
+    };
+    let zip_error = |error: zip::result::ZipError| {
+        EngineError::message(zipbox_i18n::tf(
+            "更新 ZIP 失败：{}",
+            &[&(error).to_string()[..]],
+        ))
+    };
     let dest = archive.physical_path.canonicalize()?;
     let source_file = File::open(&dest)?;
     let original = source_file.metadata()?;
     if original.permissions().readonly() {
-        return Err(EngineError::message("压缩包文件为只读"));
+        return Err(EngineError::message(zipbox_i18n::tr("压缩包文件为只读")));
     }
     let mut source = zip::ZipArchive::new(source_file).map_err(zip_error)?;
     if source.has_duplicate_names() {
-        return Err(EngineError::message("ZIP 包含重名条目，无法安全编辑"));
+        return Err(EngineError::message(zipbox_i18n::tr(
+            "ZIP 包含重名条目，无法安全编辑",
+        )));
     }
     if source.offset() != 0 {
-        return Err(EngineError::message("不支持编辑带前导数据的 ZIP"));
+        return Err(EngineError::message(zipbox_i18n::tr(
+            "不支持编辑带前导数据的 ZIP",
+        )));
     }
     let raw_encrypted = {
         let raw = source.by_index_raw(entry.index).map_err(zip_error)?;
@@ -638,7 +696,9 @@ fn replace_zip_entry(
     let mut opened = super::read::open_archive(temp.path(), None, progress)?;
     let mut matching = opened.entries.iter().filter(|e| e.path == entry.path);
     if !matching.next().is_some_and(|e| e.index == entry.index) || matching.next().is_some() {
-        return Err(EngineError::message("无法唯一确认文件在 ZIP 中的位置"));
+        return Err(EngineError::message(zipbox_i18n::tr(
+            "无法唯一确认文件在 ZIP 中的位置",
+        )));
     }
     opened.physical_path = archive.physical_path.clone();
     opened.display_path = archive.display_path.clone();
@@ -747,7 +807,12 @@ fn process_seven_entry<W: Write + Seek>(
             entry.name = new_name;
             writer
                 .push_archive_entry::<File>(entry, None)
-                .map_err(|e| EngineError::message(format!("写入 7Z 目录失败：{e}")))?;
+                .map_err(|e| {
+                    EngineError::message(zipbox_i18n::tf(
+                        "写入 7Z 目录失败：{}",
+                        &[&(e).to_string()[..]],
+                    ))
+                })?;
         }
         if let Some(targets) = targets {
             for (target, _) in targets {
@@ -755,7 +820,12 @@ fn process_seven_entry<W: Write + Seek>(
                 entry.name = target;
                 writer
                     .push_archive_entry::<File>(entry, None)
-                    .map_err(|e| EngineError::message(format!("复制目录失败：{e}")))?;
+                    .map_err(|e| {
+                        EngineError::message(zipbox_i18n::tf(
+                            "复制目录失败：{}",
+                            &[&(e).to_string()[..]],
+                        ))
+                    })?;
                 state.copied += 1;
             }
         }
@@ -791,7 +861,10 @@ fn process_seven_entry<W: Write + Seek>(
                     if state.cancel.load(Ordering::Relaxed) {
                         EngineError::Cancelled
                     } else {
-                        EngineError::message(format!("写入 7Z 条目失败：{e}"))
+                        EngineError::message(zipbox_i18n::tf(
+                            "写入 7Z 条目失败：{}",
+                            &[&(e).to_string()[..]],
+                        ))
                     }
                 })?;
             state.files += 1;
@@ -813,7 +886,10 @@ fn process_seven_entry<W: Write + Seek>(
                 if state.cancel.load(Ordering::Relaxed) {
                     EngineError::Cancelled
                 } else {
-                    EngineError::message(format!("复制条目失败：{e}"))
+                    EngineError::message(zipbox_i18n::tf(
+                        "复制条目失败：{}",
+                        &[&(e).to_string()[..]],
+                    ))
                 }
             })?;
             state.tracker.finish();
@@ -840,7 +916,10 @@ fn process_seven_entry<W: Write + Seek>(
             if state.cancel.load(Ordering::Relaxed) {
                 EngineError::Cancelled
             } else {
-                EngineError::message(format!("写入 7Z 条目失败：{e}"))
+                EngineError::message(zipbox_i18n::tf(
+                    "写入 7Z 条目失败：{}",
+                    &[&(e).to_string()[..]],
+                ))
             }
         })?;
     state.files += 1;
@@ -860,7 +939,9 @@ fn save_7z_edits(
         encoder_options::{AesEncoderOptions, Lzma2Options},
     };
     if archive.is_split {
-        return Err(EngineError::message("分卷压缩包暂不支持编辑"));
+        return Err(EngineError::message(zipbox_i18n::tr(
+            "分卷压缩包暂不支持编辑",
+        )));
     }
     let password = password.filter(|value| !value.is_empty());
     if archive.encrypted && password.is_none() {
@@ -887,14 +968,23 @@ fn save_7z_edits(
             continue;
         };
         let Some(target) = normalize_entry_path(target) else {
-            warnings.push(format!("已跳过不安全的复制目标：{target}"));
+            warnings.push(zipbox_i18n::tf(
+                "已跳过不安全的复制目标：{}",
+                &[&(target).to_string()[..]],
+            ));
             continue;
         };
         if !seen_copy_targets.insert(target.clone()) {
-            return Err(EngineError::message(format!("复制目标重复：{target}")));
+            return Err(EngineError::message(zipbox_i18n::tf(
+                "复制目标重复：{}",
+                &[&(target).to_string()[..]],
+            )));
         }
         if archive.entry_by_path(&target).is_some() && !removal_matches(&edits.removals, &target) {
-            return Err(EngineError::message(format!("目标已存在：{target}")));
+            return Err(EngineError::message(zipbox_i18n::tf(
+                "目标已存在：{}",
+                &[&(target).to_string()[..]],
+            )));
         }
         if !entry.is_dir {
             total_copied = total_copied.saturating_add(entry.size);
@@ -912,13 +1002,22 @@ fn save_7z_edits(
         .prefix(".zipbox-editing-")
         .suffix(".7z")
         .tempfile_in(&parent)
-        .map_err(|e| EngineError::message(format!("无法创建临时文件：{e}")))?;
+        .map_err(|e| {
+            EngineError::message(zipbox_i18n::tf(
+                "无法创建临时文件：{}",
+                &[&(e).to_string()[..]],
+            ))
+        })?;
     let mut added = 0usize;
     let mut created = 0usize;
     let (removed, renamed, copied, files);
     {
-        let mut writer = ArchiveWriter::new(temp.as_file_mut())
-            .map_err(|e| EngineError::message(format!("初始化 7Z 失败：{e}")))?;
+        let mut writer = ArchiveWriter::new(temp.as_file_mut()).map_err(|e| {
+            EngineError::message(zipbox_i18n::tf(
+                "初始化 7Z 失败：{}",
+                &[&(e).to_string()[..]],
+            ))
+        })?;
         let mut methods: Vec<EncoderConfiguration> = Vec::new();
         if let Some(password) = password {
             methods.push(AesEncoderOptions::new(Password::from(password)).into());
@@ -976,17 +1075,22 @@ fn save_7z_edits(
                 return Err(EngineError::Cancelled);
             }
             let Some(dir) = normalize_entry_path(dir) else {
-                warnings.push("已跳过不安全的目录名".to_string());
+                warnings.push(zipbox_i18n::tr("已跳过不安全的目录名").to_string());
                 continue;
             };
             if archive.entry_by_path(&dir).is_some() {
-                warnings.push(format!("目录已存在：{dir}"));
+                warnings.push(zipbox_i18n::tf("目录已存在：{}", &[&(dir).to_string()[..]]));
                 continue;
             }
             let entry = SevenEntry::new_directory(&dir);
             writer
                 .push_archive_entry::<File>(entry, None)
-                .map_err(|e| EngineError::message(format!("创建 7Z 目录失败：{e}")))?;
+                .map_err(|e| {
+                    EngineError::message(zipbox_i18n::tf(
+                        "创建 7Z 目录失败：{}",
+                        &[&(e).to_string()[..]],
+                    ))
+                })?;
             created += 1;
         }
         for (name, source_path, is_dir, _) in &additions {
@@ -997,7 +1101,12 @@ fn save_7z_edits(
             if *is_dir {
                 writer
                     .push_archive_entry::<File>(entry, None)
-                    .map_err(|e| EngineError::message(format!("添加 7Z 目录失败：{e}")))?;
+                    .map_err(|e| {
+                        EngineError::message(zipbox_i18n::tf(
+                            "添加 7Z 目录失败：{}",
+                            &[&(e).to_string()[..]],
+                        ))
+                    })?;
                 continue;
             }
             tracker.set_current(name);
@@ -1014,15 +1123,18 @@ fn save_7z_edits(
                 if cancel.load(Ordering::Relaxed) {
                     EngineError::Cancelled
                 } else {
-                    EngineError::message(format!("添加 7Z 文件失败：{e}"))
+                    EngineError::message(zipbox_i18n::tf(
+                        "添加 7Z 文件失败：{}",
+                        &[&(e).to_string()[..]],
+                    ))
                 }
             })?;
             tracker.finish();
             added += 1;
         }
-        writer
-            .finish()
-            .map_err(|e| EngineError::message(format!("完成 7Z 失败：{e}")))?;
+        writer.finish().map_err(|e| {
+            EngineError::message(zipbox_i18n::tf("完成 7Z 失败：{}", &[&(e).to_string()[..]]))
+        })?;
     }
     temp.as_file().sync_all().ok();
     if dest.exists() {
@@ -1063,13 +1175,19 @@ fn replace_7z_entry(
         encoder_options::{AesEncoderOptions, Lzma2Options},
     };
     if archive.is_split {
-        return Err(EngineError::message("此压缩包不支持原位编辑"));
+        return Err(EngineError::message(zipbox_i18n::tr(
+            "此压缩包不支持原位编辑",
+        )));
     }
     let password = password.filter(|value| !value.is_empty());
     if archive.encrypted && password.is_none() {
         return Err(EngineError::PasswordRequired);
     }
-    let changed = || EngineError::message("压缩包中的原文件已变更，请重新打开压缩包后再编辑");
+    let changed = || {
+        EngineError::message(zipbox_i18n::tr(
+            "压缩包中的原文件已变更，请重新打开压缩包后再编辑",
+        ))
+    };
     if archive
         .entries
         .iter()
@@ -1077,12 +1195,14 @@ fn replace_7z_entry(
         .count()
         != 1
     {
-        return Err(EngineError::message("压缩包包含重名条目，无法安全编辑"));
+        return Err(EngineError::message(zipbox_i18n::tr(
+            "压缩包包含重名条目，无法安全编辑",
+        )));
     }
     let dest = archive.physical_path.canonicalize()?;
     let original = std::fs::metadata(&dest)?;
     if original.permissions().readonly() {
-        return Err(EngineError::message("压缩包文件为只读"));
+        return Err(EngineError::message(zipbox_i18n::tr("压缩包文件为只读")));
     }
     let (current, truncated) =
         super::extract::read_entry_bytes(archive, entry, expected.len() + 1, password)?;
@@ -1096,8 +1216,12 @@ fn replace_7z_entry(
     let entries_total = archive.file_count().max(1);
     {
         let mut tracker = Tracker::new(&mut progress, original.len(), entries_total);
-        let mut writer = ArchiveWriter::new(temp.as_file_mut())
-            .map_err(|e| EngineError::message(format!("初始化 7Z 失败：{e}")))?;
+        let mut writer = ArchiveWriter::new(temp.as_file_mut()).map_err(|e| {
+            EngineError::message(zipbox_i18n::tf(
+                "初始化 7Z 失败：{}",
+                &[&(e).to_string()[..]],
+            ))
+        })?;
         let mut methods: Vec<EncoderConfiguration> = Vec::new();
         if let Some(password) = password {
             methods.push(AesEncoderOptions::new(Password::from(password)).into());
@@ -1137,7 +1261,10 @@ fn replace_7z_entry(
                     if cancel.load(Ordering::Relaxed) {
                         write_error = Some(EngineError::Cancelled);
                     } else {
-                        write_error = Some(EngineError::message(format!("写入 7Z 失败：{error}")));
+                        write_error = Some(EngineError::message(zipbox_i18n::tf(
+                            "写入 7Z 失败：{}",
+                            &[&(error).to_string()[..]],
+                        )));
                     }
                     return Ok(false);
                 }
@@ -1154,7 +1281,10 @@ fn replace_7z_entry(
                 if cancel.load(Ordering::Relaxed) {
                     write_error = Some(EngineError::Cancelled);
                 } else {
-                    write_error = Some(EngineError::message(format!("写入 7Z 失败：{error}")));
+                    write_error = Some(EngineError::message(zipbox_i18n::tf(
+                        "写入 7Z 失败：{}",
+                        &[&(error).to_string()[..]],
+                    )));
                 }
                 return Ok(false);
             }
@@ -1170,15 +1300,17 @@ fn replace_7z_entry(
         if !found {
             return Err(changed());
         }
-        writer
-            .finish()
-            .map_err(|e| EngineError::message(format!("完成 7Z 失败：{e}")))?;
+        writer.finish().map_err(|e| {
+            EngineError::message(zipbox_i18n::tf("完成 7Z 失败：{}", &[&(e).to_string()[..]]))
+        })?;
     }
     temp.as_file().sync_all()?;
     let mut opened = super::read::open_archive(temp.path(), password, progress)?;
     let mut matching = opened.entries.iter().filter(|e| e.path == entry.path);
     if matching.next().is_none() || matching.next().is_some() {
-        return Err(EngineError::message("无法唯一确认文件在压缩包中的位置"));
+        return Err(EngineError::message(zipbox_i18n::tr(
+            "无法唯一确认文件在压缩包中的位置",
+        )));
     }
     opened.physical_path = archive.physical_path.clone();
     opened.display_path = archive.display_path.clone();

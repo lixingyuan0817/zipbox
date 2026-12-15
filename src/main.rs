@@ -60,7 +60,10 @@ fn main() {
                 .chain(paths.into_iter().map(PathBuf::into_os_string))
                 .collect::<Vec<_>>(),
             Some(Err(error)) => {
-                eprintln!("无法接收资源管理器的选中项：{error}");
+                eprintln!(
+                    "{}",
+                    zipbox_i18n::tf("无法接收资源管理器的选中项：{}", &[&error.to_string()])
+                );
                 return;
             }
             None => arguments.collect(),
@@ -91,7 +94,10 @@ fn main() {
     if let Some(action) = action
         && initial_paths.is_empty()
     {
-        eprintln!("{}：没有有效的选中项。", action.label());
+        eprintln!(
+            "{}",
+            zipbox_i18n::tf("{}：没有有效的选中项。", &[action.label()])
+        );
         return;
     }
     let request = desktop::LaunchRequest::new(background, action, &initial_paths);
@@ -99,7 +105,10 @@ fn main() {
         Ok(Some(instance)) => instance,
         Ok(None) => return,
         Err(error) => {
-            eprintln!("无法启动 ZipBox：{error}");
+            eprintln!(
+                "{}",
+                zipbox_i18n::tf("无法启动 ZipBox：{}", &[&error.to_string()])
+            );
             return;
         }
     };
@@ -223,7 +232,7 @@ pub(crate) fn open_compression_window(
         ..TitleBar::window_options()
     };
     gpui_kit::open_window(options, cx, move |window, cx| {
-        window.set_window_title("添加到压缩包");
+        window.set_window_title(zipbox_i18n::tr("添加到压缩包"));
         let view = cx
             .new(|cx| ZipBoxApp::new_compression_window(paths, quick_format.is_none(), window, cx));
         if let Some(format) = quick_format {
@@ -355,7 +364,7 @@ fn open_island_window(
     let task = cx.open_window(options, move |window, cx| {
         if !feeding {
             platform::initialize_window(window);
-            window.set_window_title("暂存区");
+            window.set_window_title(zipbox_i18n::tr("暂存区"));
             window.on_window_should_close(cx, |_, cx| {
                 staging::request_close(cx);
                 false

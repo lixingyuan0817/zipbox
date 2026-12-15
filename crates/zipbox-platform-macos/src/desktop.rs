@@ -93,7 +93,7 @@ pub fn start_tray(
     staging_enabled: bool,
     callback: Box<dyn Fn(TrayAction) + Send + Sync>,
 ) -> Result<TrayHandle, String> {
-    let mtm = MainThreadMarker::new().ok_or("菜单栏图标必须在主线程启动。")?;
+    let mtm = MainThreadMarker::new().ok_or(zipbox_i18n::tr("菜单栏图标必须在主线程启动。"))?;
     let target: Retained<TrayTarget> = unsafe {
         msg_send![
             super(TrayTarget::alloc(mtm).set_ivars(Arc::from(callback))),
@@ -117,17 +117,17 @@ pub fn start_tray(
         menu.addItem(&item);
         item
     };
-    add_item("打开暂存区", 1);
-    add_item("打开 ZipBox 设置", 2);
-    let staging_item = add_item("启用拖拽监听", 3);
+    add_item(zipbox_i18n::tr("打开暂存区"), 1);
+    add_item(zipbox_i18n::tr("打开 ZipBox 设置"), 2);
+    let staging_item = add_item(zipbox_i18n::tr("启用拖拽监听"), 3);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add_item("完全退出 ZipBox", 4);
+    add_item(zipbox_i18n::tr("完全退出 ZipBox"), 4);
 
     let status_bar = NSStatusBar::systemStatusBar();
     let item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
     let Some(button) = item.button(mtm) else {
         status_bar.removeStatusItem(&item);
-        return Err("无法创建 ZipBox 菜单栏图标。".to_string());
+        return Err(zipbox_i18n::tr("无法创建 ZipBox 菜单栏图标。").to_string());
     };
     let title = NSString::from_str("ZipBox");
     if let Some(image) = tray_icon() {
@@ -156,13 +156,14 @@ pub fn start_tray(
 // SMAppService is only available on macOS 13 and later. Resolve its public
 // Objective-C class dynamically because ZipBox also runs on macOS 12.
 fn main_app_service() -> Result<Retained<AnyObject>, String> {
-    let path = crate::bundle_path().map_err(|_| "请运行已打包的 ZipBox.app 后设置登录时启动。")?;
+    let path = crate::bundle_path()
+        .map_err(|_| zipbox_i18n::tr("请运行已打包的 ZipBox.app 后设置登录时启动。"))?;
     let bundle = NSBundle::mainBundle();
     if bundle.bundleIdentifier().is_none()
         || crate::canonical(PathBuf::from(bundle.bundlePath().to_string()))
             != crate::canonical(path)
     {
-        return Err("请运行已打包的 ZipBox.app 后设置登录时启动。".to_string());
+        return Err(zipbox_i18n::tr("请运行已打包的 ZipBox.app 后设置登录时启动。").to_string());
     }
     let class = AnyClass::get(c"SMAppService").or_else(|| {
         let framework = NSBundle::bundleWithPath(&NSString::from_str(
@@ -171,10 +172,10 @@ fn main_app_service() -> Result<Retained<AnyObject>, String> {
         framework.classNamed(&NSString::from_str("SMAppService"))
     });
     let Some(class) = class else {
-        return Err("登录时启动需要 macOS 13 或更高版本。".to_string());
+        return Err(zipbox_i18n::tr("登录时启动需要 macOS 13 或更高版本。").to_string());
     };
     let service: Option<Retained<AnyObject>> = unsafe { msg_send![class, mainAppService] };
-    service.ok_or_else(|| "无法获取 ZipBox 登录项。".to_string())
+    service.ok_or_else(|| zipbox_i18n::tr("无法获取 ZipBox 登录项。").to_string())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -191,8 +192,11 @@ fn login_item_status(service: &AnyObject) -> Result<LoginItemStatus, String> {
         0 => Ok(LoginItemStatus::NotRegistered),
         1 => Ok(LoginItemStatus::Enabled),
         2 => Ok(LoginItemStatus::RequiresApproval),
-        3 => Err("系统未找到 ZipBox 登录项。".to_string()),
-        _ => Err(format!("无法读取 ZipBox 登录项状态（{status}）。")),
+        3 => Err(zipbox_i18n::tr("系统未找到 ZipBox 登录项。").to_string()),
+        _ => Err(zipbox_i18n::tf(
+            "无法读取 ZipBox 登录项状态（{}）。",
+            &[&(status).to_string()[..]],
+        )),
     }
 }
 
@@ -213,7 +217,7 @@ pub fn autostart_pending_approval() -> bool {
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
     let service = main_app_service()?;
     let approval_required =
-        || "请在系统设置的「登录项与扩展」中允许 ZipBox 登录时启动。".to_string();
+        || zipbox_i18n::tr("请在系统设置的「登录项与扩展」中允许 ZipBox 登录时启动。").to_string();
     match (enabled, login_item_status(&service)?) {
         (true, LoginItemStatus::Enabled) | (false, LoginItemStatus::NotRegistered) => return Ok(()),
         (true, LoginItemStatus::RequiresApproval) => return Err(approval_required()),
@@ -235,7 +239,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         (true, LoginItemStatus::RequiresApproval) => Err(approval_required()),
         _ => {
             result.map_err(|error| error.localizedDescription().to_string())?;
-            Err("系统尚未完成登录项状态的更新。".to_string())
+            Err(zipbox_i18n::tr("系统尚未完成登录项状态的更新。").to_string())
         }
     }
 }
@@ -325,10 +329,10 @@ fn runtime_directory() -> io::Result<PathBuf> {
     let path = buffer
         .get(..length)
         .and_then(|bytes| CStr::from_bytes_with_nul(bytes).ok())
-        .ok_or_else(|| io::Error::other("无法读取用户临时目录"))?;
+        .ok_or_else(|| io::Error::other(zipbox_i18n::tr("无法读取用户临时目录")))?;
     let path = Path::new(OsStr::from_bytes(path.to_bytes()));
     if !path.is_absolute() {
-        return Err(io::Error::other("用户临时目录无效"));
+        return Err(io::Error::other(zipbox_i18n::tr("用户临时目录无效")));
     }
     Ok(path.join("com.zipbox.app"))
 }
@@ -344,13 +348,13 @@ fn open_private_directory(path: &Path) -> io::Result<File> {
     if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "ZipBox 临时目录不安全",
+            zipbox_i18n::tr("ZipBox 临时目录不安全"),
         ));
     }
     let directory = File::open(path)?;
     let opened = directory.metadata()?;
     if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
-        return Err(io::Error::other("ZipBox 临时目录已更改"));
+        return Err(io::Error::other(zipbox_i18n::tr("ZipBox 临时目录已更改")));
     }
     Ok(directory)
 }
@@ -401,12 +405,13 @@ pub fn claim_instance(
     callback: Box<dyn Fn(Vec<u8>) + Send + Sync>,
 ) -> Result<InstanceClaim<InstanceGuard>, String> {
     if request.len() > INSTANCE_MAX_REQUEST {
-        return Err("ZipBox 启动请求过大。".to_string());
+        return Err(zipbox_i18n::tr("ZipBox 启动请求过大。").to_string());
     }
-    let directory =
-        runtime_directory().map_err(|error| format!("无法准备 ZipBox 单实例：{error}"))?;
+    let directory = runtime_directory().map_err(|error| {
+        zipbox_i18n::tf("无法准备 ZipBox 单实例：{}", &[&(error).to_string()[..]])
+    })?;
     claim_at(&directory, request, callback)
-        .map_err(|error| format!("ZipBox 单实例通信失败：{error}"))
+        .map_err(|error| zipbox_i18n::tf("ZipBox 单实例通信失败：{}", &[&(error).to_string()[..]]))
 }
 
 fn claim_at(
@@ -415,7 +420,10 @@ fn claim_at(
     callback: Box<dyn Fn(Vec<u8>) + Send + Sync>,
 ) -> io::Result<InstanceClaim<InstanceGuard>> {
     if request.len() > INSTANCE_MAX_REQUEST {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "请求过大"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            zipbox_i18n::tr("请求过大"),
+        ));
     }
     let directory = open_private_directory(path)?;
     let socket_path = path.join("instance.sock");
@@ -442,7 +450,7 @@ fn claim_at(
                 let mut ack = [0];
                 stream.read_exact(&mut ack)?;
                 if ack[0] != ACCEPTED {
-                    return Err(io::Error::other("启动请求未被接受"));
+                    return Err(io::Error::other(zipbox_i18n::tr("启动请求未被接受")));
                 }
                 return Ok(InstanceClaim::Forwarded);
             }
@@ -455,7 +463,7 @@ fn claim_at(
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "等待 ZipBox 启动超时",
+                        zipbox_i18n::tr("等待 ZipBox 启动超时"),
                     ));
                 }
                 thread::sleep(CONNECT_RETRY_INTERVAL);
@@ -480,7 +488,7 @@ fn start_listener(
         Ok(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "ZipBox 通信路径已被占用",
+                zipbox_i18n::tr("ZipBox 通信路径已被占用"),
             ));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -561,7 +569,10 @@ fn read_request(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
     read_until(stream, &mut header, deadline)?;
     let length = u32::from_be_bytes(header) as usize;
     if length > INSTANCE_MAX_REQUEST {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "请求过大"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            zipbox_i18n::tr("请求过大"),
+        ));
     }
     let mut request = vec![0; length];
     read_until(stream, &mut request, deadline)?;
@@ -574,10 +585,17 @@ fn read_until(stream: &mut UnixStream, mut buffer: &mut [u8], deadline: Instant)
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "请求读取超时"))?;
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::TimedOut, zipbox_i18n::tr("请求读取超时"))
+            })?;
         stream.set_read_timeout(Some(remaining))?;
         match stream.read(buffer) {
-            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "请求不完整")),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    zipbox_i18n::tr("请求不完整"),
+                ));
+            }
             Ok(length) => buffer = &mut buffer[length..],
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),

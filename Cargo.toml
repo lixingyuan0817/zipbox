@@ -9,6 +9,7 @@ license = "MIT"
 [workspace]
 members = [
     "crates/zipbox-engine",
+    "crates/zipbox-i18n",
     "crates/zipbox-platform",
     "crates/zipbox-platform-macos",
     "crates/zipbox-platform-windows",
@@ -18,6 +19,7 @@ resolver = "3"
 [dependencies]
 gpui-kit = "0.13.0"
 zipbox-engine = { path = "crates/zipbox-engine" }
+zipbox-i18n = { path = "crates/zipbox-i18n" }
 zipbox-platform = { path = "crates/zipbox-platform" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

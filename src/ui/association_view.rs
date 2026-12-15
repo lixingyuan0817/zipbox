@@ -1,5 +1,5 @@
 use super::*;
-use crate::platform::{AssociationState, DEFAULT_APPS_HINT, SUPPORTS_FILE_ASSOCIATIONS};
+use crate::platform::{AssociationState, SUPPORTS_FILE_ASSOCIATIONS, default_apps_hint};
 
 impl ZipBoxApp {
     pub(super) fn render_associations_content(
@@ -36,9 +36,9 @@ impl ZipBoxApp {
                             }),
                         )
                         .child(div().font_medium().child(if registered {
-                            "文件格式已登记"
+                            zipbox_i18n::tr("文件格式已登记")
                         } else {
-                            "文件格式尚未登记"
+                            zipbox_i18n::tr("文件格式尚未登记")
                         })),
                 )
                 .when(SUPPORTS_FILE_ASSOCIATIONS, |this| {
@@ -46,14 +46,18 @@ impl ZipBoxApp {
                         kit_button("association-register")
                             .ghost()
                             .small()
-                            .label(if registered { "刷新" } else { "登记格式" })
+                            .label(if registered {
+                                zipbox_i18n::tr("刷新")
+                            } else {
+                                zipbox_i18n::tr("登记格式")
+                            })
                             .disabled(pending)
                             .on_click(cx.listener(|this, _, _, cx| this.repair_associations(cx))),
                     )
                 }),
         );
         let registration =
-            registration.when_some(DEFAULT_APPS_HINT.filter(|_| registered), |this, hint| {
+            registration.when_some(default_apps_hint().filter(|_| registered), |this, hint| {
                 this.child(
                     div()
                         .text_size(px(TEXT_CAPTION))
@@ -65,7 +69,7 @@ impl ZipBoxApp {
                         kit_button("association-system-settings")
                             .primary()
                             .small()
-                            .label("打开系统默认应用")
+                            .label(zipbox_i18n::tr("打开系统默认应用"))
                             .on_click(cx.listener(|this, _, _, cx| this.open_default_apps(cx))),
                     ),
                 )
@@ -95,15 +99,15 @@ impl ZipBoxApp {
                     .gap(px(8.0))
                     .text_size(px(TEXT_CAPTION))
                     .text_color(palette.secondary)
-                    .child(div().w(px(72.0)).child("后缀"))
-                    .child(div().flex_1().child("当前默认应用")),
+                    .child(div().w(px(72.0)).child(zipbox_i18n::tr("后缀")))
+                    .child(div().flex_1().child(zipbox_i18n::tr("当前默认应用"))),
             )
             .children(state.formats.iter().map(|format| {
                 let extension = format.extension;
                 let application = format
                     .application
                     .clone()
-                    .unwrap_or_else(|| "未设置".to_string());
+                    .unwrap_or_else(|| zipbox_i18n::tr("未设置").to_string());
                 let row = h_flex()
                     .h(px(36.0))
                     .items_center()
@@ -152,7 +156,7 @@ impl ZipBoxApp {
                                             .size(px(12.0))
                                             .text_color(palette.success),
                                     )
-                                    .child("已设为默认")
+                                    .child(zipbox_i18n::tr("已设为默认"))
                             })
                             .when(!format.is_default, |this| {
                                 this.child(
@@ -163,14 +167,20 @@ impl ZipBoxApp {
                                     .small()
                                     .h(px(28.0))
                                     .label(if setting {
-                                        "等待系统确认…"
+                                        zipbox_i18n::tr("等待系统确认…")
                                     } else {
-                                        "设为默认"
+                                        zipbox_i18n::tr("设为默认")
                                     })
                                     .accessibility_label(if setting {
-                                        format!("等待系统确认 .{extension} 的默认应用")
+                                        zipbox_i18n::tf(
+                                            "等待系统确认 .{} 的默认应用",
+                                            &[&(extension).to_string()[..]],
+                                        )
                                     } else {
-                                        format!("将 ZipBox 设为 .{extension} 的默认应用")
+                                        zipbox_i18n::tf(
+                                            "将 ZipBox 设为 .{} 的默认应用",
+                                            &[&(extension).to_string()[..]],
+                                        )
                                     })
                                     .disabled(pending)
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -184,8 +194,16 @@ impl ZipBoxApp {
         v_flex()
             .gap(px(20.0))
             .pt(px(4.0))
-            .child(settings_section("默认打开方式", registration, palette))
-            .child(settings_section("支持的压缩格式", formats, palette))
+            .child(settings_section(
+                zipbox_i18n::tr("默认打开方式"),
+                registration,
+                palette,
+            ))
+            .child(settings_section(
+                zipbox_i18n::tr("支持的压缩格式"),
+                formats,
+                palette,
+            ))
             .into_any_element()
     }
 }

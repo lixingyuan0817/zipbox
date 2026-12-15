@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tempfile::TempDir;
-use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArchiveFormat {
@@ -278,25 +277,47 @@ impl ProgressUpdate {
 
 pub type ProgressCallback<'a> = &'a mut dyn FnMut(ProgressUpdate);
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum EngineError {
-    #[error("需要密码")]
     PasswordRequired,
-    #[error("密码错误")]
     WrongPassword,
-    #[error("操作已取消")]
     Cancelled,
-    #[error("不支持的压缩格式")]
     UnsupportedFormat,
-    #[error("{0}")]
     Message(String),
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
 }
 
 impl EngineError {
     pub fn message(msg: impl Into<String>) -> Self {
         Self::Message(msg.into())
+    }
+}
+
+impl From<std::io::Error> for EngineError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PasswordRequired => f.write_str(zipbox_i18n::tr("需要密码")),
+            Self::WrongPassword => f.write_str(zipbox_i18n::tr("密码错误")),
+            Self::Cancelled => f.write_str(zipbox_i18n::tr("操作已取消")),
+            Self::UnsupportedFormat => f.write_str(zipbox_i18n::tr("不支持的压缩格式")),
+            Self::Message(message) => f.write_str(message),
+            Self::Io(error) => std::fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
     }
 }
 

@@ -74,7 +74,7 @@ pub(super) fn window_controls(
     let minimize = control(
         0,
         "window-minimize",
-        "最小化窗口",
+        zipbox_i18n::tr("最小化窗口"),
         Icon::new(AppIcon::Minus),
     )
     .on_click(cx.listener(|this, _, window, cx| {
@@ -82,9 +82,9 @@ pub(super) fn window_controls(
         window.minimize_window();
     }));
     let (zoom_label, zoom_icon) = if window.is_maximized() {
-        ("还原窗口", AppIcon::Minimize2)
+        (zipbox_i18n::tr("还原窗口"), AppIcon::Minimize2)
     } else {
-        ("最大化窗口", AppIcon::Maximize2)
+        (zipbox_i18n::tr("最大化窗口"), AppIcon::Maximize2)
     };
     let maximize = control(1, "window-maximize", zoom_label, Icon::new(zoom_icon)).on_click(
         cx.listener(|this, _, window, cx| {
@@ -95,10 +95,10 @@ pub(super) fn window_controls(
     let close = control(
         2,
         "window-close",
-        "关闭窗口",
+        zipbox_i18n::tr("关闭窗口"),
         Icon::default().data(POWER_ICON_SVG),
     )
-    .tooltip("关闭窗口。方向键可切换窗口控件")
+    .tooltip(zipbox_i18n::tr("关闭窗口。方向键可切换窗口控件"))
     .custom(
         ButtonCustomVariant::new(cx)
             .color(palette.danger)
@@ -113,7 +113,7 @@ pub(super) fn window_controls(
     h_flex()
         .id("window-controls")
         .role(Role::Toolbar)
-        .aria_label("窗口控制，使用左右方向键切换")
+        .aria_label(zipbox_i18n::tr("窗口控制，使用左右方向键切换"))
         .relative()
         .h_full()
         .flex_shrink_0()
@@ -327,7 +327,10 @@ pub(super) fn form_input(
         .bg(palette.background)
         .text_size(px(TEXT_BODY))
         .aria_label(match error {
-            Some(message) => format!("{label}，错误：{message}"),
+            Some(message) => zipbox_i18n::tf(
+                "{}，错误：{}",
+                &[&(label).to_string()[..], &(message).to_string()[..]],
+            ),
             None => label.to_owned(),
         })
         .when(error.is_some(), |this| {
@@ -585,7 +588,8 @@ pub(super) fn modal_shell(
                                 .child(title.to_string()),
                         )
                         .child(
-                            icon_button("modal-close", AppIcon::X, "关闭对话框").on_click(on_close),
+                            icon_button("modal-close", AppIcon::X, zipbox_i18n::tr("关闭对话框"))
+                                .on_click(on_close),
                         ),
                 )
                 .when_some(subtitle, |this, subtitle| {

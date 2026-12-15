@@ -665,7 +665,10 @@ fn sync_island_window(cx: &mut App, at_cursor: bool) {
                     }
                 }
                 Err(error) => {
-                    eprintln!("无法打开暂存区窗口：{error}");
+                    eprintln!(
+                        "{}",
+                        zipbox_i18n::tf("无法打开暂存区窗口：{}", &[&error.to_string()])
+                    );
                     if let Some(source) = morph_source {
                         cx.global_mut::<IslandWindowState>().current = None;
                         remove_island_window(source, cx);
@@ -811,7 +814,10 @@ impl StagingStore {
                 Err(error) => {
                     self.result = Some(StagingResult {
                         success: false,
-                        message: format!("无法创建暂存目录：{error}"),
+                        message: zipbox_i18n::tf(
+                            "无法创建暂存目录：{}",
+                            &[&(error).to_string()[..]],
+                        ),
                         path: None,
                     });
                     return;
@@ -876,7 +882,10 @@ impl StagingStore {
                 let item = self.items.remove(index);
                 self.result = Some(StagingResult {
                     success: false,
-                    message: format!("无法暂存 {}：{error}", item.name),
+                    message: zipbox_i18n::tf(
+                        "无法暂存 {}：{}",
+                        &[&(item.name).to_string()[..], &(error).to_string()[..]],
+                    ),
                     path: None,
                 });
             }
@@ -936,7 +945,7 @@ impl StagingStore {
         if self.job.is_some() {
             self.result = Some(StagingResult {
                 success: false,
-                message: "请等待当前任务完成".to_string(),
+                message: zipbox_i18n::tr("请等待当前任务完成").to_string(),
                 path: None,
             });
             cx.notify();
@@ -950,7 +959,7 @@ impl StagingStore {
         if paths.is_empty() {
             self.result = Some(StagingResult {
                 success: false,
-                message: "暂存区已满，请先清理".to_string(),
+                message: zipbox_i18n::tr("暂存区已满，请先清理").to_string(),
                 path: None,
             });
             cx.notify();
@@ -963,7 +972,7 @@ impl StagingStore {
                 self.prepare_panel();
                 self.result = Some(StagingResult {
                     success: false,
-                    message: format!("无法创建暂存目录：{error}"),
+                    message: zipbox_i18n::tf("无法创建暂存目录：{}", &[&(error).to_string()[..]]),
                     path: None,
                 });
                 cx.notify();
@@ -974,11 +983,11 @@ impl StagingStore {
         let dest = temp.path().join(format!("archive-{}", self.next_id));
         let archive = session.archive;
         let password = session.password;
-        let title = format!("正在解压 {} 项", paths.len());
+        let title = zipbox_i18n::tf("正在解压 {} 项", &[&(paths.len()).to_string()[..]]);
         self.prepare_panel();
         self.result = None;
         let progress = Arc::new(Mutex::new(ProgressUpdate {
-            current: "准备解压…".to_string(),
+            current: zipbox_i18n::tr("准备解压…").to_string(),
             ..Default::default()
         }));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1013,7 +1022,7 @@ impl StagingStore {
                     &cancel,
                 )
             }))
-            .unwrap_or_else(|_| Err(EngineError::message("解压意外中止")));
+            .unwrap_or_else(|_| Err(EngineError::message(zipbox_i18n::tr("解压意外中止"))));
             let _ = sender.send(result);
         });
 
@@ -1072,7 +1081,7 @@ impl StagingStore {
                 if added == 0 {
                     self.result = Some(StagingResult {
                         success: false,
-                        message: "没有可加入暂存区的文件".to_string(),
+                        message: zipbox_i18n::tr("没有可加入暂存区的文件").to_string(),
                         path: None,
                     });
                 }
@@ -1080,14 +1089,14 @@ impl StagingStore {
             Err(EngineError::Cancelled) => {
                 self.result = Some(StagingResult {
                     success: false,
-                    message: "解压已取消".to_string(),
+                    message: zipbox_i18n::tr("解压已取消").to_string(),
                     path: None,
                 });
             }
             Err(error) => {
                 self.result = Some(StagingResult {
                     success: false,
-                    message: format!("解压失败：{error}"),
+                    message: zipbox_i18n::tf("解压失败：{}", &[&(error).to_string()[..]]),
                     path: None,
                 });
             }
@@ -1116,7 +1125,7 @@ impl StagingStore {
         if sources.is_empty() {
             self.result = Some(StagingResult {
                 success: false,
-                message: "暂存区没有可用文件".to_string(),
+                message: zipbox_i18n::tr("暂存区没有可用文件").to_string(),
                 path: None,
             });
             cx.notify();
@@ -1154,11 +1163,11 @@ impl StagingStore {
             include_hidden: settings.compression_include_hidden,
             exclude_junk: settings.compression_exclude_junk,
         };
-        let title = format!("正在压缩为 {}", format.label());
+        let title = zipbox_i18n::tf("正在压缩为 {}", &[&(format.label()).to_string()[..]]);
         self.result = None;
         self.more_menu = false;
         let progress = Arc::new(Mutex::new(ProgressUpdate {
-            current: "准备压缩…".to_string(),
+            current: zipbox_i18n::tr("准备压缩…").to_string(),
             ..Default::default()
         }));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1182,7 +1191,7 @@ impl StagingStore {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 engine::create_staged_archive(&options, &mut update, &cancel)
             }))
-            .unwrap_or_else(|_| Err(EngineError::message("压缩意外中止")));
+            .unwrap_or_else(|_| Err(EngineError::message(zipbox_i18n::tr("压缩意外中止"))));
             let _ = sender.send(result);
         });
 
@@ -1227,9 +1236,13 @@ impl StagingStore {
         self.job = None;
         match result {
             Ok(created) => {
-                let mut message = format!("已创建 {}", created.path.display());
+                let mut message =
+                    zipbox_i18n::tf("已创建 {}", &[&(created.path.display()).to_string()[..]]);
                 if missing > 0 {
-                    message.push_str(&format!("（跳过 {missing} 个失效项）"));
+                    message.push_str(&zipbox_i18n::tf(
+                        "（跳过 {} 个失效项）",
+                        &[&(missing).to_string()[..]],
+                    ));
                 }
                 self.result = Some(StagingResult {
                     success: true,
@@ -1244,14 +1257,14 @@ impl StagingStore {
             Err(EngineError::Cancelled) => {
                 self.result = Some(StagingResult {
                     success: false,
-                    message: "压缩已取消".to_string(),
+                    message: zipbox_i18n::tr("压缩已取消").to_string(),
                     path: None,
                 });
             }
             Err(error) => {
                 self.result = Some(StagingResult {
                     success: false,
-                    message: format!("压缩失败：{error}"),
+                    message: zipbox_i18n::tf("压缩失败：{}", &[&(error).to_string()[..]]),
                     path: None,
                 });
             }
@@ -1345,8 +1358,8 @@ impl StagingStore {
                 .path
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "归档".to_string()),
-            _ => "暂存文件".to_string(),
+                .unwrap_or_else(|| zipbox_i18n::tr("归档").to_string()),
+            _ => zipbox_i18n::tr("暂存文件").to_string(),
         }
     }
 

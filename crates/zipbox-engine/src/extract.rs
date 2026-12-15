@@ -193,26 +193,38 @@ fn finish_destination(
     let path = dest_root.join(rel);
     if is_dir {
         if let Err(e) = std::fs::create_dir_all(&path) {
-            warnings.push(format!("无法创建目录 {}：{e}", path.display()));
+            warnings.push(zipbox_i18n::tf(
+                "无法创建目录 {}：{}",
+                &[&(path.display()).to_string()[..], &(e).to_string()[..]],
+            ));
             return None;
         }
         return Some(path);
     }
     if has_symlink_ancestor(dest_root, &path) {
-        warnings.push(format!("已阻止通过符号链接写出：{}", path.display()));
+        warnings.push(zipbox_i18n::tf(
+            "已阻止通过符号链接写出：{}",
+            &[&(path.display()).to_string()[..]],
+        ));
         return None;
     }
     if let Some(parent) = path.parent()
         && let Err(e) = std::fs::create_dir_all(parent)
     {
-        warnings.push(format!("无法创建目录 {}：{e}", parent.display()));
+        warnings.push(zipbox_i18n::tf(
+            "无法创建目录 {}：{}",
+            &[&(parent.display()).to_string()[..], &(e).to_string()[..]],
+        ));
         return None;
     }
     if path.exists() {
         match overwrite {
             OverwriteMode::Overwrite => {}
             OverwriteMode::Skip => {
-                warnings.push(format!("已跳过已存在的文件：{}", path.display()));
+                warnings.push(zipbox_i18n::tf(
+                    "已跳过已存在的文件：{}",
+                    &[&(path.display()).to_string()[..]],
+                ));
                 return None;
             }
             OverwriteMode::Rename => return Some(unique_path(&path)),
@@ -269,7 +281,10 @@ fn write_stream<R: Read + ?Sized>(
             Err(e) => {
                 drop(file);
                 let _ = std::fs::remove_file(dest);
-                return Err(EngineError::message(format!("解压数据读取失败：{e}")));
+                return Err(EngineError::message(zipbox_i18n::tf(
+                    "解压数据读取失败：{}",
+                    &[&(e).to_string()[..]],
+                )));
             }
         };
         if let Err(e) = file.write_all(&buffer[..n]) {
@@ -456,17 +471,19 @@ fn verify_zip(
     cancel: &AtomicBool,
 ) -> EngineResult<ExtractReport> {
     let file = File::open(&archive.physical_path)?;
-    let mut zip = zip::ZipArchive::new(file)
-        .map_err(|e| EngineError::message(format!("无法读取 ZIP：{e}")))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| {
+        EngineError::message(zipbox_i18n::tf("无法读取 ZIP：{}", &[&(e).to_string()[..]]))
+    })?;
     let mut report = ExtractReport::default();
     for entry in &archive.entries {
         if cancel.load(Ordering::Relaxed) {
             return Err(EngineError::Cancelled);
         }
         if entry.is_symlink {
-            report
-                .warnings
-                .push(format!("已跳过符号链接：{}", entry.path));
+            report.warnings.push(zipbox_i18n::tf(
+                "已跳过符号链接：{}",
+                &[&(entry.path).to_string()[..]],
+            ));
             continue;
         }
         if entry.is_dir {
@@ -489,9 +506,9 @@ fn verify_zip(
             Err(_) if cancel.load(Ordering::Relaxed) => return Err(EngineError::Cancelled),
             Err(_) if entry.encrypted => return Err(EngineError::WrongPassword),
             Err(error) => {
-                return Err(EngineError::message(format!(
-                    "校验失败（{}）：{error}",
-                    entry.path
+                return Err(EngineError::message(zipbox_i18n::tf(
+                    "校验失败（{}）：{}",
+                    &[&(entry.path).to_string()[..], &(error).to_string()[..]],
                 )));
             }
         };
@@ -540,7 +557,10 @@ fn verify_7z(
                 if cancel.load(Ordering::Relaxed) {
                     cancelled = true;
                 } else {
-                    read_error = Some(EngineError::message(format!("校验失败（{path}）：{error}")));
+                    read_error = Some(EngineError::message(zipbox_i18n::tf(
+                        "校验失败（{}）：{}",
+                        &[&(path).to_string()[..], &(error).to_string()[..]],
+                    )));
                 }
                 return Ok(false);
             }
@@ -612,24 +632,34 @@ fn verify_tar(
     let mut tar = tar::Archive::new(stream);
     let mut report = ExtractReport::default();
     {
-        let entries = tar
-            .entries()
-            .map_err(|e| EngineError::message(format!("无法读取 TAR：{e}")))?;
+        let entries = tar.entries().map_err(|e| {
+            EngineError::message(zipbox_i18n::tf("无法读取 TAR：{}", &[&(e).to_string()[..]]))
+        })?;
         for entry in entries {
             if cancel.load(Ordering::Relaxed) {
                 return Err(EngineError::Cancelled);
             }
-            let mut entry =
-                entry.map_err(|e| EngineError::message(format!("TAR 条目读取失败：{e}")))?;
+            let mut entry = entry.map_err(|e| {
+                EngineError::message(zipbox_i18n::tf(
+                    "TAR 条目读取失败：{}",
+                    &[&(e).to_string()[..]],
+                ))
+            })?;
             let raw_path = entry.path_bytes().to_vec();
             let name = String::from_utf8_lossy(&raw_path).to_string();
             let Some(entry_path) = normalize_entry_path(&name) else {
-                report.warnings.push(format!("已跳过不安全的路径：{name}"));
+                report.warnings.push(zipbox_i18n::tf(
+                    "已跳过不安全的路径：{}",
+                    &[&(name).to_string()[..]],
+                ));
                 continue;
             };
             let kind = entry.header().entry_type();
             if kind.is_symlink() || kind.is_hard_link() {
-                report.warnings.push(format!("已跳过链接：{entry_path}"));
+                report.warnings.push(zipbox_i18n::tf(
+                    "已跳过链接：{}",
+                    &[&(entry_path).to_string()[..]],
+                ));
                 continue;
             }
             if kind.is_dir() {
@@ -646,8 +676,9 @@ fn verify_tar(
                     return Err(EngineError::Cancelled);
                 }
                 Err(error) => {
-                    return Err(EngineError::message(format!(
-                        "校验失败（{entry_path}）：{error}"
+                    return Err(EngineError::message(zipbox_i18n::tf(
+                        "校验失败（{}）：{}",
+                        &[&(entry_path).to_string()[..], &(error).to_string()[..]],
                     )));
                 }
             };
@@ -667,8 +698,9 @@ fn verify_tar(
             Ok(0) => break,
             Ok(_) => {}
             Err(error) => {
-                return Err(EngineError::message(format!(
-                    "校验失败（TAR 尾部）：{error}"
+                return Err(EngineError::message(zipbox_i18n::tf(
+                    "校验失败（TAR 尾部）：{}",
+                    &[&(error).to_string()[..]],
                 )));
             }
         }
@@ -691,10 +723,12 @@ fn verify_single(
         ArchiveFormat::Gzip => Box::new(flate2::read::GzDecoder::new(file)),
         ArchiveFormat::Bzip2 => Box::new(bzip2::read::BzDecoder::new(file)),
         ArchiveFormat::Xz => Box::new(xz2::read::XzDecoder::new(file)),
-        ArchiveFormat::Zstd => Box::new(
-            zstd::stream::read::Decoder::new(file)
-                .map_err(|e| EngineError::message(format!("ZSTD 初始化失败：{e}")))?,
-        ),
+        ArchiveFormat::Zstd => Box::new(zstd::stream::read::Decoder::new(file).map_err(|e| {
+            EngineError::message(zipbox_i18n::tf(
+                "ZSTD 初始化失败：{}",
+                &[&(e).to_string()[..]],
+            ))
+        })?),
         _ => return Err(EngineError::UnsupportedFormat),
     };
     tracker.start_file(&entry.path);
@@ -702,9 +736,9 @@ fn verify_single(
         Ok(written) => written,
         Err(_) if cancel.load(Ordering::Relaxed) => return Err(EngineError::Cancelled),
         Err(error) => {
-            return Err(EngineError::message(format!(
-                "校验失败（{}）：{error}",
-                entry.path
+            return Err(EngineError::message(zipbox_i18n::tf(
+                "校验失败（{}）：{}",
+                &[&(entry.path).to_string()[..], &(error).to_string()[..]],
             )));
         }
     };
@@ -747,8 +781,9 @@ fn verify_cab(
     cancel: &AtomicBool,
 ) -> EngineResult<ExtractReport> {
     let file = File::open(&archive.physical_path)?;
-    let mut cabinet =
-        cab::Cabinet::new(file).map_err(|e| EngineError::message(format!("无法读取 CAB：{e}")))?;
+    let mut cabinet = cab::Cabinet::new(file).map_err(|e| {
+        EngineError::message(zipbox_i18n::tf("无法读取 CAB：{}", &[&(e).to_string()[..]]))
+    })?;
     let mut files: Vec<(String, String)> = Vec::new();
     for folder in cabinet.folder_entries() {
         for entry in folder.file_entries() {
@@ -764,14 +799,17 @@ fn verify_cab(
             return Err(EngineError::Cancelled);
         }
         tracker.start_file(&path);
-        let mut reader = cabinet
-            .read_file(&raw)
-            .map_err(|e| EngineError::message(format!("CAB 解压失败：{e}")))?;
+        let mut reader = cabinet.read_file(&raw).map_err(|e| {
+            EngineError::message(zipbox_i18n::tf("CAB 解压失败：{}", &[&(e).to_string()[..]]))
+        })?;
         let written = match drain_verified(&mut reader, tracker, cancel) {
             Ok(written) => written,
             Err(_) if cancel.load(Ordering::Relaxed) => return Err(EngineError::Cancelled),
             Err(error) => {
-                return Err(EngineError::message(format!("校验失败（{path}）：{error}")));
+                return Err(EngineError::message(zipbox_i18n::tf(
+                    "校验失败（{}）：{}",
+                    &[&(path).to_string()[..], &(error).to_string()[..]],
+                )));
             }
         };
         tracker.finish_file();
@@ -787,11 +825,18 @@ fn verify_xar(
     cancel: &AtomicBool,
 ) -> EngineResult<ExtractReport> {
     let file = File::open(&archive.physical_path)?;
-    let mut reader = apple_xar::reader::XarReader::new(file)
-        .map_err(|e| EngineError::message(format!("无法读取 XAR/PKG：{e}")))?;
-    let files = reader
-        .files()
-        .map_err(|e| EngineError::message(format!("无法读取 XAR/PKG：{e}")))?;
+    let mut reader = apple_xar::reader::XarReader::new(file).map_err(|e| {
+        EngineError::message(zipbox_i18n::tf(
+            "无法读取 XAR/PKG：{}",
+            &[&(e).to_string()[..]],
+        ))
+    })?;
+    let files = reader.files().map_err(|e| {
+        EngineError::message(zipbox_i18n::tf(
+            "无法读取 XAR/PKG：{}",
+            &[&(e).to_string()[..]],
+        ))
+    })?;
     let mut report = ExtractReport::default();
     for (raw_path, item) in files {
         if cancel.load(Ordering::Relaxed) {
@@ -813,9 +858,10 @@ fn verify_xar(
             apple_xar::table_of_contents::FileType::Link
                 | apple_xar::table_of_contents::FileType::HardLink
         ) {
-            report
-                .warnings
-                .push(format!("已跳过符号链接：{entry_path}"));
+            report.warnings.push(zipbox_i18n::tf(
+                "已跳过符号链接：{}",
+                &[&(entry_path).to_string()[..]],
+            ));
             continue;
         }
         let size = item
@@ -833,8 +879,9 @@ fn verify_xar(
             if cancel.load(Ordering::Relaxed) {
                 return Err(EngineError::Cancelled);
             }
-            return Err(EngineError::message(format!(
-                "校验失败（{entry_path}）：{error}"
+            return Err(EngineError::message(zipbox_i18n::tf(
+                "校验失败（{}）：{}",
+                &[&(entry_path).to_string()[..], &(error).to_string()[..]],
             )));
         }
         tracker.finish_file();
@@ -854,17 +901,19 @@ fn extract_zip(
     cancel: &AtomicBool,
 ) -> EngineResult<ExtractReport> {
     let file = File::open(&archive.physical_path)?;
-    let mut zip = zip::ZipArchive::new(file)
-        .map_err(|e| EngineError::message(format!("无法读取 ZIP：{e}")))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| {
+        EngineError::message(zipbox_i18n::tf("无法读取 ZIP：{}", &[&(e).to_string()[..]]))
+    })?;
     let mut report = ExtractReport::default();
     for entry in &archive.entries {
         if !selection.matches(&entry.path) {
             continue;
         }
         if entry.is_symlink {
-            report
-                .warnings
-                .push(format!("已跳过符号链接：{}", entry.path));
+            report.warnings.push(zipbox_i18n::tf(
+                "已跳过符号链接：{}",
+                &[&(entry.path).to_string()[..]],
+            ));
             continue;
         }
         if entry.is_dir {
@@ -915,7 +964,10 @@ pub(super) fn map_zip_error(error: zip::result::ZipError, had_password: bool) ->
             EngineError::PasswordRequired
         }
     } else {
-        EngineError::message(format!("ZIP 解压失败：{error}"))
+        EngineError::message(zipbox_i18n::tf(
+            "ZIP 解压失败：{}",
+            &[&(error).to_string()[..]],
+        ))
     }
 }
 
@@ -930,7 +982,10 @@ pub(super) fn map_7z_error(error: sevenz_rust2::Error, had_password: bool) -> En
             }
         }
         sevenz_rust2::Error::Other(msg) if msg == "__zipbox_cancelled__" => EngineError::Cancelled,
-        other => EngineError::message(format!("7Z 解压失败：{other}")),
+        other => EngineError::message(zipbox_i18n::tf(
+            "7Z 解压失败：{}",
+            &[&(other).to_string()[..]],
+        )),
     }
 }
 
@@ -1026,7 +1081,10 @@ fn extract_7z(
                 Err(e) => {
                     drop(file);
                     let _ = std::fs::remove_file(&path);
-                    write_error = Some(EngineError::message(format!("7Z 数据读取失败：{e}")));
+                    write_error = Some(EngineError::message(zipbox_i18n::tf(
+                        "7Z 数据读取失败：{}",
+                        &[&(e).to_string()[..]],
+                    )));
                     return Ok(false);
                 }
             }
@@ -1060,9 +1118,9 @@ fn extract_tar(
     let stream = open_tar_stream(&archive.physical_path, format)?;
     let mut tar = tar::Archive::new(stream);
     let mut report = ExtractReport::default();
-    let entries = tar
-        .entries()
-        .map_err(|e| EngineError::message(format!("无法读取 TAR：{e}")))?;
+    let entries = tar.entries().map_err(|e| {
+        EngineError::message(zipbox_i18n::tf("无法读取 TAR：{}", &[&(e).to_string()[..]]))
+    })?;
     for entry in entries {
         if cancel.load(Ordering::Relaxed) {
             return Err(EngineError::Cancelled);
@@ -1070,14 +1128,20 @@ fn extract_tar(
         let mut entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                report.warnings.push(format!("TAR 条目读取失败：{e}"));
+                report.warnings.push(zipbox_i18n::tf(
+                    "TAR 条目读取失败：{}",
+                    &[&(e).to_string()[..]],
+                ));
                 continue;
             }
         };
         let raw_path = entry.path_bytes().to_vec();
         let name = String::from_utf8_lossy(&raw_path).to_string();
         let Some(entry_path) = normalize_entry_path(&name) else {
-            report.warnings.push(format!("已跳过不安全的路径：{name}"));
+            report.warnings.push(zipbox_i18n::tf(
+                "已跳过不安全的路径：{}",
+                &[&(name).to_string()[..]],
+            ));
             continue;
         };
         if !selection.matches(&entry_path) {
@@ -1100,7 +1164,10 @@ fn extract_tar(
                 mode: entry.header().mode().ok(),
             });
         if kind.is_symlink() || kind.is_hard_link() {
-            report.warnings.push(format!("已跳过链接：{entry_path}"));
+            report.warnings.push(zipbox_i18n::tf(
+                "已跳过链接：{}",
+                &[&(entry_path).to_string()[..]],
+            ));
             continue;
         }
         if kind.is_dir() {
@@ -1150,10 +1217,12 @@ fn extract_single(
         ArchiveFormat::Gzip => Box::new(flate2::read::GzDecoder::new(file)),
         ArchiveFormat::Bzip2 => Box::new(bzip2::read::BzDecoder::new(file)),
         ArchiveFormat::Xz => Box::new(xz2::read::XzDecoder::new(file)),
-        ArchiveFormat::Zstd => Box::new(
-            zstd::stream::read::Decoder::new(file)
-                .map_err(|e| EngineError::message(format!("ZSTD 初始化失败：{e}")))?,
-        ),
+        ArchiveFormat::Zstd => Box::new(zstd::stream::read::Decoder::new(file).map_err(|e| {
+            EngineError::message(zipbox_i18n::tf(
+                "ZSTD 初始化失败：{}",
+                &[&(e).to_string()[..]],
+            ))
+        })?),
         _ => return Err(EngineError::UnsupportedFormat),
     };
     tracker.start_file(&entry.path);
@@ -1265,7 +1334,10 @@ fn map_rar_error(error: unrar::error::UnrarError) -> EngineError {
     match error.code {
         Code::MissingPassword => EngineError::PasswordRequired,
         Code::BadPassword => EngineError::WrongPassword,
-        _ => EngineError::message(format!("RAR 解压失败：{error}")),
+        _ => EngineError::message(zipbox_i18n::tf(
+            "RAR 解压失败：{}",
+            &[&(error).to_string()[..]],
+        )),
     }
 }
 
@@ -1281,8 +1353,9 @@ pub fn extract_entry_to(
     match archive.format {
         ArchiveFormat::Zip => {
             let file = File::open(&archive.physical_path)?;
-            let mut zip = zip::ZipArchive::new(file)
-                .map_err(|e| EngineError::message(format!("无法读取 ZIP：{e}")))?;
+            let mut zip = zip::ZipArchive::new(file).map_err(|e| {
+                EngineError::message(zipbox_i18n::tf("无法读取 ZIP：{}", &[&(e).to_string()[..]]))
+            })?;
             let mut zf = if entry.encrypted {
                 if password.is_none() {
                     return Err(EngineError::PasswordRequired);
@@ -1299,7 +1372,10 @@ pub fn extract_entry_to(
                 if entry.encrypted {
                     return Err(EngineError::WrongPassword);
                 }
-                return Err(EngineError::message(format!("ZIP 数据读取失败：{error}")));
+                return Err(EngineError::message(zipbox_i18n::tf(
+                    "ZIP 数据读取失败：{}",
+                    &[&(error).to_string()[..]],
+                )));
             }
         }
         ArchiveFormat::SevenZ => {
@@ -1325,7 +1401,10 @@ pub fn extract_entry_to(
                         }
                     };
                     if let Err(e) = std::io::copy(input, &mut out) {
-                        write_error = Some(EngineError::message(format!("7Z 数据读取失败：{e}")));
+                        write_error = Some(EngineError::message(zipbox_i18n::tf(
+                            "7Z 数据读取失败：{}",
+                            &[&(e).to_string()[..]],
+                        )));
                         let _ = std::fs::remove_file(dest_file);
                         return Ok(false);
                     }
@@ -1336,15 +1415,18 @@ pub fn extract_entry_to(
                 return Err(error);
             }
             if !found {
-                return Err(EngineError::message(format!("找不到条目：{}", entry.path)));
+                return Err(EngineError::message(zipbox_i18n::tf(
+                    "找不到条目：{}",
+                    &[&(entry.path).to_string()[..]],
+                )));
             }
         }
         format if format.is_tar() => {
             let stream = open_tar_stream(&archive.physical_path, format)?;
             let mut tar = tar::Archive::new(stream);
-            let entries = tar
-                .entries()
-                .map_err(|e| EngineError::message(format!("无法读取 TAR：{e}")))?;
+            let entries = tar.entries().map_err(|e| {
+                EngineError::message(zipbox_i18n::tf("无法读取 TAR：{}", &[&(e).to_string()[..]]))
+            })?;
             let mut found = false;
             for item in entries {
                 let mut item = match item {
@@ -1360,7 +1442,10 @@ pub fn extract_entry_to(
                 }
             }
             if !found {
-                return Err(EngineError::message(format!("找不到条目：{}", entry.path)));
+                return Err(EngineError::message(zipbox_i18n::tf(
+                    "找不到条目：{}",
+                    &[&(entry.path).to_string()[..]],
+                )));
             }
         }
         format if format.is_single_stream() => {
@@ -1369,10 +1454,14 @@ pub fn extract_entry_to(
                 ArchiveFormat::Gzip => Box::new(flate2::read::GzDecoder::new(file)),
                 ArchiveFormat::Bzip2 => Box::new(bzip2::read::BzDecoder::new(file)),
                 ArchiveFormat::Xz => Box::new(xz2::read::XzDecoder::new(file)),
-                ArchiveFormat::Zstd => Box::new(
-                    zstd::stream::read::Decoder::new(file)
-                        .map_err(|e| EngineError::message(format!("ZSTD 初始化失败：{e}")))?,
-                ),
+                ArchiveFormat::Zstd => {
+                    Box::new(zstd::stream::read::Decoder::new(file).map_err(|e| {
+                        EngineError::message(zipbox_i18n::tf(
+                            "ZSTD 初始化失败：{}",
+                            &[&(e).to_string()[..]],
+                        ))
+                    })?)
+                }
                 _ => return Err(EngineError::UnsupportedFormat),
             };
             let mut out = File::create(dest_file)?;
@@ -1402,16 +1491,24 @@ pub fn extract_entry_to(
                 cursor = header.skip().map_err(map_rar_error)?;
             }
             if !found {
-                return Err(EngineError::message(format!("找不到条目：{}", entry.path)));
+                return Err(EngineError::message(zipbox_i18n::tf(
+                    "找不到条目：{}",
+                    &[&(entry.path).to_string()[..]],
+                )));
             }
         }
         ArchiveFormat::Iso => {
             let (mut iso, nodes) = iso_nodes(&archive.physical_path)?;
             let Some(node) = nodes.into_iter().find(|node| node.path == entry.path) else {
-                return Err(EngineError::message(format!("找不到条目：{}", entry.path)));
+                return Err(EngineError::message(zipbox_i18n::tf(
+                    "找不到条目：{}",
+                    &[&(entry.path).to_string()[..]],
+                )));
             };
             if node.entry.is_folder() {
-                return Err(EngineError::message("无法把文件夹提取为文件"));
+                return Err(EngineError::message(zipbox_i18n::tr(
+                    "无法把文件夹提取为文件",
+                )));
             }
             let mut out = File::create(dest_file)?;
             copy_iso_entry(
@@ -1424,34 +1521,53 @@ pub fn extract_entry_to(
         }
         ArchiveFormat::Cab => {
             let file = File::open(&archive.physical_path)?;
-            let mut cabinet = cab::Cabinet::new(file)
-                .map_err(|e| EngineError::message(format!("无法读取 CAB：{e}")))?;
+            let mut cabinet = cab::Cabinet::new(file).map_err(|e| {
+                EngineError::message(zipbox_i18n::tf("无法读取 CAB：{}", &[&(e).to_string()[..]]))
+            })?;
             let raw_name = cab_raw_name_for(&cabinet, &entry.path)?;
-            let mut reader = cabinet
-                .read_file(&raw_name)
-                .map_err(|e| EngineError::message(format!("CAB 解压失败：{e}")))?;
+            let mut reader = cabinet.read_file(&raw_name).map_err(|e| {
+                EngineError::message(zipbox_i18n::tf("CAB 解压失败：{}", &[&(e).to_string()[..]]))
+            })?;
             let mut out = File::create(dest_file)?;
             std::io::copy(&mut reader, &mut out)?;
         }
         ArchiveFormat::Xar => {
             let file = File::open(&archive.physical_path)?;
-            let mut reader = apple_xar::reader::XarReader::new(file)
-                .map_err(|e| EngineError::message(format!("无法读取 XAR/PKG：{e}")))?;
-            let files = reader
-                .files()
-                .map_err(|e| EngineError::message(format!("无法读取 XAR/PKG：{e}")))?;
-            let target = find_xar_file(&files, &entry.path)
-                .ok_or_else(|| EngineError::message(format!("找不到条目：{}", entry.path)))?;
+            let mut reader = apple_xar::reader::XarReader::new(file).map_err(|e| {
+                EngineError::message(zipbox_i18n::tf(
+                    "无法读取 XAR/PKG：{}",
+                    &[&(e).to_string()[..]],
+                ))
+            })?;
+            let files = reader.files().map_err(|e| {
+                EngineError::message(zipbox_i18n::tf(
+                    "无法读取 XAR/PKG：{}",
+                    &[&(e).to_string()[..]],
+                ))
+            })?;
+            let target = find_xar_file(&files, &entry.path).ok_or_else(|| {
+                EngineError::message(zipbox_i18n::tf(
+                    "找不到条目：{}",
+                    &[&(entry.path).to_string()[..]],
+                ))
+            })?;
             if !matches!(
                 target.file_type,
                 apple_xar::table_of_contents::FileType::File
             ) {
-                return Err(EngineError::message("无法把该条目提取为文件"));
+                return Err(EngineError::message(zipbox_i18n::tr(
+                    "无法把该条目提取为文件",
+                )));
             }
             let mut out = File::create(dest_file)?;
             reader
                 .write_file_data_decoded_from_file(target, &mut out)
-                .map_err(|e| EngineError::message(format!("XAR 解压失败：{e}")))?;
+                .map_err(|e| {
+                    EngineError::message(zipbox_i18n::tf(
+                        "XAR 解压失败：{}",
+                        &[&(e).to_string()[..]],
+                    ))
+                })?;
         }
         _ => return Err(EngineError::UnsupportedFormat),
     }
@@ -1467,8 +1583,9 @@ pub fn read_entry_bytes(
     match archive.format {
         ArchiveFormat::Zip => {
             let file = File::open(&archive.physical_path)?;
-            let mut zip = zip::ZipArchive::new(file)
-                .map_err(|e| EngineError::message(format!("无法读取 ZIP：{e}")))?;
+            let mut zip = zip::ZipArchive::new(file).map_err(|e| {
+                EngineError::message(zipbox_i18n::tf("无法读取 ZIP：{}", &[&(e).to_string()[..]]))
+            })?;
             let mut zf = if entry.encrypted {
                 if password.is_none() {
                     return Err(EngineError::PasswordRequired);
@@ -1524,16 +1641,19 @@ pub fn read_entry_bytes(
                 return Err(error);
             }
             if !found {
-                return Err(EngineError::message(format!("找不到条目：{}", entry.path)));
+                return Err(EngineError::message(zipbox_i18n::tf(
+                    "找不到条目：{}",
+                    &[&(entry.path).to_string()[..]],
+                )));
             }
             Ok((data, truncated))
         }
         format if format.is_tar() => {
             let stream = open_tar_stream(&archive.physical_path, format)?;
             let mut tar = tar::Archive::new(stream);
-            let entries = tar
-                .entries()
-                .map_err(|e| EngineError::message(format!("无法读取 TAR：{e}")))?;
+            let entries = tar.entries().map_err(|e| {
+                EngineError::message(zipbox_i18n::tf("无法读取 TAR：{}", &[&(e).to_string()[..]]))
+            })?;
             for item in entries {
                 let mut item = match item {
                     Ok(i) => i,
@@ -1544,7 +1664,10 @@ pub fn read_entry_bytes(
                     return read_limited(&mut item, limit);
                 }
             }
-            Err(EngineError::message(format!("找不到条目：{}", entry.path)))
+            Err(EngineError::message(zipbox_i18n::tf(
+                "找不到条目：{}",
+                &[&(entry.path).to_string()[..]],
+            )))
         }
         format if format.is_single_stream() => {
             let file = std::io::BufReader::new(File::open(&archive.physical_path)?);
@@ -1552,10 +1675,14 @@ pub fn read_entry_bytes(
                 ArchiveFormat::Gzip => Box::new(flate2::read::GzDecoder::new(file)),
                 ArchiveFormat::Bzip2 => Box::new(bzip2::read::BzDecoder::new(file)),
                 ArchiveFormat::Xz => Box::new(xz2::read::XzDecoder::new(file)),
-                ArchiveFormat::Zstd => Box::new(
-                    zstd::stream::read::Decoder::new(file)
-                        .map_err(|e| EngineError::message(format!("ZSTD 初始化失败：{e}")))?,
-                ),
+                ArchiveFormat::Zstd => {
+                    Box::new(zstd::stream::read::Decoder::new(file).map_err(|e| {
+                        EngineError::message(zipbox_i18n::tf(
+                            "ZSTD 初始化失败：{}",
+                            &[&(e).to_string()[..]],
+                        ))
+                    })?)
+                }
                 _ => return Err(EngineError::UnsupportedFormat),
             };
             read_limited(&mut reader, limit)
@@ -1563,7 +1690,10 @@ pub fn read_entry_bytes(
         ArchiveFormat::Iso => {
             let (mut iso, nodes) = iso_nodes(&archive.physical_path)?;
             let Some(node) = nodes.into_iter().find(|node| node.path == entry.path) else {
-                return Err(EngineError::message(format!("找不到条目：{}", entry.path)));
+                return Err(EngineError::message(zipbox_i18n::tf(
+                    "找不到条目：{}",
+                    &[&(entry.path).to_string()[..]],
+                )));
             };
             let size = node.entry.file_size() as usize;
             let want = size.min(limit);
@@ -1573,7 +1703,7 @@ pub fn read_entry_bytes(
                 while offset < want {
                     let n = iso
                         .read_file(&node.entry, offset, &mut data[offset..])
-                        .ok_or_else(|| EngineError::message("ISO 数据读取失败"))?;
+                        .ok_or_else(|| EngineError::message(zipbox_i18n::tr("ISO 数据读取失败")))?;
                     if n == 0 {
                         break;
                     }
@@ -1585,39 +1715,63 @@ pub fn read_entry_bytes(
         }
         ArchiveFormat::Cab => {
             let file = File::open(&archive.physical_path)?;
-            let mut cabinet = cab::Cabinet::new(file)
-                .map_err(|e| EngineError::message(format!("无法读取 CAB：{e}")))?;
+            let mut cabinet = cab::Cabinet::new(file).map_err(|e| {
+                EngineError::message(zipbox_i18n::tf("无法读取 CAB：{}", &[&(e).to_string()[..]]))
+            })?;
             let raw_name = cab_raw_name_for(&cabinet, &entry.path)?;
-            let mut reader = cabinet
-                .read_file(&raw_name)
-                .map_err(|e| EngineError::message(format!("CAB 数据读取失败：{e}")))?;
+            let mut reader = cabinet.read_file(&raw_name).map_err(|e| {
+                EngineError::message(zipbox_i18n::tf(
+                    "CAB 数据读取失败：{}",
+                    &[&(e).to_string()[..]],
+                ))
+            })?;
             read_limited(&mut reader, limit)
         }
         ArchiveFormat::Xar => {
             let file = File::open(&archive.physical_path)?;
-            let mut reader = apple_xar::reader::XarReader::new(file)
-                .map_err(|e| EngineError::message(format!("无法读取 XAR/PKG：{e}")))?;
-            let files = reader
-                .files()
-                .map_err(|e| EngineError::message(format!("无法读取 XAR/PKG：{e}")))?;
-            let target = find_xar_file(&files, &entry.path)
-                .ok_or_else(|| EngineError::message(format!("找不到条目：{}", entry.path)))?;
+            let mut reader = apple_xar::reader::XarReader::new(file).map_err(|e| {
+                EngineError::message(zipbox_i18n::tf(
+                    "无法读取 XAR/PKG：{}",
+                    &[&(e).to_string()[..]],
+                ))
+            })?;
+            let files = reader.files().map_err(|e| {
+                EngineError::message(zipbox_i18n::tf(
+                    "无法读取 XAR/PKG：{}",
+                    &[&(e).to_string()[..]],
+                ))
+            })?;
+            let target = find_xar_file(&files, &entry.path).ok_or_else(|| {
+                EngineError::message(zipbox_i18n::tf(
+                    "找不到条目：{}",
+                    &[&(entry.path).to_string()[..]],
+                ))
+            })?;
             if !matches!(
                 target.file_type,
                 apple_xar::table_of_contents::FileType::File
             ) {
-                return Err(EngineError::message("此条目是不可预览的目录或链接"));
+                return Err(EngineError::message(zipbox_i18n::tr(
+                    "此条目是不可预览的目录或链接",
+                )));
             }
             let mut sink = LimitedWriter::new(limit);
             reader
                 .write_file_data_decoded_from_file(target, &mut sink)
-                .map_err(|e| EngineError::message(format!("XAR 数据读取失败：{e}")))?;
+                .map_err(|e| {
+                    EngineError::message(zipbox_i18n::tf(
+                        "XAR 数据读取失败：{}",
+                        &[&(e).to_string()[..]],
+                    ))
+                })?;
             let truncated = sink.total > sink.data.len() as u64;
             Ok((sink.data, truncated))
         }
         ArchiveFormat::Rar => {
             if entry.size > 256 * 1024 * 1024 {
-                return Err(EngineError::message("RAR 内文件过大，无法预览"));
+                return Err(EngineError::message(zipbox_i18n::tr(
+                    "RAR 内文件过大，无法预览",
+                )));
             }
             let opener = if let Some(password) = password {
                 unrar::Archive::with_password(&archive.physical_path, password)
@@ -1642,7 +1796,10 @@ pub fn read_entry_bytes(
                 }
                 cursor = header.skip().map_err(map_rar_error)?;
             }
-            Err(EngineError::message(format!("找不到条目：{}", entry.path)))
+            Err(EngineError::message(zipbox_i18n::tf(
+                "找不到条目：{}",
+                &[&(entry.path).to_string()[..]],
+            )))
         }
         _ => Err(EngineError::UnsupportedFormat),
     }
@@ -1698,7 +1855,10 @@ fn cab_raw_name_for(cabinet: &cab::Cabinet<File>, wanted: &str) -> EngineResult<
             }
         }
     }
-    Err(EngineError::message(format!("找不到条目：{wanted}")))
+    Err(EngineError::message(zipbox_i18n::tf(
+        "找不到条目：{}",
+        &[&(wanted).to_string()[..]],
+    )))
 }
 
 fn copy_iso_entry(
@@ -1718,7 +1878,7 @@ fn copy_iso_entry(
         let want = (size - offset).min(buffer.len());
         let n = iso
             .read_file(&node.entry, offset, &mut buffer[..want])
-            .ok_or_else(|| EngineError::message("ISO 数据读取失败"))?;
+            .ok_or_else(|| EngineError::message(zipbox_i18n::tr("ISO 数据读取失败")))?;
         if n == 0 {
             break;
         }
@@ -1812,8 +1972,9 @@ fn extract_cab(
     cancel: &AtomicBool,
 ) -> EngineResult<ExtractReport> {
     let file = File::open(&archive.physical_path)?;
-    let mut cabinet =
-        cab::Cabinet::new(file).map_err(|e| EngineError::message(format!("无法读取 CAB：{e}")))?;
+    let mut cabinet = cab::Cabinet::new(file).map_err(|e| {
+        EngineError::message(zipbox_i18n::tf("无法读取 CAB：{}", &[&(e).to_string()[..]]))
+    })?;
     let mut files: Vec<(String, String, u64)> = Vec::new();
     for folder in cabinet.folder_entries() {
         for entry in folder.file_entries() {
@@ -1853,9 +2014,9 @@ fn extract_cab(
                 mode: None,
             });
         tracker.start_file(&path_name);
-        let mut reader = cabinet
-            .read_file(&raw)
-            .map_err(|e| EngineError::message(format!("CAB 解压失败：{e}")))?;
+        let mut reader = cabinet.read_file(&raw).map_err(|e| {
+            EngineError::message(zipbox_i18n::tf("CAB 解压失败：{}", &[&(e).to_string()[..]]))
+        })?;
         let written = write_stream(&mut reader, &path, &meta, tracker, cancel)?;
         tracker.finish_file();
         report.files += 1;
@@ -1897,11 +2058,18 @@ fn extract_xar(
     cancel: &AtomicBool,
 ) -> EngineResult<ExtractReport> {
     let file = File::open(&archive.physical_path)?;
-    let mut reader = apple_xar::reader::XarReader::new(file)
-        .map_err(|e| EngineError::message(format!("无法读取 XAR/PKG：{e}")))?;
-    let files = reader
-        .files()
-        .map_err(|e| EngineError::message(format!("无法读取 XAR/PKG：{e}")))?;
+    let mut reader = apple_xar::reader::XarReader::new(file).map_err(|e| {
+        EngineError::message(zipbox_i18n::tf(
+            "无法读取 XAR/PKG：{}",
+            &[&(e).to_string()[..]],
+        ))
+    })?;
+    let files = reader.files().map_err(|e| {
+        EngineError::message(zipbox_i18n::tf(
+            "无法读取 XAR/PKG：{}",
+            &[&(e).to_string()[..]],
+        ))
+    })?;
     let mut report = ExtractReport::default();
     for (raw_path, item) in files {
         let decoded = decode_xar_path(&raw_path);
@@ -1931,9 +2099,10 @@ fn extract_xar(
             apple_xar::table_of_contents::FileType::Link
                 | apple_xar::table_of_contents::FileType::HardLink
         ) {
-            report
-                .warnings
-                .push(format!("已跳过符号链接：{entry_path}"));
+            report.warnings.push(zipbox_i18n::tf(
+                "已跳过符号链接：{}",
+                &[&(entry_path).to_string()[..]],
+            ));
             continue;
         }
         let size = item
@@ -1976,7 +2145,10 @@ fn extract_xar(
             if cancel.load(Ordering::Relaxed) {
                 return Err(EngineError::Cancelled);
             }
-            return Err(EngineError::message(format!("XAR 解压失败：{error}")));
+            return Err(EngineError::message(zipbox_i18n::tf(
+                "XAR 解压失败：{}",
+                &[&(error).to_string()[..]],
+            )));
         }
         apply_metadata(&path, &meta);
         tracker.finish_file();
@@ -2003,7 +2175,12 @@ fn read_limited(reader: &mut dyn Read, limit: usize) -> EngineResult<(Vec<u8>, b
         match reader.read(&mut probe) {
             Ok(1) => truncated = true,
             Ok(_) => {}
-            Err(e) => return Err(EngineError::message(format!("读取数据失败：{e}"))),
+            Err(e) => {
+                return Err(EngineError::message(zipbox_i18n::tf(
+                    "读取数据失败：{}",
+                    &[&(e).to_string()[..]],
+                )));
+            }
         }
     }
     Ok((data, truncated))

@@ -19,9 +19,9 @@ pub(crate) use backend::{
     start_tray,
 };
 pub(crate) use zipbox_platform::{
-    DEFAULT_APPS_HINT, EXTENSIONS, FormatAssociation, INSTANCE_MAX_REQUEST, InstanceClaim,
-    IslandDragEvent, MONO_FONT_FAMILY, PRIMARY_SHORTCUT_MODIFIER, SUPPORTS_FILE_ASSOCIATIONS,
-    ShellExtraction, ShellMenuAction, ShellMenuLocation, TrayAction,
+    EXTENSIONS, FormatAssociation, INSTANCE_MAX_REQUEST, InstanceClaim, IslandDragEvent,
+    MONO_FONT_FAMILY, PRIMARY_SHORTCUT_MODIFIER, SUPPORTS_FILE_ASSOCIATIONS, ShellExtraction,
+    ShellMenuAction, ShellMenuLocation, TrayAction, default_apps_hint,
 };
 
 pub(crate) const SHOW_ARCHIVE_ON_CREATE: bool = !cfg!(target_os = "macos");
@@ -135,7 +135,7 @@ pub(crate) fn open_default_apps() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     return backend::open_default_apps();
     #[cfg(not(target_os = "windows"))]
-    Err("当前平台请通过系统文件管理器设置默认打开方式。".to_string())
+    Err(zipbox_i18n::tr("当前平台请通过系统文件管理器设置默认打开方式。").to_string())
 }
 
 pub(crate) fn initialize_window(_window: &mut Window) {
@@ -272,7 +272,7 @@ pub(crate) fn start_island_drag_monitor(
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = callback;
-        Err("当前平台暂不支持全局拖动监听".to_string())
+        Err(zipbox_i18n::tr("当前平台暂不支持全局拖动监听").to_string())
     }
 }
 
@@ -306,7 +306,22 @@ pub(crate) fn open_in_file_manager(path: &Path) {
 }
 
 pub(crate) fn open_path(path: &Path) -> Result<(), String> {
-    open::that(path).map_err(|error| format!("无法用默认应用打开：{error}"))
+    open::that(path)
+        .map_err(|error| zipbox_i18n::tf("无法用默认应用打开：{}", &[&(error).to_string()[..]]))
+}
+
+pub(crate) fn system_language() -> zipbox_i18n::Language {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        backend::system_language()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let locale = std::env::var("LANG")
+            .or_else(|_| std::env::var("LC_ALL"))
+            .ok();
+        zipbox_i18n::Language::from_locale(locale.as_deref())
+    }
 }
 
 #[cfg(test)]

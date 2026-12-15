@@ -13,9 +13,27 @@ ZipBox 是一个基于 **GPUI**（Zed 出品的 GPU 加速 Rust UI 框架）构�
 | 压缩 tar | TAR.GZ、TAR.BZ2、TAR.XZ、TAR.ZST |
 | 镜像 / 安装包 | ISO、CAB、XAR |
 
-**编辑**
+**创建**
 
-- ZIP：增删改重命名、加密（AES-256）与分卷
+- ZIP、7Z、TAR、TAR.GZ、TAR.BZ2、TAR.XZ、TAR.ZST、GZ、BZ2、XZ、ZSTD
+- ZIP / 7Z 支持密码加密与分卷
+
+**编辑 / 转换**
+
+- ZIP 与 7Z：重命名、删除、添加文件与文件夹、新建文件夹、复制/移动、批量重命名、Quick Look 文本编辑
+- 支持直接编辑加密的 ZIP / 7Z（AES-256）与多步撤销（最近 10 步），分卷压缩包暂不支持编辑
+- 格式转换：把当前 ZIP / 7Z 转换为任意可创建格式，可选压缩级别、密码与分卷
+
+## 功能概览
+
+- 多标签浏览、内部压缩包递归浏览、列表 / 图标视图、框选、排序与筛选
+- 文件名搜索与文件内容搜索（ZIP / 7Z / TAR，支持加密 ZIP）
+- Quick Look 预览：文本、Markdown、图片（缩放、适应窗口、90° 旋转、滚动）、PDF / 音频 / 视频 / 字体信息卡
+- 预览侧栏、悬浮预览与「用系统应用打开」
+- 并行后台任务队列（最多 2 个并行任务）与任务面板 / 历史
+- 灵动岛暂存区（拖拽收集、暂存重命名、预览、快速压缩/解压）
+- 文件关联、默认应用设置与资源管理器 / Finder 右键菜单
+- 简体中文 / English 界面，可在设置中跟随系统或手动切换
 
 ## 技术栈
 
@@ -47,6 +65,7 @@ src/ui.rs                配置页、归档列表、框选、弹窗等视图
 src/ui/                  归档窗口、配置窗口、灵动岛、组件与文件关联视图
 src/platform/            平台能力桥接层
 crates/zipbox-engine/    归档读写、创建、编辑、解压、搜索与预览引擎
+crates/zipbox-i18n/      中英双语文案表与语言切换
 crates/zipbox-platform/  平台抽象与 Shell 菜单定义
 crates/zipbox-platform-windows/  Windows 文件关联、右键菜单、托盘与拖动监听
 crates/zipbox-platform-macos/    macOS 文件关联、Quick Action、托盘与菜单栏宿主

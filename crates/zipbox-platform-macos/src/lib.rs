@@ -47,12 +47,12 @@ fn bundle_path() -> Result<PathBuf, String> {
                 && path.join("Contents/Info.plist").is_file()
         })
         .map(Path::to_path_buf)
-        .ok_or_else(|| "请运行已打包的 ZipBox.app 后登记文件关联。".to_string())
+        .ok_or_else(|| zipbox_i18n::tr("请运行已打包的 ZipBox.app 后登记文件关联。").to_string())
 }
 
 fn workflow_name(location: ShellMenuLocation, label: &str) -> String {
     let prefix = match location {
-        ShellMenuLocation::QuickActions => "ZipBox 快速操作",
+        ShellMenuLocation::QuickActions => zipbox_i18n::tr("ZipBox 快速操作"),
         ShellMenuLocation::Services => "ZipBox",
     };
     format!("{prefix} {label}")
@@ -76,7 +76,7 @@ fn owned_workflow_paths(
     let legacy = (action == ShellMenuAction::Compress).then(|| {
         services.join(format!(
             "{}.workflow",
-            workflow_name(location, "压缩为 ZIP…")
+            workflow_name(location, zipbox_i18n::tr("压缩为 ZIP…"))
         ))
     });
     std::iter::once(current)
@@ -205,7 +205,10 @@ fn update_workflow(
         Ok(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!("{} 已被占用", workflow_name(location, action.label())),
+                zipbox_i18n::tf(
+                    "{} 已被占用",
+                    &[&(workflow_name(location, action.label())).to_string()[..]],
+                ),
             ));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -233,7 +236,8 @@ struct FinderPresentation {
 
 impl FinderPresentation {
     fn load() -> Result<Self, String> {
-        let unavailable = || "此 macOS 版本无法在 ZipBox 中设置 Finder 快速操作。".to_string();
+        let unavailable =
+            || zipbox_i18n::tr("此 macOS 版本无法在 ZipBox 中设置 Finder 快速操作。").to_string();
         let appkit =
             CFBundle::bundle_with_identifier(CFString::from_static_string("com.apple.AppKit"))
                 .ok_or_else(unavailable)?;
@@ -274,7 +278,7 @@ impl FinderPresentation {
         let supported: bool =
             unsafe { msg_send![entry, respondsToSelector: sel!(setPresentationModes:)] };
         if !supported {
-            return Err("此 macOS 版本无法设置快速操作的显示位置。".to_string());
+            return Err(zipbox_i18n::tr("此 macOS 版本无法设置快速操作的显示位置。").to_string());
         }
         // Automator's file metadata alone does not enable FinderPreview in the user's menu.
         let modes = NSSet::from_slice(&[&*NSString::from_str("FinderPreview")]);
@@ -293,12 +297,12 @@ pub async fn set_context_menu<F: Future<Output = ()>>(
     enabled: bool,
     sleep: impl Fn(Duration) -> F,
 ) -> Result<(), String> {
-    let home = dirs::home_dir().ok_or_else(|| "无法读取用户主目录。".to_string())?;
+    let home =
+        dirs::home_dir().ok_or_else(|| zipbox_i18n::tr("无法读取用户主目录。").to_string())?;
     let bundle = if enabled {
-        Some(
-            bundle_path()
-                .map_err(|_| "请运行已打包的 ZipBox.app 后开启 Finder 菜单。".to_string())?,
-        )
+        Some(bundle_path().map_err(|_| {
+            zipbox_i18n::tr("请运行已打包的 ZipBox.app 后开启 Finder 菜单。").to_string()
+        })?)
     } else {
         None
     };
@@ -306,7 +310,7 @@ pub async fn set_context_menu<F: Future<Output = ()>>(
         .as_deref()
         .map(|path| {
             path.to_str()
-                .ok_or_else(|| "应用路径无法表示为文本。".to_string())
+                .ok_or_else(|| zipbox_i18n::tr("应用路径无法表示为文本。").to_string())
         })
         .transpose()?;
     let services = home.join("Library/Services");
@@ -326,8 +330,9 @@ pub async fn set_context_menu<F: Future<Output = ()>>(
         _ => Vec::new(),
     };
 
-    update_workflow(&services, location, action, bundle)
-        .map_err(|error| format!("更新 Finder 菜单失败：{error}"))?;
+    update_workflow(&services, location, action, bundle).map_err(|error| {
+        zipbox_i18n::tf("更新 Finder 菜单失败：{}", &[&(error).to_string()[..]])
+    })?;
     if let Some(presentation) = &presentation
         && !entries_to_reset.is_empty()
     {
@@ -346,14 +351,18 @@ pub async fn set_context_menu<F: Future<Output = ()>>(
                 break presentation.enable(&entry);
             }
             if Instant::now() >= deadline {
-                break Err("Finder 尚未识别新安装的快速操作。".to_string());
+                break Err(zipbox_i18n::tr("Finder 尚未识别新安装的快速操作。").to_string());
             }
             sleep(Duration::from_millis(100)).await;
         };
         if let Err(error) = result {
             if owned_paths.is_empty() {
-                update_workflow(&services, location, action, None)
-                    .map_err(|cleanup| format!("{error} 移除快速操作失败：{cleanup}"))?;
+                update_workflow(&services, location, action, None).map_err(|cleanup| {
+                    zipbox_i18n::tf(
+                        "{} 移除快速操作失败：{}",
+                        &[&(error).to_string()[..], &(cleanup).to_string()[..]],
+                    )
+                })?;
                 NSUpdateDynamicServices();
             }
             return Err(error);
@@ -390,7 +399,7 @@ fn finder_menu_toggles_are_independent_and_preserve_existing_workflows() {
         b"existing workflow"
     );
 
-    let legacy = services.join("ZipBox 解压到此处.workflow");
+    let legacy = services.join(zipbox_i18n::tr("ZipBox 解压到此处.workflow"));
     fs::create_dir_all(legacy.join("Contents")).unwrap();
     fs::write(
         legacy.join("Contents/ZipBoxOwner"),
@@ -423,7 +432,7 @@ fn finder_menu_toggles_are_independent_and_preserve_existing_workflows() {
     );
     use ShellMenuAction::{Compress, Compress7z, CompressZip};
     for location in [QuickActions, Services] {
-        let old_label = workflow_name(location, "压缩为 ZIP…");
+        let old_label = workflow_name(location, zipbox_i18n::tr("压缩为 ZIP…"));
         let legacy_compress = services.join(format!("{old_label}.workflow"));
         write_workflow(&legacy_compress, bundle, location, Compress).unwrap();
         let custom = workflow_path(&services, location, Compress);
@@ -508,12 +517,16 @@ pub fn is_registered() -> bool {
 
 pub fn register() -> Result<(), String> {
     let bundle = bundle_path()?;
-    let url = CFURL::from_path(bundle, true).ok_or_else(|| "无法读取应用程序路径".to_string())?;
+    let url = CFURL::from_path(bundle, true)
+        .ok_or_else(|| zipbox_i18n::tr("无法读取应用程序路径").to_string())?;
     let status = unsafe { LSRegisterURL(url.as_concrete_TypeRef(), 1) };
     if status == 0 {
         Ok(())
     } else {
-        Err(format!("文件关联登记失败（系统错误 {status}）"))
+        Err(zipbox_i18n::tf(
+            "文件关联登记失败（系统错误 {}）",
+            &[&(status).to_string()[..]],
+        ))
     }
 }
 
@@ -545,7 +558,7 @@ pub fn request_default(
     let bundle = bundle_path()?;
     let path = bundle
         .to_str()
-        .ok_or_else(|| "应用路径无法表示为文本".to_string())?;
+        .ok_or_else(|| zipbox_i18n::tr("应用路径无法表示为文本").to_string())?;
     let application_url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path), true);
     let receiver = with_content_type(extension, |content_type| {
         let (sender, receiver) = oneshot::channel();
@@ -567,11 +580,11 @@ pub fn request_default(
             );
         receiver
     })
-    .ok_or_else(|| format!("系统无法识别 .{extension} 文件类型"))?;
+    .ok_or_else(|| zipbox_i18n::tf("系统无法识别 .{} 文件类型", &[&(extension).to_string()[..]]))?;
     Ok(async move {
         receiver
             .await
-            .unwrap_or_else(|_| Err("系统未返回关联设置结果".to_string()))
+            .unwrap_or_else(|_| Err(zipbox_i18n::tr("系统未返回关联设置结果").to_string()))
             .map(|()| true)
     })
 }
@@ -634,3 +647,12 @@ pub use island::{
     attach_island, hide_island, prepare_island_morph, present_island, start_drag_monitor,
     stop_drag_monitor,
 };
+
+pub fn system_language() -> zipbox_i18n::Language {
+    let languages = objc2_foundation::NSLocale::preferredLanguages();
+    if let Some(language) = languages.iter().next() {
+        return zipbox_i18n::Language::from_locale(Some(&language.to_string()));
+    }
+    let locale = std::env::var("LANG").ok();
+    zipbox_i18n::Language::from_locale(locale.as_deref())
+}

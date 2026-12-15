@@ -74,9 +74,9 @@ pub fn format_date(timestamp: Option<i64>) -> String {
     if date == today {
         dt.format("%H:%M").to_string()
     } else if (today - date).num_days() == 1 {
-        format!("昨天 {}", dt.format("%H:%M"))
+        zipbox_i18n::tf("昨天 {}", &[&(dt.format("%H:%M")).to_string()[..]])
     } else if date.year() == today.year() {
-        dt.format("%m月%d日").to_string()
+        dt.format(zipbox_i18n::tr("%m月%d日")).to_string()
     } else {
         dt.format("%Y/%m/%d").to_string()
     }

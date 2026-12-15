@@ -4,3 +4,6 @@ version = "0.1.0"
 edition = "2024"
 description = "Shared file association and shell menu types for ZipBox"
 license = "MIT"
+
+[dependencies]
+zipbox-i18n = { path = "../zipbox-i18n" }
