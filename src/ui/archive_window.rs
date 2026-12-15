@@ -1392,6 +1392,7 @@ fn archive_tile_glyph(visual: FileVisual, is_dir: bool, palette: Palette) -> imp
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_archive_tile(
     row: &RowData,
     index: usize,

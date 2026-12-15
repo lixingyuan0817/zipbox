@@ -39,15 +39,24 @@ cargo build --release
 ## 项目结构
 
 ```
-src/main.rs        入口、窗口与菜单初始化
-src/app.rs         应用状态、业务动作、窗口菜单逻辑
-src/ui.rs          视图渲染（配置页、归档列表、框选、弹窗等）
-src/engine/        各归档格式的读取 / 解压 / 创建 / 编辑引擎
-src/theme.rs       配色与主题
-src/settings.rs    设置持久化
-assets/            应用图标
-packaging/         macOS Info.plist
+src/main.rs              入口、窗口与全局快捷键
+src/app.rs               应用状态、业务动作、窗口菜单逻辑
+src/staging.rs           灵动岛暂存区状态与窗口编排
+src/settings.rs          设置持久化
+src/ui.rs                配置页、归档列表、框选、弹窗等视图
+src/ui/                  归档窗口、配置窗口、灵动岛、组件与文件关联视图
+src/platform/            平台能力桥接层
+crates/zipbox-engine/    归档读写、创建、编辑、解压、搜索与预览引擎
+crates/zipbox-platform/  平台抽象与 Shell 菜单定义
+crates/zipbox-platform-windows/  Windows 文件关联、右键菜单、托盘与拖动监听
+crates/zipbox-platform-macos/    macOS 文件关联、Quick Action、托盘与菜单栏宿主
+assets/                  应用图标
+packaging/               macOS Info.plist
 ```
+
+## 测试与 CI
+
+`pull_request` 与 `main` 分支推送会触发 `.github/workflows/ci.yml`：检查 `cargo fmt`，并在 Windows 与 macOS 上运行 `cargo clippy -- -D warnings` 与 `cargo test --workspace`。
 
 ## License
 

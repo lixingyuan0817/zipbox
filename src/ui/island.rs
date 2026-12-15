@@ -151,14 +151,14 @@ impl IslandView {
             let _ = appearance.update(cx, |_, cx| cx.notify());
         });
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("暂存文件名"));
-        let name_subscription = cx.subscribe(&name_input, |this, _, event: &InputEvent, cx| {
-            match event {
-                InputEvent::PressEnter { secondary: false, .. } | InputEvent::Blur => {
-                    this.commit_name(cx)
+        let name_subscription =
+            cx.subscribe(&name_input, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::PressEnter {
+                    secondary: false, ..
                 }
+                | InputEvent::Blur => this.commit_name(cx),
                 _ => {}
-            }
-        });
+            });
         let blink_task = cx.spawn_in(window, async move |this, cx| {
             for delay in [2600, 4300, 3700, 5100].into_iter().cycle() {
                 cx.background_executor()
@@ -816,13 +816,7 @@ impl IslandView {
             .flex_1()
             .items_center()
             .gap(px(6.0))
-            .child(
-                square.child(
-                    Icon::new(icon)
-                        .size(px(18.0))
-                        .text_color(palette.secondary),
-                ),
-            )
+            .child(square.child(Icon::new(icon).size(px(18.0)).text_color(palette.secondary)))
             .child(
                 div()
                     .line_height(px(14.0))
@@ -958,12 +952,7 @@ impl IslandView {
             .into_any_element()
     }
 
-    fn render_chip(
-        &self,
-        item: &StagingItem,
-        pos: (f32, f32),
-        palette: Palette,
-    ) -> AnyElement {
+    fn render_chip(&self, item: &StagingItem, pos: (f32, f32), palette: Palette) -> AnyElement {
         let path_str = item.path.to_string_lossy().into_owned();
         let visual = file_visual_for(&path_str, item.is_dir, palette.accent, palette.dark);
         let tint = if item.is_dir {
@@ -1067,7 +1056,12 @@ impl IslandView {
         stack.into_any_element()
     }
 
-    fn render_cover(&self, state: &StagingStore, palette: Palette, cx: &Context<Self>) -> AnyElement {
+    fn render_cover(
+        &self,
+        state: &StagingStore,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         if state.items.is_empty() {
             v_flex()
                 .id("island-cover-empty")
@@ -1120,7 +1114,12 @@ impl IslandView {
         }
     }
 
-    fn render_name_row(&self, state: &StagingStore, palette: Palette, cx: &Context<Self>) -> AnyElement {
+    fn render_name_row(
+        &self,
+        state: &StagingStore,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         if self.renaming {
             v_flex()
                 .h(px(36.0))
@@ -1170,7 +1169,12 @@ impl IslandView {
         }
     }
 
-    fn render_meta_row(&self, state: &StagingStore, palette: Palette, cx: &Context<Self>) -> AnyElement {
+    fn render_meta_row(
+        &self,
+        state: &StagingStore,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let total = state
             .items
             .iter()
@@ -1217,7 +1221,12 @@ impl IslandView {
                         });
                     })),
             )
-            .child(div().text_size(px(12.0)).text_color(palette.tertiary).child("·"))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(palette.tertiary)
+                    .child("·"),
+            )
             .child(
                 div()
                     .id("island-settings")
@@ -1401,11 +1410,11 @@ impl IslandView {
             let reveal_path = path.clone();
             row = row
                 .child(
-                    island_text_button("island-result-reveal", "显示", cx).on_click(
-                        cx.listener(move |this, _, _, _| {
+                    island_text_button("island-result-reveal", "显示", cx).on_click(cx.listener(
+                        move |this, _, _, _| {
                             this.reveal_result(&reveal_path);
-                        }),
-                    ),
+                        },
+                    )),
                 )
                 .child(
                     island_text_button("island-result-open", "打开", cx).on_click(cx.listener(
@@ -1799,8 +1808,8 @@ impl IslandView {
             )
             .child(div().flex_1())
             .child(
-                island_icon_button("island-clear", AppIcon::Trash, "清空暂存区", cx)
-                    .on_click(cx.listener(|_, _, _, cx| {
+                island_icon_button("island-clear", AppIcon::Trash, "清空暂存区", cx).on_click(
+                    cx.listener(|_, _, _, cx| {
                         let store = staging::store(cx);
                         store.update(cx, |store, cx| {
                             if store.items.is_empty() || store.job.is_some() {
@@ -1811,7 +1820,8 @@ impl IslandView {
                             store.more_menu = false;
                             cx.notify();
                         });
-                    })),
+                    }),
+                ),
             );
 
         let drag_hint = (motion.attention > 0.0).then(|| {
@@ -1870,14 +1880,12 @@ impl IslandView {
                             range
                                 .filter_map(|index| items.get(index))
                                 .map(|item| {
-                                    div()
-                                        .pb(px(1.0))
-                                        .child(this.render_item_row(
-                                            item,
-                                            busy_for_rows,
-                                            palette,
-                                            cx,
-                                        ))
+                                    div().pb(px(1.0)).child(this.render_item_row(
+                                        item,
+                                        busy_for_rows,
+                                        palette,
+                                        cx,
+                                    ))
                                 })
                                 .collect::<Vec<_>>()
                         }),
@@ -1913,7 +1921,9 @@ impl IslandView {
                 AppIcon::Package,
                 enabled,
                 palette,
-                cx.listener(|this, _, window, cx| this.start_compression(CreateFormat::Zip, window, cx)),
+                cx.listener(|this, _, window, cx| {
+                    this.start_compression(CreateFormat::Zip, window, cx)
+                }),
             ))
             .child(Self::action_button(
                 "island-act-7z",
@@ -2138,11 +2148,9 @@ impl Render for IslandView {
                     .on_action(
                         cx.listener(|this, _: &crate::app::CloseTab, _, cx| this.request_close(cx)),
                     )
-                    .on_action(
-                        cx.listener(|this, _: &crate::app::EscapeAction, _, cx| {
-                            this.handle_escape(cx)
-                        }),
-                    )
+                    .on_action(cx.listener(|this, _: &crate::app::EscapeAction, _, cx| {
+                        this.handle_escape(cx)
+                    }))
                     .on_action(|_: &crate::app::QuitZipBox, _, cx| cx.quit())
             })
             .when(!self.feeding, |this| {

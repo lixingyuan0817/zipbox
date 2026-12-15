@@ -199,6 +199,11 @@ pub(super) fn receive_paths(server: Server) -> Result<Vec<PathBuf>> {
 }
 
 #[cfg(test)]
+pub(super) fn assert_visible_on_multi_selection(key: &winreg::RegKey) {
+    tests::assert_visible_on_multi_selection(key);
+}
+
+#[cfg(test)]
 mod tests {
     use std::mem::ManuallyDrop;
     use std::os::windows::ffi::OsStrExt;
@@ -316,9 +321,4 @@ mod tests {
         }
         assert_eq!(*paths.borrow(), vec![file, dir]);
     }
-}
-
-#[cfg(test)]
-pub(super) fn assert_visible_on_multi_selection(key: &winreg::RegKey) {
-    tests::assert_visible_on_multi_selection(key);
 }

@@ -396,7 +396,7 @@ pub fn start_tray(
         // build.rs embeds AppIcon.ico as resource ID 1.
         let icon = LoadImageW(
             GetModuleHandleW(null()),
-            1usize as *const u16,
+            std::ptr::without_provenance::<u16>(1),
             IMAGE_ICON,
             GetSystemMetrics(SM_CXSMICON),
             GetSystemMetrics(SM_CYSMICON),

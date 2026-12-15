@@ -100,7 +100,7 @@ pub(crate) fn request_default(
                 _ => None,
             })
             .unwrap_or(0);
-        return backend::request_default(extension, parent);
+        backend::request_default(extension, parent)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     backend::request_default(extension, _window)

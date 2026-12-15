@@ -587,10 +587,10 @@ fn picker_directory(path: PathBuf) -> PathBuf {
     if path.is_dir() {
         return path;
     }
-    if path.is_file() {
-        if let Some(parent) = path.parent() {
-            return parent.to_path_buf();
-        }
+    if path.is_file()
+        && let Some(parent) = path.parent()
+    {
+        return parent.to_path_buf();
     }
     existing_ancestor(&path).to_path_buf()
 }
@@ -1501,10 +1501,10 @@ impl ZipBoxApp {
         };
         let current_dir = picker.current_dir.clone();
         let mut path = PathBuf::from(picker.path_input.read(cx).value().trim());
-        if let Ok(stripped) = path.strip_prefix("~") {
-            if let Some(home) = dirs::home_dir() {
-                path = home.join(stripped);
-            }
+        if let Ok(stripped) = path.strip_prefix("~")
+            && let Some(home) = dirs::home_dir()
+        {
+            path = home.join(stripped);
         }
         if !path.is_absolute() {
             path = current_dir.join(path);
@@ -1715,16 +1715,7 @@ impl ZipBoxApp {
         if is_dir && allows_files {
             self.load_picker_dir(path, window, cx);
             self.file_picker_focus.focus(window, cx);
-            return;
-        }
-        if is_dir {
-            if let Some(picker) = &mut self.file_picker {
-                picker.selected.clear();
-                picker.selected.insert(path.clone());
-                picker.anchor = Some(path);
-            }
-            self.confirm_file_picker(window, cx);
-        } else if allows_files {
+        } else if is_dir || allows_files {
             if let Some(picker) = &mut self.file_picker {
                 picker.selected.clear();
                 picker.selected.insert(path.clone());
@@ -2763,10 +2754,11 @@ impl ZipBoxApp {
                 _ => None,
             }
         };
-        if let (Some(preview), Some(row)) = (self.sidebar_preview.as_ref(), desired.as_ref()) {
-            if preview.tab_id == tab_id && preview.row.path == row.path {
-                return;
-            }
+        if let (Some(preview), Some(row)) = (self.sidebar_preview.as_ref(), desired.as_ref())
+            && preview.tab_id == tab_id
+            && preview.row.path == row.path
+        {
+            return;
         }
         let Some(row) = desired else {
             if self.sidebar_preview.take().is_some() {

@@ -59,7 +59,7 @@ pub fn prepare_source(path: &Path) -> EngineResult<PreparedSource> {
                 .prefix("zipbox-volumes-")
                 .tempdir()?,
         );
-        let target = temp.path().join(&base_name);
+        let target = temp.path().join(base_name);
         let mut out = std::fs::File::create(&target)?;
         for (_, part) in &parts {
             let mut input = std::fs::File::open(part)?;

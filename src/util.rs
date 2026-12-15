@@ -272,19 +272,19 @@ pub(crate) fn search_highlight_ranges(text: &str, lowercase_query: &str) -> Vec<
     matches.sort_unstable_by_key(|range| range.start);
 
     // Lowercasing can change byte offsets, including within a single character.
-    let offsets: Vec<_> = (!text.is_ascii())
-        .then(|| {
-            let mut offset = 0;
-            text.char_indices()
-                .map(|(start, character)| {
-                    let pair = (start, offset);
-                    offset += character.to_lowercase().map(char::len_utf8).sum::<usize>();
-                    pair
-                })
-                .chain(std::iter::once((text.len(), lowercase.len())))
-                .collect()
-        })
-        .unwrap_or_default();
+    let offsets: Vec<_> = if text.is_ascii() {
+        Vec::new()
+    } else {
+        let mut offset = 0;
+        text.char_indices()
+            .map(|(start, character)| {
+                let pair = (start, offset);
+                offset += character.to_lowercase().map(char::len_utf8).sum::<usize>();
+                pair
+            })
+            .chain(std::iter::once((text.len(), lowercase.len())))
+            .collect()
+    };
     let mut highlights: Vec<Range<usize>> = Vec::new();
     for mut range in matches {
         if !offsets.is_empty() {

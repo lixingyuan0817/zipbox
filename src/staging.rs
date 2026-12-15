@@ -423,7 +423,7 @@ fn schedule_pending_extract(store: Entity<StagingStore>, cx: &mut App) {
             store.session.is_some() && store.job.is_none()
         });
         if pending {
-            let _ = store.update(cx, |store, cx| {
+            store.update(cx, |store, cx| {
                 if let Some(session) = store.session.take() {
                     store.begin_extract(session, cx);
                 }
@@ -446,7 +446,7 @@ fn schedule_drop_fallback(store: Entity<StagingStore>, cx: &mut App) {
                 && store.session.is_none()
         });
         if hide {
-            let _ = store.update(cx, |store, cx| {
+            store.update(cx, |store, cx| {
                 store.presentation = IslandPresentation::Hidden;
                 store.feed_chomp = false;
                 store.feed_generation = store.feed_generation.wrapping_add(1);
