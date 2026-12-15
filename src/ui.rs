@@ -193,6 +193,9 @@ impl Render for ZipBoxApp {
         {
             view = view.child(self.render_toast(window, cx));
         }
+        if self.job_panel_open {
+            view = view.child(self.render_job_panel(window, cx));
+        }
         if self.modal.is_some() {
             view = view.child(self.render_modal(window, cx));
         }
@@ -1647,7 +1650,7 @@ impl ZipBoxApp {
                 .pl(px(4.0))
                 .child(description),
         );
-        if let Some(job) = &self.job {
+        if let Some(job) = self.primary_job() {
             return content.child(self.render_job_status(job, cx));
         }
         if let Some(output) = &state.output {
@@ -2011,10 +2014,19 @@ impl ZipBoxApp {
             .lock()
             .map(|value| value.clone())
             .unwrap_or_default();
+        let queued = !job.running;
         let percent = progress.fraction() * 100.0;
+        let job_id = job.id;
+        let title = if job.cancelling {
+            "正在取消任务…".to_string()
+        } else if queued {
+            format!("{}（等待中）", job.title)
+        } else {
+            job.title.clone()
+        };
         h_flex()
-            .id("archive-job-status")
-            .w_full()
+            .id(("archive-job-status", job_id))
+            .flex_1()
             .min_w_0()
             .gap(px(12.0))
             .items_center()
@@ -2028,11 +2040,7 @@ impl ZipBoxApp {
                     .truncate()
                     .font_medium()
                     .text_color(palette.text)
-                    .child(if job.cancelling {
-                        "正在取消任务…".to_string()
-                    } else {
-                        job.title.clone()
-                    }),
+                    .child(title),
             )
             .child(
                 div()
@@ -2041,7 +2049,9 @@ impl ZipBoxApp {
                     .truncate()
                     .text_color(palette.secondary)
                     .font_features(tabular_numbers())
-                    .child({
+                    .child(if queued {
+                        "等待空闲任务槽…".to_string()
+                    } else {
                         let current = if progress.current.is_empty() {
                             "处理中…".to_string()
                         } else {
@@ -2059,11 +2069,11 @@ impl ZipBoxApp {
             )
             .child(
                 div().w(px(112.0)).flex_shrink_0().child(
-                    Progress::new(("job-progress", job.id))
+                    Progress::new(("job-progress", job_id))
                         .small()
                         .color(palette.control)
-                        .value(percent)
-                        .loading(progress.total == 0)
+                        .value(if queued { 0.0 } else { percent })
+                        .loading(!queued && progress.total == 0)
                         .accessibility_label(job.title.clone()),
                 ),
             )
@@ -2073,18 +2083,215 @@ impl ZipBoxApp {
                     .flex_shrink_0()
                     .text_right()
                     .font_features(tabular_numbers())
-                    .when(progress.total > 0, |this| {
+                    .when(!queued && progress.total > 0, |this| {
                         this.child(format!("{percent:.0}%"))
                     }),
             )
             .child(
-                kit_button("job-cancel")
+                kit_button(("job-cancel", job_id))
                     .ghost()
                     .small()
                     .disabled(job.cancelling)
                     .label("取消任务")
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| this.cancel_job_id(job_id, cx))),
             )
+    }
+
+    fn render_job_panel(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let palette = self.palette;
+        let mut body = v_flex().gap(px(8.0));
+        if self.jobs.is_empty() && self.finished_jobs.is_empty() {
+            body = body.child(form_message("暂无后台任务", palette.secondary));
+        }
+        for job in &self.jobs {
+            let progress = job
+                .progress
+                .lock()
+                .map(|value| value.clone())
+                .unwrap_or_default();
+            let percent = progress.fraction() * 100.0;
+            let status = if job.cancelling {
+                "正在取消…".to_string()
+            } else if !job.running {
+                "等待中".to_string()
+            } else if progress.total > 0 {
+                format!("{percent:.0}%")
+            } else {
+                "处理中…".to_string()
+            };
+            let job_id = job.id;
+            let current = if !job.running {
+                "等待空闲任务槽…".to_string()
+            } else if progress.current.is_empty() {
+                "处理中…".to_string()
+            } else if progress.files_total > 0 {
+                format!(
+                    "{}/{} · {}",
+                    progress.files_done, progress.files_total, progress.current
+                )
+            } else {
+                progress.current
+            };
+            body = body.child(
+                v_flex()
+                    .id(("job-panel-item", job_id))
+                    .gap(px(5.0))
+                    .p(px(8.0))
+                    .rounded(px(RADIUS_CONTROL))
+                    .bg(palette.hover)
+                    .child(
+                        h_flex()
+                            .gap(px(8.0))
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(TEXT_CAPTION))
+                                    .font_medium()
+                                    .text_color(palette.text)
+                                    .child(job.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(palette.secondary)
+                                    .child(status),
+                            )
+                            .child(
+                                kit_button(("job-panel-cancel", job_id))
+                                    .ghost()
+                                    .small()
+                                    .disabled(job.cancelling)
+                                    .label("取消")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.cancel_job_id(job_id, cx)
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(palette.secondary)
+                            .child(current),
+                    )
+                    .when(job.running && !job.cancelling, |item| {
+                        item.child(
+                            div().w_full().child(
+                                Progress::new(("job-panel-progress", job_id))
+                                    .small()
+                                    .color(palette.control)
+                                    .value(percent)
+                                    .loading(progress.total == 0)
+                                    .accessibility_label(job.title.clone()),
+                            ),
+                        )
+                    }),
+            );
+        }
+        if !self.finished_jobs.is_empty() {
+            body = body.child(
+                h_flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .pt(px(2.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(palette.secondary)
+                            .child("最近完成"),
+                    )
+                    .child(
+                        kit_button("job-panel-clear")
+                            .ghost()
+                            .small()
+                            .label("清除记录")
+                            .on_click(cx.listener(|this, _, _, cx| this.clear_finished_jobs(cx))),
+                    ),
+            );
+            for job in &self.finished_jobs {
+                let (icon, color) = match job.outcome {
+                    JobOutcome::Success => (AppIcon::Check, palette.success),
+                    JobOutcome::Failed => (AppIcon::CircleAlert, palette.danger),
+                    JobOutcome::Cancelled => (AppIcon::X, palette.secondary),
+                };
+                body = body.child(
+                    h_flex()
+                        .gap(px(6.0))
+                        .items_start()
+                        .px(px(2.0))
+                        .child(Icon::new(icon).size(px(12.0)).text_color(color))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(TEXT_CAPTION))
+                                        .text_color(palette.text)
+                                        .child(job.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(palette.secondary)
+                                        .child(job.summary.clone()),
+                                ),
+                        ),
+                );
+            }
+        }
+        popover_surface(palette)
+            .id("job-panel")
+            .v_flex()
+            .absolute()
+            .right(px(WORKSPACE_GUTTER))
+            .bottom(px(38.0))
+            .w(px(374.0))
+            .max_h(px(360.0))
+            .p(px(10.0))
+            .gap(px(8.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_medium()
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(palette.text)
+                            .child(format!("后台任务（{}）", self.jobs.len())),
+                    )
+                    .child(
+                        icon_button("job-panel-close", AppIcon::X, "关闭任务面板").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.job_panel_open = false;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("job-panel-list")
+                    .min_h_0()
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+            .into_any_element()
     }
 
     fn render_toast(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2811,7 +3018,7 @@ impl ZipBoxApp {
                         kit_button("quicklook-open-inner")
                             .primary()
                             .label("关闭预览并浏览")
-                            .disabled(self.job.is_some())
+                            .disabled(self.has_jobs())
                             .icon(Icon::new(AppIcon::FolderOpen).size(px(14.0)))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.browse_quick_look_archive(window, cx)
@@ -2874,8 +3081,11 @@ impl ZipBoxApp {
                     .into_any_element(),
             }
         };
+        let quicklook_job = quicklook
+            .save_job
+            .and_then(|id| self.jobs.iter().find(|job| job.id == id));
         let dirty = quicklook.dirty(cx);
-        let busy = self.job.is_some();
+        let busy = quicklook_job.is_some();
         let (status, status_color) = if saving {
             ("正在保存到压缩包…".into(), palette.secondary)
         } else if busy {
@@ -2936,7 +3146,8 @@ impl ZipBoxApp {
                     .text_color(status_color)
                     .child(status),
             )
-            .child(if let Some(job) = &self.job {
+            .child(if let Some(job) = quicklook_job {
+                let job_id = job.id;
                 kit_button("quicklook-cancel-job")
                     .small()
                     .disabled(job.cancelling)
@@ -2945,7 +3156,7 @@ impl ZipBoxApp {
                     } else {
                         "取消任务"
                     })
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.cancel_job_id(job_id, cx)))
                     .into_any_element()
             } else if edit.is_some() {
                 h_flex()

@@ -601,7 +601,7 @@ impl ZipBoxApp {
                 }
             }
         } else {
-            let opening = self.job.is_some() || self.modal.is_some();
+            let opening = self.has_jobs() || self.modal.is_some();
             let message = state
                 .open_error
                 .as_ref()
@@ -1178,9 +1178,33 @@ impl ZipBoxApp {
             .text_size(px(TEXT_CAPTION))
             .text_color(palette.secondary);
         if self.quicklook.is_none()
-            && let Some(job) = &self.job
+            && let Some(job) = self.primary_job()
         {
-            return bar.child(self.render_job_status(job, cx));
+            let others = self.jobs.len().saturating_sub(1);
+            return bar
+                .child(self.render_job_status(job, cx))
+                .when(others > 0, |bar| {
+                    bar.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(palette.secondary)
+                            .child(format!("另有 {others} 个任务")),
+                    )
+                })
+                .child(
+                    kit_button("jobs-toggle")
+                        .ghost()
+                        .small()
+                        .label(if self.job_panel_open {
+                            "收起任务"
+                        } else {
+                            "任务列表"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.job_panel_open = !this.job_panel_open;
+                            cx.notify();
+                        })),
+                );
         }
         let Some(tab) = self.active_tab() else {
             return bar;
@@ -1287,6 +1311,25 @@ impl ZipBoxApp {
                     reveal_in_file_manager(&tab.stack[0].archive.display_path);
                 }
             })),
+        )
+        .when(
+            !self.finished_jobs.is_empty() || self.job_panel_open,
+            |bar| {
+                bar.child(
+                    kit_button("jobs-history-toggle")
+                        .ghost()
+                        .small()
+                        .label(if self.job_panel_open {
+                            "收起任务"
+                        } else {
+                            "任务记录"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.job_panel_open = !this.job_panel_open;
+                            cx.notify();
+                        })),
+                )
+            },
         )
     }
 }

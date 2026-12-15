@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -57,6 +56,8 @@ actions!(
 const THUMBNAIL_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const THUMBNAIL_BATCH: usize = 80;
 const MAX_UNDO_HISTORY: usize = 10;
+const MAX_CONCURRENT_JOBS: usize = 2;
+const MAX_FINISHED_JOBS: usize = 8;
 
 fn is_dark_appearance(appearance: WindowAppearance) -> bool {
     matches!(
@@ -408,12 +409,34 @@ pub(crate) struct ToastState {
     pub closing: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JobOutcome {
+    Success,
+    Failed,
+    Cancelled,
+}
+
+pub(crate) struct FinishedJob {
+    pub title: String,
+    pub outcome: JobOutcome,
+    pub summary: String,
+}
+
 pub(crate) struct JobState {
     pub id: u64,
     pub title: String,
     pub progress: Arc<Mutex<ProgressUpdate>>,
     pub cancel: Arc<AtomicBool>,
     pub cancelling: bool,
+    pub running: bool,
+    pub exclusive: bool,
+}
+
+type JobStart = Box<dyn FnOnce(&mut ZipBoxApp, &Window, &mut Context<ZipBoxApp>)>;
+
+struct QueuedJob {
+    id: u64,
+    start: JobStart,
 }
 
 #[derive(Clone)]
@@ -465,6 +488,7 @@ pub(crate) struct QuickLookState {
     pub error: Option<String>,
     pub edit: Option<QuickLookEdit>,
     pub saved: bool,
+    pub save_job: Option<u64>,
     writable: bool,
 }
 
@@ -921,8 +945,10 @@ pub(crate) struct ZipBoxApp {
     pub(crate) toast: Option<ToastState>,
     toast_task: Option<Task<()>>,
     toast_generation: u64,
-    pub(crate) job: Option<JobState>,
-    job_task: Option<Task<()>>,
+    pub(crate) jobs: Vec<JobState>,
+    queued_jobs: VecDeque<QueuedJob>,
+    pub(crate) finished_jobs: VecDeque<FinishedJob>,
+    pub(crate) job_panel_open: bool,
     next_job_id: u64,
     next_tab_id: u64,
     pub(crate) open_queue: VecDeque<PathBuf>,
@@ -1032,8 +1058,10 @@ impl ZipBoxApp {
             toast: None,
             toast_task: None,
             toast_generation: 0,
-            job: None,
-            job_task: None,
+            jobs: Vec::new(),
+            queued_jobs: VecDeque::new(),
+            finished_jobs: VecDeque::new(),
+            job_panel_open: false,
             next_job_id: 1,
             next_tab_id: 1,
             open_queue: VecDeque::new(),
@@ -1977,7 +2005,7 @@ impl ZipBoxApp {
     }
 
     fn start_next_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.job.is_some() || self.quicklook.is_some() {
+        if self.has_jobs() || self.quicklook.is_some() {
             return;
         }
         let Some(path) = self.open_queue.pop_front() else {
@@ -2249,6 +2277,21 @@ impl ZipBoxApp {
         cx.notify();
     }
 
+    pub(crate) fn has_jobs(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
+    pub(crate) fn has_exclusive_jobs(&self) -> bool {
+        self.jobs.iter().any(|job| job.exclusive)
+    }
+
+    pub(crate) fn primary_job(&self) -> Option<&JobState> {
+        self.jobs
+            .iter()
+            .find(|job| job.running)
+            .or_else(|| self.jobs.first())
+    }
+
     fn run_job<T, F, H>(
         &mut self,
         window: &Window,
@@ -2261,89 +2304,201 @@ impl ZipBoxApp {
         F: FnOnce(Arc<Mutex<ProgressUpdate>>, Arc<AtomicBool>) -> EngineResult<T> + Send + 'static,
         H: FnOnce(&mut Self, EngineResult<T>, &mut Window, &mut Context<Self>) + 'static,
     {
-        if self.job.is_some() {
+        let _ = self.enqueue_job(window, cx, title, false, work, on_done);
+    }
+
+    fn run_exclusive_job<T, F, H>(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        title: impl Into<String>,
+        work: F,
+        on_done: H,
+    ) -> u64
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<Mutex<ProgressUpdate>>, Arc<AtomicBool>) -> EngineResult<T> + Send + 'static,
+        H: FnOnce(&mut Self, EngineResult<T>, &mut Window, &mut Context<Self>) + 'static,
+    {
+        self.enqueue_job(window, cx, title, true, work, on_done)
+    }
+
+    fn enqueue_job<T, F, H>(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        title: impl Into<String>,
+        exclusive: bool,
+        work: F,
+        on_done: H,
+    ) -> u64
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<Mutex<ProgressUpdate>>, Arc<AtomicBool>) -> EngineResult<T> + Send + 'static,
+        H: FnOnce(&mut Self, EngineResult<T>, &mut Window, &mut Context<Self>) + 'static,
+    {
+        if exclusive {
+            if self.has_jobs() {
+                self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+                return 0;
+            }
+        } else if self.has_exclusive_jobs() {
             self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
-            return;
+            return 0;
         }
         self.next_job_id += 1;
         let job_id = self.next_job_id;
+        let title = title.into();
         let progress = Arc::new(Mutex::new(ProgressUpdate {
             current: "准备中…".to_string(),
             ..Default::default()
         }));
         let cancel = Arc::new(AtomicBool::new(false));
-        self.job = Some(JobState {
+        self.jobs.push(JobState {
             id: job_id,
-            title: title.into(),
+            title: title.clone(),
             progress: progress.clone(),
             cancel: cancel.clone(),
             cancelling: false,
+            running: false,
+            exclusive,
         });
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(progress, cancel)))
+        let start: JobStart = Box::new(move |this, window, cx| {
+            if let Some(job) = this.jobs.iter_mut().find(|job| job.id == job_id) {
+                job.running = true;
+            }
+            let (sender, receiver) = futures::channel::oneshot::channel();
+            let worker_progress = progress;
+            let worker_cancel = cancel.clone();
+            std::thread::spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    work(worker_progress, worker_cancel)
+                }))
+                .unwrap_or_else(|_| Err(EngineError::message("任务意外中止")));
+                let _ = sender.send(result);
+            });
+            let done_title = title;
+            cx.spawn_in(window, async move |this, cx| {
+                let result = receiver
+                    .await
                     .unwrap_or_else(|_| Err(EngineError::message("任务意外中止")));
-            let _ = sender.send(result);
-        });
-        let task = cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(85))
-                    .await;
-                match receiver.try_recv() {
-                    Ok(result) => {
-                        let _ = cx.update(|window, app| {
-                            let _ = this.update(app, |this, cx| {
-                                if this.job.as_ref().map(|job| job.id) == Some(job_id) {
-                                    this.job = None;
-                                }
-                                if let Err(error) = &result
-                                    && (this.archive_window.is_none()
-                                        || this.active_tab().is_some())
-                                {
-                                    match error {
-                                        EngineError::Cancelled => {
-                                            this.show_toast("操作已取消", ToastKind::Info, cx)
-                                        }
-                                        EngineError::PasswordRequired
-                                        | EngineError::WrongPassword => {}
-                                        other => this.show_toast(
-                                            format!("任务失败：{other}"),
-                                            ToastKind::Error,
-                                            cx,
-                                        ),
-                                    }
-                                }
-                                on_done(this, result, window, cx);
-                                cx.notify();
-                            });
+                let _ = cx.update(|window, app| {
+                    let _ = this.update(app, |this, cx| {
+                        let title = this
+                            .jobs
+                            .iter()
+                            .find(|job| job.id == job_id)
+                            .map(|job| job.title.clone())
+                            .unwrap_or(done_title);
+                        let outcome = match &result {
+                            Ok(_) => JobOutcome::Success,
+                            Err(EngineError::Cancelled) => JobOutcome::Cancelled,
+                            Err(_) => JobOutcome::Failed,
+                        };
+                        let summary = match &result {
+                            Ok(_) => "已完成".to_string(),
+                            Err(EngineError::Cancelled) => "已取消".to_string(),
+                            Err(error) => error.to_string(),
+                        };
+                        this.jobs.retain(|job| job.id != job_id);
+                        this.finished_jobs.push_front(FinishedJob {
+                            title,
+                            outcome,
+                            summary,
                         });
+                        while this.finished_jobs.len() > MAX_FINISHED_JOBS {
+                            this.finished_jobs.pop_back();
+                        }
+                        if let Err(error) = &result
+                            && (this.archive_window.is_none() || this.active_tab().is_some())
+                        {
+                            match error {
+                                EngineError::Cancelled => {
+                                    this.show_toast("操作已取消", ToastKind::Info, cx)
+                                }
+                                EngineError::PasswordRequired | EngineError::WrongPassword => {}
+                                other => this.show_toast(
+                                    format!("任务失败：{other}"),
+                                    ToastKind::Error,
+                                    cx,
+                                ),
+                            }
+                        }
+                        on_done(this, result, window, cx);
+                        this.pump_jobs(window, cx);
+                        if this.jobs.is_empty() && !this.open_queue.is_empty() {
+                            this.start_next_open(window, cx);
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(90))
+                        .await;
+                    let alive = this
+                        .update(cx, |this, cx| {
+                            let running =
+                                this.jobs.iter().any(|job| job.id == job_id && job.running);
+                            if running {
+                                cx.notify();
+                            }
+                            running
+                        })
+                        .unwrap_or(false);
+                    if !alive {
                         break;
                     }
-                    Err(mpsc::TryRecvError::Empty) => {
-                        let _ = cx.update(|_window, app| {
-                            let _ = this.update(app, |this, cx| {
-                                if this.job.as_ref().map(|job| job.id) == Some(job_id) {
-                                    cx.notify();
-                                }
-                            });
-                        });
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => break,
                 }
-            }
+            })
+            .detach();
         });
-        self.job_task = Some(task);
+        self.queued_jobs.push_back(QueuedJob { id: job_id, start });
+        self.pump_jobs(window, cx);
+        job_id
+    }
+
+    fn pump_jobs(&mut self, window: &Window, cx: &mut Context<Self>) {
+        while self.jobs.iter().filter(|job| job.running).count() < MAX_CONCURRENT_JOBS {
+            let Some(queued) = self.queued_jobs.pop_front() else {
+                break;
+            };
+            if !self.jobs.iter().any(|job| job.id == queued.id) {
+                continue;
+            }
+            (queued.start)(self, window, cx);
+        }
+    }
+
+    pub fn cancel_job_id(&mut self, job_id: u64, cx: &mut Context<Self>) {
+        let Some(index) = self.jobs.iter().position(|job| job.id == job_id) else {
+            return;
+        };
+        if self.jobs[index].running {
+            self.jobs[index].cancelling = true;
+            self.jobs[index].cancel.store(true, Ordering::Relaxed);
+        } else {
+            let job = self.jobs.remove(index);
+            job.cancel.store(true, Ordering::Relaxed);
+            self.queued_jobs.retain(|queued| queued.id != job_id);
+            self.finished_jobs.push_front(FinishedJob {
+                title: job.title,
+                outcome: JobOutcome::Cancelled,
+                summary: "已取消".to_string(),
+            });
+            while self.finished_jobs.len() > MAX_FINISHED_JOBS {
+                self.finished_jobs.pop_back();
+            }
+        }
         cx.notify();
     }
 
-    pub fn cancel_job(&mut self, cx: &mut Context<Self>) {
-        if let Some(job) = &mut self.job {
-            job.cancelling = true;
-            job.cancel.store(true, Ordering::Relaxed);
-            cx.notify();
-        }
+    pub fn clear_finished_jobs(&mut self, cx: &mut Context<Self>) {
+        self.finished_jobs.clear();
+        cx.notify();
     }
 
     pub fn selection_summary(&self) -> (usize, u64) {
@@ -2989,7 +3144,7 @@ impl ZipBoxApp {
         if self.quicklook.is_some() || self.modal.is_some() {
             return;
         }
-        if self.job.is_some() {
+        if self.has_jobs() {
             self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
             return;
         }
@@ -3036,6 +3191,7 @@ impl ZipBoxApp {
             error: None,
             edit: None,
             saved: false,
+            save_job: None,
             writable,
         });
         self.quicklook_task = None;
@@ -3082,7 +3238,7 @@ impl ZipBoxApp {
         let Some(quicklook) = &self.quicklook else {
             return;
         };
-        if !quicklook.can_edit() || quicklook.edit.is_some() || self.job.is_some() {
+        if !quicklook.can_edit() || quicklook.edit.is_some() || self.has_jobs() {
             return;
         }
         let Some((content, _)) = quicklook.editable_text() else {
@@ -3111,7 +3267,7 @@ impl ZipBoxApp {
             return;
         };
         let Some(edit) = &quicklook.edit else { return };
-        if self.modal.is_some() || self.job.is_some() || !quicklook.dirty(cx) {
+        if self.modal.is_some() || self.has_jobs() || !quicklook.dirty(cx) {
             return;
         }
         let tab_id = quicklook.tab_id;
@@ -3169,7 +3325,7 @@ impl ZipBoxApp {
             edit.saving = true;
             edit.error = None;
         }
-        self.run_job(
+        let job_id = self.run_exclusive_job(
             window,
             cx,
             "正在保存到压缩包",
@@ -3198,6 +3354,7 @@ impl ZipBoxApp {
                 let Some(quicklook) = &mut this.quicklook else {
                     return;
                 };
+                quicklook.save_job = None;
                 match result {
                     Ok((archive, saved, size)) => {
                         let archive = Arc::new(archive);
@@ -3237,6 +3394,11 @@ impl ZipBoxApp {
                 this.focus_quick_look(window, cx);
             },
         );
+        if job_id != 0
+            && let Some(quicklook) = &mut self.quicklook
+        {
+            quicklook.save_job = Some(job_id);
+        }
     }
 
     fn focus_quick_look(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3251,7 +3413,7 @@ impl ZipBoxApp {
         let Some(quicklook) = &self.quicklook else {
             return;
         };
-        if self.modal.is_some() || self.job.is_some() {
+        if self.modal.is_some() || self.has_jobs() {
             return;
         }
         if quicklook.dirty(cx) {
@@ -4002,9 +4164,7 @@ impl EventEmitter<()> for ZipBoxApp {}
 
 impl Drop for ZipBoxApp {
     fn drop(&mut self) {
-        if self.compression.is_some()
-            && let Some(job) = &self.job
-        {
+        for job in &self.jobs {
             job.cancel.store(true, Ordering::Relaxed);
         }
     }
@@ -4153,7 +4313,7 @@ impl ZipBoxApp {
     }
 
     pub fn submit_extract(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.job.is_some() {
+        if self.has_exclusive_jobs() {
             self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
             return;
         }
@@ -4348,7 +4508,7 @@ impl ZipBoxApp {
 
     pub(crate) fn can_accept_file_drop(&self) -> bool {
         self.archive_window.is_some()
-            && self.job.is_none()
+            && !self.has_jobs()
             && self.modal.is_none()
             && self.quicklook.is_none()
             && self.file_picker.is_none()
@@ -4377,7 +4537,7 @@ impl ZipBoxApp {
             cx.notify();
             return;
         }
-        if self.job.is_some() {
+        if self.has_jobs() {
             self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
             return;
         }
@@ -4468,7 +4628,7 @@ impl ZipBoxApp {
         let backup_for_done = backup_path;
         let password_for_job = password.clone();
         let password_for_done = password;
-        self.run_job(
+        self.run_exclusive_job(
             window,
             cx,
             title,
@@ -4629,7 +4789,7 @@ impl ZipBoxApp {
     }
 
     pub fn submit_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.job.is_some() {
+        if self.has_jobs() {
             self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
             return;
         }
@@ -4689,7 +4849,7 @@ impl ZipBoxApp {
     }
 
     pub fn submit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.job.is_some() {
+        if self.has_jobs() {
             self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
             return;
         }
@@ -4848,7 +5008,7 @@ impl ZipBoxApp {
     }
 
     pub fn submit_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.job.is_some() {
+        if self.has_jobs() {
             self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
             return;
         }
@@ -4931,7 +5091,7 @@ impl ZipBoxApp {
     }
 
     pub fn submit_batch_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.job.is_some() {
+        if self.has_jobs() {
             self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
             return;
         }
@@ -5093,7 +5253,7 @@ impl ZipBoxApp {
     }
 
     fn undo_last_edit(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.job.is_some() {
+        if self.has_jobs() {
             self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
             return;
         }
@@ -5125,7 +5285,7 @@ impl ZipBoxApp {
         let backup_for_done = backup;
         let password_for_job = password.clone();
         let password_for_done = password;
-        self.run_job(
+        self.run_exclusive_job(
             window,
             cx,
             "正在撤销编辑",
@@ -5371,6 +5531,10 @@ impl ZipBoxApp {
     }
 
     pub fn save_archive_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_jobs() {
+            self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+            return;
+        }
         let Some(tab) = self.active_tab() else {
             return;
         };
@@ -5405,7 +5569,7 @@ impl ZipBoxApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.run_job(
+        self.run_exclusive_job(
             window,
             cx,
             "正在另存为",
@@ -5514,7 +5678,7 @@ impl ZipBoxApp {
     }
 
     pub fn submit_convert(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.job.is_some() {
+        if self.has_exclusive_jobs() {
             self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
             return;
         }
@@ -5642,7 +5806,7 @@ impl ZipBoxApp {
     }
 
     pub fn test_archive(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.job.is_some() {
+        if self.has_exclusive_jobs() {
             self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
             return;
         }
@@ -5718,13 +5882,16 @@ impl ZipBoxApp {
     }
 
     pub(crate) fn submit_compression(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.has_jobs() {
+            return;
+        }
         let Some(state) = &mut self.compression else {
             return;
         };
         let Some(draft) = &mut state.draft else {
             return;
         };
-        if self.job.is_some() || state.output.is_some() {
+        if state.output.is_some() {
             return;
         }
         let name = draft.name.read(cx).value();
@@ -6402,7 +6569,7 @@ impl ZipBoxApp {
         let Some(quicklook) = &self.quicklook else {
             return;
         };
-        if self.job.is_some() || self.modal.is_some() || !quicklook.entry.is_archive() {
+        if self.has_jobs() || self.modal.is_some() || !quicklook.entry.is_archive() {
             return;
         }
         let (tab_id, path) = (quicklook.tab_id, quicklook.entry.path.clone());
