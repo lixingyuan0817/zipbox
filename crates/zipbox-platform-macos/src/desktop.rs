@@ -693,7 +693,7 @@ mod tests {
         let create_event = |event_id: [u8; 4]| -> Retained<NSAppleEventDescriptor> {
             unsafe {
                 msg_send![
-                    &*NSAppleEventDescriptor::class(),
+                    NSAppleEventDescriptor::class(),
                     appleEventWithEventClass: u32::from_be_bytes(*b"aevt"),
                     eventID: u32::from_be_bytes(event_id),
                     targetDescriptor: &*NSAppleEventDescriptor::currentProcessDescriptor(),
