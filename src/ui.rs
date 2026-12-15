@@ -193,7 +193,11 @@ impl Render for ZipBoxApp {
         {
             view = view.child(self.render_toast(window, cx));
         }
-        if self.job_panel_open {
+        if self.job_panel_open
+            && self.quicklook.is_none()
+            && self.modal.is_none()
+            && self.file_picker.is_none()
+        {
             view = view.child(self.render_job_panel(window, cx));
         }
         if self.modal.is_some() {

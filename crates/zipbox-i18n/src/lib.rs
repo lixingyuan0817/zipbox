@@ -1312,6 +1312,17 @@ mod tests {
     }
 
     #[test]
+    fn english_catalog_keeps_placeholder_counts() {
+        for (zh, en) in EN.iter() {
+            assert_eq!(
+                zh.matches("{}").count(),
+                en.matches("{}").count(),
+                "placeholder mismatch for {zh:?} => {en:?}"
+            );
+        }
+    }
+
+    #[test]
     fn template_fill_replaces_placeholders_in_order() {
         assert_eq!(
             fill_template("saved {} items to {}", &["3", "out"]),

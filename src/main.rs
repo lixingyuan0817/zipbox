@@ -113,6 +113,7 @@ fn main() {
         }
     };
     let settings = settings::Settings::load();
+    zipbox_i18n::set_language(settings.language.resolve(platform::system_language()));
     let appearance = settings.appearance;
 
     let app = gpui_kit::application().with_assets(ZipBoxAssets);
