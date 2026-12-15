@@ -906,7 +906,7 @@ fn extract_zip(
     Ok(report)
 }
 
-fn map_zip_error(error: zip::result::ZipError, had_password: bool) -> EngineError {
+pub(super) fn map_zip_error(error: zip::result::ZipError, had_password: bool) -> EngineError {
     let text = error.to_string().to_ascii_lowercase();
     if text.contains("password") || text.contains("crc") || text.contains("decrypt") {
         if had_password {
@@ -919,7 +919,7 @@ fn map_zip_error(error: zip::result::ZipError, had_password: bool) -> EngineErro
     }
 }
 
-fn map_7z_error(error: sevenz_rust2::Error, had_password: bool) -> EngineError {
+pub(super) fn map_7z_error(error: sevenz_rust2::Error, had_password: bool) -> EngineError {
     match error {
         sevenz_rust2::Error::PasswordRequired => EngineError::PasswordRequired,
         sevenz_rust2::Error::MaybeBadPassword(_) => {

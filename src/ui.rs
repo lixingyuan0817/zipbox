@@ -305,6 +305,7 @@ impl ZipBoxApp {
         let can_delete = self
             .active_tab()
             .is_some_and(|tab| tab.editable() && !tab.selection.is_empty());
+        let can_convert = self.active_tab().is_some_and(|tab| tab.editable());
         let focused_control = self
             .window_control_focus
             .iter()
@@ -520,6 +521,22 @@ impl ZipBoxApp {
                                     )
                                 })
                         })
+                        .child(
+                            kit_button("titlebar-convert")
+                                .ghost()
+                                .compact()
+                                .size(px(26.0))
+                                .rounded_full()
+                                .icon(Icon::new(AppIcon::ArrowUpDown).size(px(16.0)))
+                                .disabled(!can_convert)
+                                .tooltip("转换格式…")
+                                .accessibility_label("转换格式")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(tab_id) = title_tab_id {
+                                        this.open_convert_dialog(tab_id, window, cx);
+                                    }
+                                })),
+                        )
                         .child(
                             kit_button("titlebar-delete")
                                 .ghost()
@@ -1505,6 +1522,26 @@ fn render_file_picker_row(
         .into_any_element()
 }
 
+fn convert_format_item(
+    weak: WeakEntity<ZipBoxApp>,
+    format: zipbox_engine::CreateFormat,
+    checked: bool,
+    disabled: bool,
+) -> PopupMenuItem {
+    PopupMenuItem::new(format.label())
+        .checked(checked)
+        .disabled(disabled)
+        .on_click(move |_, _, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(Modal::Convert(modal)) = &mut this.modal {
+                    modal.format = format;
+                    modal.error = None;
+                    cx.notify();
+                }
+            });
+        })
+}
+
 fn compression_format_item(
     weak: WeakEntity<ZipBoxApp>,
     format: zipbox_engine::CreateFormat,
@@ -2340,7 +2377,7 @@ impl ZipBoxApp {
                     .is_some_and(|tab| tab.selection.contains(&row.path));
                 let can_undo = self
                     .active_tab()
-                    .is_some_and(|tab| tab.undo_backup.is_some());
+                    .is_some_and(|tab| !tab.undo_history.is_empty());
                 if !row.is_dir {
                     items.push(context_item(
                         "ctx-quicklook",
@@ -2461,6 +2498,19 @@ impl ZipBoxApp {
                     cx.listener(|this, _, window, cx| {
                         this.menu = None;
                         this.add_files_to_archive(window, cx);
+                    }),
+                ));
+                items.push(context_item(
+                    "ctx-convert",
+                    "转换格式…",
+                    AppIcon::ArrowUpDown,
+                    None,
+                    MenuItemState::enabled(can_edit),
+                    cx.listener(|this, _, window, cx| {
+                        this.menu = None;
+                        if let Some(tab_id) = this.active_tab().map(|tab| tab.id) {
+                            this.open_convert_dialog(tab_id, window, cx);
+                        }
                     }),
                 ));
                 items.push(context_item(
@@ -3414,6 +3464,7 @@ impl ZipBoxApp {
             Modal::BatchRename(modal) => {
                 self.render_batch_rename_modal(modal, viewport.height, window, cx)
             }
+            Modal::Convert(modal) => self.render_convert_modal(modal, viewport.height, window, cx),
         };
         let title = match modal {
             Modal::Extract(_) => "解压",
@@ -3423,6 +3474,7 @@ impl ZipBoxApp {
             Modal::Properties(_) => "压缩包信息",
             Modal::NewFolder(_) => "新建文件夹",
             Modal::BatchRename(_) => "批量重命名",
+            Modal::Convert(_) => "转换格式",
         };
         modal_backdrop()
             .id("modal-backdrop")
@@ -3927,6 +3979,220 @@ impl ZipBoxApp {
                 width: 420.0,
                 title: "新建文件夹",
                 subtitle: None,
+            },
+            body,
+            footer,
+            cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
+        )
+        .into_any_element()
+    }
+
+    fn render_convert_modal(
+        &self,
+        modal: &ConvertModal,
+        viewport_h: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use zipbox_engine::{CompressionLevel, CreateFormat, ZipMethod};
+        let palette = self.palette;
+        let Some(tab) = self.tab_by_id(modal.tab_id) else {
+            return div().into_any_element();
+        };
+        let archive = tab.archive().clone();
+        let format = modal.format;
+        let destination = convert_destination(&archive, format);
+        let format_weak = cx.entity().downgrade();
+        let format_button = kit_button("convert-format")
+            .label(format!("格式：{}", format.label()))
+            .dropdown_caret(true)
+            .accessibility_label("选择目标格式")
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu;
+                for candidate in [CreateFormat::Zip, CreateFormat::SevenZ] {
+                    menu = menu.item(convert_format_item(
+                        format_weak.clone(),
+                        candidate,
+                        format == candidate,
+                        false,
+                    ));
+                }
+                menu = menu.separator();
+                for candidate in [
+                    CreateFormat::Tar,
+                    CreateFormat::TarGz,
+                    CreateFormat::TarBz2,
+                    CreateFormat::TarXz,
+                    CreateFormat::TarZst,
+                ] {
+                    menu = menu.item(convert_format_item(
+                        format_weak.clone(),
+                        candidate,
+                        format == candidate,
+                        false,
+                    ));
+                }
+                menu = menu.separator();
+                for candidate in [
+                    CreateFormat::Gzip,
+                    CreateFormat::Bzip2,
+                    CreateFormat::Xz,
+                    CreateFormat::Zstd,
+                ] {
+                    menu = menu.item(convert_format_item(
+                        format_weak.clone(),
+                        candidate,
+                        format == candidate,
+                        false,
+                    ));
+                }
+                menu
+            });
+        let level = choice_group(
+            ChoiceGroupSpec {
+                id: "convert-level",
+                label: "压缩级别",
+                segment_width: 64.0,
+            },
+            [
+                ("convert-store", CompressionLevel::Store, "存储"),
+                ("convert-fast", CompressionLevel::Fast, "快速"),
+                ("convert-normal", CompressionLevel::Normal, "标准"),
+                ("convert-ultra", CompressionLevel::Ultra, "极限"),
+            ],
+            modal.level,
+            palette,
+            cx.listener(|this, level: &CompressionLevel, _, cx| {
+                if let Some(Modal::Convert(modal)) = &mut this.modal {
+                    modal.level = *level;
+                    cx.notify();
+                }
+            }),
+            window,
+            cx,
+        );
+        let method = choice_group(
+            ChoiceGroupSpec {
+                id: "convert-method",
+                label: "ZIP 算法",
+                segment_width: 88.0,
+            },
+            [
+                ("convert-method-deflate", ZipMethod::Deflate, "Deflate"),
+                ("convert-method-zstd", ZipMethod::Zstd, "Zstandard"),
+            ],
+            modal.zip_method,
+            palette,
+            cx.listener(|this, method: &ZipMethod, _, cx| {
+                if let Some(Modal::Convert(modal)) = &mut this.modal {
+                    modal.zip_method = *method;
+                    cx.notify();
+                }
+            }),
+            window,
+            cx,
+        );
+        let body = v_flex()
+            .gap(px(12.0))
+            .pt(px(2.0))
+            .child(form_message(
+                &format!(
+                    "当前压缩包：{} → {}",
+                    archive.display_name,
+                    destination.display()
+                ),
+                palette.secondary,
+            ))
+            .when_some(modal.source_password.as_ref(), |this, input| {
+                this.child(
+                    v_flex()
+                        .gap(px(4.0))
+                        .child(section_title("源压缩包密码", palette))
+                        .child(form_input(input, "源压缩包密码", None, palette)),
+                )
+            })
+            .child(
+                v_flex()
+                    .gap(px(4.0))
+                    .child(section_title("目标格式", palette))
+                    .child(format_button),
+            )
+            .child(
+                v_flex()
+                    .gap(px(4.0))
+                    .child(section_title("压缩级别", palette))
+                    .child(level),
+            )
+            .when(format == CreateFormat::Zip, |this| {
+                this.child(
+                    v_flex()
+                        .gap(px(4.0))
+                        .child(section_title("ZIP 算法", palette))
+                        .child(method),
+                )
+            })
+            .when(format.supports_password(), |this| {
+                this.child(
+                    v_flex()
+                        .gap(px(4.0))
+                        .child(section_title("加密密码", palette))
+                        .child(form_input(&modal.password, "加密密码", None, palette)),
+                )
+            })
+            .when(format.supports_split(), |this| {
+                this.child(
+                    v_flex()
+                        .gap(px(4.0))
+                        .child(section_title("分卷大小（MiB）", palette))
+                        .child(form_input(
+                            &modal.volume_mib,
+                            "分卷大小（MiB）",
+                            None,
+                            palette,
+                        )),
+                )
+            })
+            .child(toggle_row(
+                "convert-overwrite",
+                "覆盖同名文件",
+                "目标已存在时直接替换，不勾选则提示",
+                modal.overwrite,
+                false,
+                palette,
+                cx.listener(|this, enabled: &bool, _, cx| {
+                    if let Some(Modal::Convert(modal)) = &mut this.modal {
+                        modal.overwrite = *enabled;
+                        modal.error = None;
+                        cx.notify();
+                    }
+                }),
+            ))
+            .when_some(modal.error.as_deref(), |this, error| {
+                this.child(field_error("convert-error", error, palette))
+            });
+        let footer = h_flex()
+            .w_full()
+            .justify_end()
+            .gap(px(7.0))
+            .child(
+                kit_button("convert-cancel")
+                    .label("取消")
+                    .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
+            )
+            .child(
+                kit_button("convert-run")
+                    .primary()
+                    .label("开始转换")
+                    .on_click(cx.listener(|this, _, window, cx| this.submit_convert(window, cx))),
+            );
+        modal_shell(
+            palette,
+            !cx.reduce_motion(),
+            viewport_h,
+            DialogSpec {
+                width: 480.0,
+                title: "转换格式",
+                subtitle: Some(archive.display_name.clone()),
             },
             body,
             footer,

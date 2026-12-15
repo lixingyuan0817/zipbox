@@ -11,8 +11,8 @@ use tempfile::NamedTempFile;
 use walkdir::WalkDir;
 
 use super::types::{
-    EngineError, EngineResult, ProgressCallback, ProgressUpdate, normalize_entry_path,
-    system_time_to_unix,
+    EngineError, EngineResult, OpenedArchive, ProgressCallback, ProgressUpdate,
+    normalize_entry_path, system_time_to_unix,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1008,6 +1008,83 @@ enum CreateMode {
     Overwrite,
     NoClobber,
     Staged,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConvertOptions {
+    pub dest: PathBuf,
+    pub format: CreateFormat,
+    pub level: CompressionLevel,
+    pub zip_method: ZipMethod,
+    pub password: Option<String>,
+    pub split_bytes: Option<u64>,
+    pub overwrite: bool,
+}
+
+pub fn convert_archive(
+    archive: &OpenedArchive,
+    source_password: Option<&str>,
+    options: &ConvertOptions,
+    progress: ProgressCallback<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<CreateResult> {
+    if options
+        .password
+        .as_deref()
+        .is_some_and(|password| !password.is_empty())
+        && !options.format.supports_password()
+    {
+        return Err(EngineError::message("此格式不支持密码"));
+    }
+    if options.split_bytes.is_some() && !options.format.supports_split() {
+        return Err(EngineError::message("此格式不支持分卷"));
+    }
+    let temp = tempfile::Builder::new()
+        .prefix("zipbox-convert-")
+        .tempdir()?;
+    let extracted = {
+        let mut report = |update: ProgressUpdate| {
+            progress(ProgressUpdate {
+                current: format!("正在读取 {}", update.current),
+                ..update
+            });
+        };
+        super::extract::extract_archive(
+            archive,
+            temp.path(),
+            None,
+            super::extract::OverwriteMode::Overwrite,
+            source_password,
+            &mut report,
+            cancel,
+        )?
+    };
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(temp.path())?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect();
+    entries.sort();
+    if entries.is_empty() {
+        return Err(EngineError::message("压缩包为空，无法转换"));
+    }
+    let create_options = CreateOptions {
+        sources: entries,
+        dest: options.dest.clone(),
+        format: options.format,
+        level: options.level,
+        zip_method: options.zip_method,
+        password: options.password.clone(),
+        split_bytes: options.split_bytes,
+        include_hidden: true,
+        exclude_junk: false,
+    };
+    let result = if options.overwrite {
+        create_archive(&create_options, progress, cancel)?
+    } else {
+        create_archive_noclobber(&create_options, progress, cancel)?
+    };
+    let mut result = result;
+    result.warnings.extend(extracted.warnings);
+    Ok(result)
 }
 
 pub fn create_archive(

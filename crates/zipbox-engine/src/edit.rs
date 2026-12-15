@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -222,18 +222,35 @@ fn add_plan(
     plan
 }
 
-pub fn save_zip_edits(
+pub fn save_edits(
     archive: &OpenedArchive,
     edits: &ZipEdits,
     dest: &Path,
+    password: Option<&str>,
     progress: ProgressCallback<'_>,
     cancel: &AtomicBool,
 ) -> EngineResult<EditResult> {
-    if archive.format != ArchiveFormat::Zip {
-        return Err(EngineError::message("只有 ZIP 压缩包支持编辑"));
+    match archive.format {
+        ArchiveFormat::Zip => save_zip_edits(archive, edits, dest, password, progress, cancel),
+        ArchiveFormat::SevenZ => save_7z_edits(archive, edits, dest, password, progress, cancel),
+        _ => Err(EngineError::message("只有 ZIP 和 7Z 压缩包支持编辑")),
     }
-    if archive.encrypted {
-        return Err(EngineError::message("加密 ZIP 暂不支持直接编辑，请先解密"));
+}
+
+fn save_zip_edits(
+    archive: &OpenedArchive,
+    edits: &ZipEdits,
+    dest: &Path,
+    password: Option<&str>,
+    progress: ProgressCallback<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<EditResult> {
+    if archive.is_split {
+        return Err(EngineError::message("分卷压缩包暂不支持编辑"));
+    }
+    let password = password.filter(|value| !value.is_empty());
+    if archive.encrypted && password.is_none() {
+        return Err(EngineError::PasswordRequired);
     }
     let parent = dest
         .parent()
@@ -283,7 +300,20 @@ pub fn save_zip_edits(
         let source_file = File::open(&archive.physical_path)?;
         let mut source = zip::ZipArchive::new(source_file)
             .map_err(|e| EngineError::message(format!("无法读取 ZIP：{e}")))?;
+        if archive.encrypted
+            && let Some(target) = archive
+                .entries
+                .iter()
+                .find(|entry| entry.encrypted && !entry.is_dir)
+        {
+            source
+                .by_index_decrypt(target.index, password.unwrap_or("").as_bytes())
+                .map_err(|error| super::extract::map_zip_error(error, true))?;
+        }
         let mut writer = zip::ZipWriter::new(temp.as_file_mut());
+        writer
+            .set_raw_comment(source.comment().into())
+            .map_err(|e| EngineError::message(format!("写入 ZIP 注释失败：{e}")))?;
         let rename_map: HashMap<&str, &str> = edits
             .renames
             .iter()
@@ -333,7 +363,6 @@ pub fn save_zip_edits(
                 return Err(EngineError::Cancelled);
             }
             let meta = std::fs::metadata(source_path).ok();
-            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut options = zip::write::SimpleFileOptions::default()
                 .last_modified_time(zip_datetime(meta.as_ref()))
                 .large_file(
@@ -351,6 +380,9 @@ pub fn save_zip_edits(
                     .add_directory(name, options)
                     .map_err(|e| EngineError::message(format!("添加目录失败：{e}")))?;
                 continue;
+            }
+            if archive.encrypted {
+                options = options.with_aes_encryption(zip::AesMode::Aes256, password.unwrap_or(""));
             }
             writer
                 .start_file(name, options)
@@ -460,16 +492,53 @@ pub fn save_zip_edits(
     })
 }
 
-pub fn replace_zip_entry(
+pub fn replace_entry(
     archive: &OpenedArchive,
     entry: &ArchiveEntry,
     expected: &[u8],
     replacement: &[u8],
+    password: Option<&str>,
+    progress: ProgressCallback<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<OpenedArchive> {
+    match archive.format {
+        ArchiveFormat::Zip => replace_zip_entry(
+            archive,
+            entry,
+            expected,
+            replacement,
+            password,
+            progress,
+            cancel,
+        ),
+        ArchiveFormat::SevenZ => replace_7z_entry(
+            archive,
+            entry,
+            expected,
+            replacement,
+            password,
+            progress,
+            cancel,
+        ),
+        _ => Err(EngineError::message("此压缩包不支持原位编辑")),
+    }
+}
+
+fn replace_zip_entry(
+    archive: &OpenedArchive,
+    entry: &ArchiveEntry,
+    expected: &[u8],
+    replacement: &[u8],
+    password: Option<&str>,
     mut progress: ProgressCallback<'_>,
     cancel: &AtomicBool,
 ) -> EngineResult<OpenedArchive> {
-    if archive.format != ArchiveFormat::Zip || archive.encrypted || archive.is_split {
+    if archive.is_split {
         return Err(EngineError::message("此压缩包不支持原位编辑"));
+    }
+    let password = password.filter(|value| !value.is_empty());
+    if archive.encrypted && password.is_none() {
+        return Err(EngineError::PasswordRequired);
     }
     let changed = || EngineError::message("压缩包中的原文件已变更，请重新打开压缩包后再编辑");
     let zip_error =
@@ -487,21 +556,38 @@ pub fn replace_zip_entry(
     if source.offset() != 0 {
         return Err(EngineError::message("不支持编辑带前导数据的 ZIP"));
     }
-    {
-        let current = source.by_index(entry.index).map_err(zip_error)?;
-        let decoded = current.name().ok();
-        let path = super::read::decode_zip_name(current.name_raw(), decoded.as_deref());
+    let raw_encrypted = {
+        let raw = source.by_index_raw(entry.index).map_err(zip_error)?;
+        let decoded = raw.name().ok();
+        let path = super::read::decode_zip_name(raw.name_raw(), decoded.as_deref());
         if normalize_entry_path(&path).as_deref() != Some(entry.path.as_str())
-            || current.is_dir()
-            || current.is_symlink()
-            || current.size() != expected.len() as u64
+            || raw.is_dir()
+            || raw.is_symlink()
+            || raw.size() != expected.len() as u64
         {
             return Err(changed());
         }
+        raw.encrypted()
+    };
+    {
+        let mut current = if raw_encrypted {
+            source
+                .by_index_decrypt(entry.index, password.unwrap_or("").as_bytes())
+                .map_err(|error| super::extract::map_zip_error(error, password.is_some()))?
+        } else {
+            source.by_index(entry.index).map_err(zip_error)?
+        };
         let mut bytes = Vec::with_capacity(expected.len());
-        current
+        if let Err(error) = current
+            .by_ref()
             .take(expected.len() as u64 + 1)
-            .read_to_end(&mut bytes)?;
+            .read_to_end(&mut bytes)
+        {
+            if raw_encrypted {
+                return Err(EngineError::WrongPassword);
+            }
+            return Err(zip_error(zip::result::ZipError::Io(error)));
+        }
         if bytes != expected {
             return Err(changed());
         }
@@ -523,23 +609,20 @@ pub fn replace_zip_entry(
                 return Err(EngineError::Cancelled);
             }
             let raw = source.by_index_raw(index).map_err(zip_error)?;
-            if raw.encrypted() {
-                return Err(EngineError::message("加密 ZIP 不支持原位编辑"));
-            }
             let compressed_size = raw.compressed_size();
             if index == entry.index {
                 tracker.set_current(&entry.path);
-                let method = if raw.compression() == zip::CompressionMethod::Stored {
-                    zip::CompressionMethod::Stored
-                } else {
-                    zip::CompressionMethod::Deflated
-                };
-                let options = raw
+                let mut options = raw
                     .options()
                     .into_full_options()
                     .with_file_comment(raw.comment())
-                    .compression_method(method)
                     .name(raw.name_raw());
+                if raw.encrypted() {
+                    let Some(password) = password else {
+                        return Err(EngineError::PasswordRequired);
+                    };
+                    options = options.with_aes_encryption(zip::AesMode::Aes256, password);
+                }
                 writer.start_file_with_options(options).map_err(zip_error)?;
                 writer.write_all(replacement)?;
             } else {
@@ -571,6 +654,544 @@ pub fn replace_zip_entry(
         return Err(EngineError::Cancelled);
     }
     // Replace only after validation, without unlinking the original on a failed save.
+    temp.persist(dest)
+        .map_err(|error| EngineError::Io(error.error))?;
+    Ok(opened)
+}
+
+struct CancelReader<'a, R: Read + ?Sized> {
+    inner: &'a mut R,
+    cancel: &'a AtomicBool,
+}
+
+impl<R: Read + ?Sized> Read for CancelReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled",
+            ));
+        }
+        self.inner.read(buf)
+    }
+}
+
+struct TrackerReader<'a, 'p, R: Read + ?Sized> {
+    inner: &'a mut R,
+    tracker: &'a mut Tracker<'p>,
+    cancel: &'a AtomicBool,
+}
+
+impl<R: Read + ?Sized> Read for TrackerReader<'_, '_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled",
+            ));
+        }
+        let read = self.inner.read(buf)?;
+        if read > 0 {
+            self.tracker.add(read as u64);
+        }
+        Ok(read)
+    }
+}
+
+struct SevenEditState<'a, 'p> {
+    edits: &'a ZipEdits,
+    added_names: &'a HashSet<String>,
+    rename_map: &'a HashMap<&'a str, &'a str>,
+    copy_targets: &'a HashMap<String, Vec<(String, bool)>>,
+    tracker: &'a mut Tracker<'p>,
+    cancel: &'a AtomicBool,
+    removed: usize,
+    renamed: usize,
+    copied: usize,
+    files: usize,
+}
+
+fn process_seven_entry<W: Write + Seek>(
+    writer: &mut sevenz_rust2::ArchiveWriter<W>,
+    seven_entry: &sevenz_rust2::ArchiveEntry,
+    input: &mut dyn Read,
+    state: &mut SevenEditState<'_, '_>,
+) -> EngineResult<bool> {
+    if state.cancel.load(Ordering::Relaxed) {
+        return Err(EngineError::Cancelled);
+    }
+    let Some(path) = normalize_entry_path(&seven_entry.name) else {
+        return Ok(true);
+    };
+    if seven_entry.is_anti_item {
+        return Ok(true);
+    }
+    let is_removed =
+        removal_matches(&state.edits.removals, &path) || state.added_names.contains(&path);
+    let new_name = state
+        .rename_map
+        .get(path.as_str())
+        .copied()
+        .unwrap_or(&path)
+        .to_string();
+    let targets = state.copy_targets.get(&path).cloned();
+    if is_removed {
+        state.removed += 1;
+    }
+    if seven_entry.is_directory {
+        if !is_removed {
+            if new_name != path {
+                state.renamed += 1;
+            }
+            let mut entry = seven_entry.clone();
+            entry.name = new_name;
+            writer
+                .push_archive_entry::<File>(entry, None)
+                .map_err(|e| EngineError::message(format!("写入 7Z 目录失败：{e}")))?;
+        }
+        if let Some(targets) = targets {
+            for (target, _) in targets {
+                let mut entry = seven_entry.clone();
+                entry.name = target;
+                writer
+                    .push_archive_entry::<File>(entry, None)
+                    .map_err(|e| EngineError::message(format!("复制目录失败：{e}")))?;
+                state.copied += 1;
+            }
+        }
+        return Ok(true);
+    }
+    if let Some(targets) = targets {
+        let mut spool = tempfile::tempfile()?;
+        let mut buffer = [0u8; 128 * 1024];
+        loop {
+            if state.cancel.load(Ordering::Relaxed) {
+                return Err(EngineError::Cancelled);
+            }
+            let read = input.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            spool.write_all(&buffer[..read])?;
+        }
+        if !is_removed {
+            if new_name != path {
+                state.renamed += 1;
+            }
+            spool.seek(SeekFrom::Start(0))?;
+            let mut entry = seven_entry.clone();
+            entry.name = new_name;
+            let mut check = CancelReader {
+                inner: &mut spool,
+                cancel: state.cancel,
+            };
+            writer
+                .push_archive_entry(entry, Some(&mut check))
+                .map_err(|e| {
+                    if state.cancel.load(Ordering::Relaxed) {
+                        EngineError::Cancelled
+                    } else {
+                        EngineError::message(format!("写入 7Z 条目失败：{e}"))
+                    }
+                })?;
+            state.files += 1;
+        }
+        for (target, _) in targets {
+            spool.seek(SeekFrom::Start(0))?;
+            let mut entry = seven_entry.clone();
+            entry.name = target.clone();
+            state.tracker.set_current(&target);
+            let result = {
+                let mut tracked = TrackerReader {
+                    inner: &mut spool,
+                    tracker: &mut *state.tracker,
+                    cancel: state.cancel,
+                };
+                writer.push_archive_entry(entry, Some(&mut tracked))
+            };
+            result.map_err(|e| {
+                if state.cancel.load(Ordering::Relaxed) {
+                    EngineError::Cancelled
+                } else {
+                    EngineError::message(format!("复制条目失败：{e}"))
+                }
+            })?;
+            state.tracker.finish();
+            state.copied += 1;
+            state.files += 1;
+        }
+        return Ok(true);
+    }
+    if is_removed {
+        return Ok(true);
+    }
+    if new_name != path {
+        state.renamed += 1;
+    }
+    let mut entry = seven_entry.clone();
+    entry.name = new_name;
+    let mut check = CancelReader {
+        inner: input,
+        cancel: state.cancel,
+    };
+    writer
+        .push_archive_entry(entry, Some(&mut check))
+        .map_err(|e| {
+            if state.cancel.load(Ordering::Relaxed) {
+                EngineError::Cancelled
+            } else {
+                EngineError::message(format!("写入 7Z 条目失败：{e}"))
+            }
+        })?;
+    state.files += 1;
+    Ok(true)
+}
+
+fn save_7z_edits(
+    archive: &OpenedArchive,
+    edits: &ZipEdits,
+    dest: &Path,
+    password: Option<&str>,
+    progress: ProgressCallback<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<EditResult> {
+    use sevenz_rust2::{
+        ArchiveEntry as SevenEntry, ArchiveReader, ArchiveWriter, EncoderConfiguration, Password,
+        encoder_options::{AesEncoderOptions, Lzma2Options},
+    };
+    if archive.is_split {
+        return Err(EngineError::message("分卷压缩包暂不支持编辑"));
+    }
+    let password = password.filter(|value| !value.is_empty());
+    if archive.encrypted && password.is_none() {
+        return Err(EngineError::PasswordRequired);
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&parent)?;
+    let mut warnings = Vec::new();
+    #[cfg(unix)]
+    let existing_permissions = dest.metadata().ok().map(|meta| meta.permissions());
+    let additions = add_plan(&edits.add_sources, &edits.add_prefix, &mut warnings);
+    let added_names: HashSet<String> = additions.iter().map(|(n, _, _, _)| n.clone()).collect();
+    let total_added: u64 = additions.iter().map(|(_, _, _, s)| *s).sum();
+    let mut copy_targets: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+    let mut seen_copy_targets = HashSet::new();
+    let mut total_copied = 0u64;
+    let mut copy_files = 0usize;
+    for (source, target) in &edits.copies {
+        let Some(entry) = archive.entry_by_path(source) else {
+            continue;
+        };
+        let Some(target) = normalize_entry_path(target) else {
+            warnings.push(format!("已跳过不安全的复制目标：{target}"));
+            continue;
+        };
+        if !seen_copy_targets.insert(target.clone()) {
+            return Err(EngineError::message(format!("复制目标重复：{target}")));
+        }
+        if archive.entry_by_path(&target).is_some() && !removal_matches(&edits.removals, &target) {
+            return Err(EngineError::message(format!("目标已存在：{target}")));
+        }
+        if !entry.is_dir {
+            total_copied = total_copied.saturating_add(entry.size);
+            copy_files += 1;
+        }
+        copy_targets
+            .entry(source.clone())
+            .or_default()
+            .push((target, entry.is_dir));
+    }
+    let total = total_added.saturating_add(total_copied);
+    let files_total = additions.iter().filter(|(_, _, dir, _)| !dir).count() + copy_files;
+    let mut tracker = Tracker::new(progress, total, files_total);
+    let mut temp = tempfile::Builder::new()
+        .prefix(".zipbox-editing-")
+        .suffix(".7z")
+        .tempfile_in(&parent)
+        .map_err(|e| EngineError::message(format!("无法创建临时文件：{e}")))?;
+    let mut added = 0usize;
+    let mut created = 0usize;
+    let (removed, renamed, copied, files);
+    {
+        let mut writer = ArchiveWriter::new(temp.as_file_mut())
+            .map_err(|e| EngineError::message(format!("初始化 7Z 失败：{e}")))?;
+        let mut methods: Vec<EncoderConfiguration> = Vec::new();
+        if let Some(password) = password {
+            methods.push(AesEncoderOptions::new(Password::from(password)).into());
+        }
+        methods.push(Lzma2Options::from_level(5).into());
+        writer.set_content_methods(methods);
+        writer.set_encrypt_header(password.is_some());
+        let source_file = File::open(&archive.physical_path)?;
+        let mut reader = ArchiveReader::new(source_file, Password::from(password.unwrap_or("")))
+            .map_err(|e| super::extract::map_7z_error(e, password.is_some()))?;
+        let rename_map: HashMap<&str, &str> = edits
+            .renames
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let mut job_error: Option<EngineError> = None;
+        let mut state = SevenEditState {
+            edits,
+            added_names: &added_names,
+            rename_map: &rename_map,
+            copy_targets: &copy_targets,
+            tracker: &mut tracker,
+            cancel,
+            removed: 0,
+            renamed: 0,
+            copied: 0,
+            files: 0,
+        };
+        let result = reader.for_each_entries(|seven_entry, input| {
+            if job_error.is_some() {
+                return Ok(false);
+            }
+            match process_seven_entry(&mut writer, seven_entry, input, &mut state) {
+                Ok(keep_going) => Ok(keep_going),
+                Err(EngineError::Cancelled) => {
+                    job_error = Some(EngineError::Cancelled);
+                    Ok(false)
+                }
+                Err(error) => {
+                    job_error = Some(error);
+                    Ok(false)
+                }
+            }
+        });
+        removed = state.removed;
+        renamed = state.renamed;
+        copied = state.copied;
+        files = state.files;
+        if let Some(error) = job_error {
+            return Err(error);
+        }
+        result.map_err(|e| super::extract::map_7z_error(e, password.is_some()))?;
+        for dir in &edits.new_dirs {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(EngineError::Cancelled);
+            }
+            let Some(dir) = normalize_entry_path(dir) else {
+                warnings.push("已跳过不安全的目录名".to_string());
+                continue;
+            };
+            if archive.entry_by_path(&dir).is_some() {
+                warnings.push(format!("目录已存在：{dir}"));
+                continue;
+            }
+            let entry = SevenEntry::new_directory(&dir);
+            writer
+                .push_archive_entry::<File>(entry, None)
+                .map_err(|e| EngineError::message(format!("创建 7Z 目录失败：{e}")))?;
+            created += 1;
+        }
+        for (name, source_path, is_dir, _) in &additions {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(EngineError::Cancelled);
+            }
+            let entry = SevenEntry::from_path(source_path, name.clone());
+            if *is_dir {
+                writer
+                    .push_archive_entry::<File>(entry, None)
+                    .map_err(|e| EngineError::message(format!("添加 7Z 目录失败：{e}")))?;
+                continue;
+            }
+            tracker.set_current(name);
+            let mut file = File::open(source_path)?;
+            let result = {
+                let mut tracked = TrackerReader {
+                    inner: &mut file,
+                    tracker: &mut tracker,
+                    cancel,
+                };
+                writer.push_archive_entry(entry, Some(&mut tracked))
+            };
+            result.map_err(|e| {
+                if cancel.load(Ordering::Relaxed) {
+                    EngineError::Cancelled
+                } else {
+                    EngineError::message(format!("添加 7Z 文件失败：{e}"))
+                }
+            })?;
+            tracker.finish();
+            added += 1;
+        }
+        writer
+            .finish()
+            .map_err(|e| EngineError::message(format!("完成 7Z 失败：{e}")))?;
+    }
+    temp.as_file().sync_all().ok();
+    if dest.exists() {
+        let _ = std::fs::remove_file(dest);
+    }
+    temp.persist(dest)
+        .map_err(|error| EngineError::Io(error.error))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions =
+            existing_permissions.unwrap_or_else(|| std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::set_permissions(dest, permissions);
+    }
+    Ok(EditResult {
+        files,
+        added,
+        removed,
+        renamed,
+        created,
+        copied,
+        warnings,
+        path: dest.to_path_buf(),
+    })
+}
+
+fn replace_7z_entry(
+    archive: &OpenedArchive,
+    entry: &ArchiveEntry,
+    expected: &[u8],
+    replacement: &[u8],
+    password: Option<&str>,
+    mut progress: ProgressCallback<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<OpenedArchive> {
+    use sevenz_rust2::{
+        ArchiveReader, ArchiveWriter, EncoderConfiguration, Password,
+        encoder_options::{AesEncoderOptions, Lzma2Options},
+    };
+    if archive.is_split {
+        return Err(EngineError::message("此压缩包不支持原位编辑"));
+    }
+    let password = password.filter(|value| !value.is_empty());
+    if archive.encrypted && password.is_none() {
+        return Err(EngineError::PasswordRequired);
+    }
+    let changed = || EngineError::message("压缩包中的原文件已变更，请重新打开压缩包后再编辑");
+    if archive
+        .entries
+        .iter()
+        .filter(|e| e.path == entry.path)
+        .count()
+        != 1
+    {
+        return Err(EngineError::message("压缩包包含重名条目，无法安全编辑"));
+    }
+    let dest = archive.physical_path.canonicalize()?;
+    let original = std::fs::metadata(&dest)?;
+    if original.permissions().readonly() {
+        return Err(EngineError::message("压缩包文件为只读"));
+    }
+    let (current, truncated) =
+        super::extract::read_entry_bytes(archive, entry, expected.len() + 1, password)?;
+    if truncated || current != expected {
+        return Err(changed());
+    }
+    let mut temp = tempfile::Builder::new()
+        .prefix(".zipbox-editing-")
+        .suffix(".7z")
+        .tempfile_in(dest.parent().unwrap_or_else(|| Path::new(".")))?;
+    let entries_total = archive.file_count().max(1);
+    {
+        let mut tracker = Tracker::new(&mut progress, original.len(), entries_total);
+        let mut writer = ArchiveWriter::new(temp.as_file_mut())
+            .map_err(|e| EngineError::message(format!("初始化 7Z 失败：{e}")))?;
+        let mut methods: Vec<EncoderConfiguration> = Vec::new();
+        if let Some(password) = password {
+            methods.push(AesEncoderOptions::new(Password::from(password)).into());
+        }
+        methods.push(Lzma2Options::from_level(5).into());
+        writer.set_content_methods(methods);
+        writer.set_encrypt_header(password.is_some());
+        let source_file = File::open(&dest)?;
+        let mut reader = ArchiveReader::new(source_file, Password::from(password.unwrap_or("")))
+            .map_err(|e| super::extract::map_7z_error(e, password.is_some()))?;
+        let mut found = false;
+        let mut write_error: Option<EngineError> = None;
+        let result = reader.for_each_entries(|seven_entry, input| {
+            if write_error.is_some() {
+                return Ok(false);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                write_error = Some(EngineError::Cancelled);
+                return Ok(false);
+            }
+            if seven_entry.is_anti_item {
+                return Ok(true);
+            }
+            let Some(path) = normalize_entry_path(&seven_entry.name) else {
+                return Ok(true);
+            };
+            let mut entry_clone = seven_entry.clone();
+            if path == entry.path && !seven_entry.is_directory {
+                found = true;
+                tracker.set_current(&entry.path);
+                let mut source = std::io::Cursor::new(replacement);
+                let mut check = CancelReader {
+                    inner: &mut source,
+                    cancel,
+                };
+                if let Err(error) = writer.push_archive_entry(entry_clone, Some(&mut check)) {
+                    if cancel.load(Ordering::Relaxed) {
+                        write_error = Some(EngineError::Cancelled);
+                    } else {
+                        write_error = Some(EngineError::message(format!("写入 7Z 失败：{error}")));
+                    }
+                    return Ok(false);
+                }
+                tracker.add(replacement.len() as u64);
+                tracker.finish();
+                return Ok(true);
+            }
+            entry_clone.name.clone_from(&seven_entry.name);
+            let mut check = CancelReader {
+                inner: input,
+                cancel,
+            };
+            if let Err(error) = writer.push_archive_entry(entry_clone, Some(&mut check)) {
+                if cancel.load(Ordering::Relaxed) {
+                    write_error = Some(EngineError::Cancelled);
+                } else {
+                    write_error = Some(EngineError::message(format!("写入 7Z 失败：{error}")));
+                }
+                return Ok(false);
+            }
+            if !seven_entry.is_directory {
+                tracker.finish();
+            }
+            Ok(true)
+        });
+        if let Some(error) = write_error {
+            return Err(error);
+        }
+        result.map_err(|e| super::extract::map_7z_error(e, password.is_some()))?;
+        if !found {
+            return Err(changed());
+        }
+        writer
+            .finish()
+            .map_err(|e| EngineError::message(format!("完成 7Z 失败：{e}")))?;
+    }
+    temp.as_file().sync_all()?;
+    let mut opened = super::read::open_archive(temp.path(), password, progress)?;
+    let mut matching = opened.entries.iter().filter(|e| e.path == entry.path);
+    if matching.next().is_none() || matching.next().is_some() {
+        return Err(EngineError::message("无法唯一确认文件在压缩包中的位置"));
+    }
+    opened.physical_path = archive.physical_path.clone();
+    opened.display_path = archive.display_path.clone();
+    opened.display_name = archive.display_name.clone();
+    #[cfg(unix)]
+    temp.as_file().set_permissions(original.permissions())?;
+    let latest = dest.metadata()?;
+    if latest.len() != original.len() || latest.modified()? != original.modified()? {
+        return Err(changed());
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(EngineError::Cancelled);
+    }
     temp.persist(dest)
         .map_err(|error| EngineError::Io(error.error))?;
     Ok(opened)

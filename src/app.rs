@@ -56,6 +56,7 @@ actions!(
 
 const THUMBNAIL_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const THUMBNAIL_BATCH: usize = 80;
+const MAX_UNDO_HISTORY: usize = 10;
 
 fn is_dark_appearance(appearance: WindowAppearance) -> bool {
     matches!(
@@ -155,7 +156,7 @@ pub(crate) struct TabState {
     pub files_only: bool,
     pub encrypted_only: bool,
     pub preview_path: Option<String>,
-    pub undo_backup: Option<PathBuf>,
+    pub undo_history: Vec<PathBuf>,
 }
 
 impl TabState {
@@ -190,7 +191,7 @@ impl TabState {
             files_only: false,
             encrypted_only: false,
             preview_path: None,
-            undo_backup: None,
+            undo_history: Vec::new(),
         };
         tab.rebuild();
         tab
@@ -216,9 +217,10 @@ impl TabState {
             return false;
         }
         let level = self.level();
-        level.archive.format == ArchiveFormat::Zip
-            && !level.archive.encrypted
-            && !level.archive.is_split
+        matches!(
+            level.archive.format,
+            ArchiveFormat::Zip | ArchiveFormat::SevenZ
+        ) && !level.archive.is_split
     }
 
     pub fn selected_paths(&self) -> Vec<String> {
@@ -508,6 +510,12 @@ pub(crate) enum UnlockAfter {
     QuickLook(String),
     OpenNested(String),
     TestArchive,
+    Edit {
+        edits: ZipEdits,
+        dest: PathBuf,
+        title: &'static str,
+    },
+    SaveQuickLook,
 }
 
 pub(crate) enum PasswordPurpose {
@@ -633,6 +641,25 @@ fn join_archive_path(dir: &str, name: &str) -> String {
     }
 }
 
+pub(crate) fn convert_destination(
+    archive: &OpenedArchive,
+    format: engine::CreateFormat,
+) -> PathBuf {
+    let source = &archive.display_path;
+    let parent = source
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = archive_stem(source);
+    let extension = format.extension();
+    let target = parent.join(format!("{stem}.{extension}"));
+    if target == *source {
+        parent.join(format!("{stem}-converted.{extension}"))
+    } else {
+        target
+    }
+}
+
 fn archive_path_taken(archive: &OpenedArchive, path: &str) -> bool {
     archive
         .entries
@@ -703,6 +730,18 @@ pub(crate) struct BatchRenameModal {
     pub paths: Vec<String>,
     pub find: Entity<InputState>,
     pub replace: Entity<InputState>,
+    pub error: Option<String>,
+}
+
+pub(crate) struct ConvertModal {
+    pub tab_id: u64,
+    pub format: engine::CreateFormat,
+    pub level: engine::CompressionLevel,
+    pub zip_method: engine::ZipMethod,
+    pub source_password: Option<Entity<InputState>>,
+    pub password: Entity<InputState>,
+    pub volume_mib: Entity<InputState>,
+    pub overwrite: bool,
     pub error: Option<String>,
 }
 
@@ -805,6 +844,7 @@ pub(crate) enum Modal {
     Properties(PropertiesModal),
     NewFolder(NewFolderModal),
     BatchRename(BatchRenameModal),
+    Convert(ConvertModal),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1898,11 +1938,22 @@ impl ZipBoxApp {
                     self.set_picker_error("请输入有效的文件名", cx);
                     return;
                 }
-                let file_name = if name.to_ascii_lowercase().ends_with(".zip") {
+                let Some(tab) = self.tab_by_id(tab_id) else {
+                    return;
+                };
+                let extension = match tab.archive().format {
+                    ArchiveFormat::SevenZ => "7z",
+                    _ => "zip",
+                };
+                let file_name = if name
+                    .to_ascii_lowercase()
+                    .ends_with(&format!(".{extension}"))
+                {
                     name
                 } else {
-                    format!("{name}.zip")
+                    format!("{name}.{extension}")
                 };
+                let source = tab.archive().physical_path.clone();
                 let target_dir = if selected.len() == 1 {
                     selected
                         .iter()
@@ -1918,14 +1969,7 @@ impl ZipBoxApp {
                     return;
                 }
                 self.file_picker = None;
-                self.start_edit_job(
-                    tab_id,
-                    ZipEdits::default(),
-                    target,
-                    "正在另存为",
-                    window,
-                    cx,
-                );
+                self.start_save_as_job(source, target, window, cx);
                 self.list_focus.focus(window, cx);
             }
         }
@@ -2973,8 +3017,8 @@ impl ZipBoxApp {
         let password = tab.level().password.clone();
         let password_needed = entry.encrypted && password.is_none();
         let writable = tab.editable()
-            && !entry.encrypted
             && !entry.is_symlink
+            && (!entry.encrypted || password.is_some())
             && archive
                 .entries
                 .iter()
@@ -3070,8 +3114,9 @@ impl ZipBoxApp {
         if self.modal.is_some() || self.job.is_some() || !quicklook.dirty(cx) {
             return;
         }
+        let tab_id = quicklook.tab_id;
         if !self
-            .tab_by_id(quicklook.tab_id)
+            .tab_by_id(tab_id)
             .is_some_and(|tab| Arc::ptr_eq(tab.archive(), &quicklook.archive))
         {
             return;
@@ -3092,6 +3137,34 @@ impl ZipBoxApp {
         let expected = encoding.encode(original);
         let archive = quicklook.archive.clone();
         let entry = quicklook.entry.clone();
+        let password = self
+            .tab_by_id(tab_id)
+            .and_then(|tab| tab.level().password.clone());
+        if archive.encrypted && password.is_none() {
+            let level_index = self
+                .tab_by_id(tab_id)
+                .map(|tab| tab.stack.len().saturating_sub(1))
+                .unwrap_or(0);
+            self.show_password_modal(
+                PasswordPurpose::Unlock {
+                    tab_id,
+                    level_index,
+                    after: UnlockAfter::SaveQuickLook,
+                },
+                "此压缩包已加密，请输入密码后保存",
+                window,
+                cx,
+            );
+            return;
+        }
+        self.next_cache_id += 1;
+        let backup_path = self
+            .cache_directory()
+            .join("undo")
+            .join(format!("{tab_id}-{}.bak", self.next_cache_id));
+        let backup_for_job = backup_path.clone();
+        let backup_for_done = backup_path;
+        let password_for_job = password;
         if let Some(edit) = self.quicklook.as_mut().and_then(|q| q.edit.as_mut()) {
             edit.saving = true;
             edit.error = None;
@@ -3106,17 +3179,22 @@ impl ZipBoxApp {
                         *slot = update;
                     }
                 };
-                let reopened = engine::replace_zip_entry(
+                if let Some(parent) = backup_for_job.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::copy(&archive.physical_path, &backup_for_job)?;
+                let reopened = engine::replace_entry(
                     &archive,
                     &entry,
                     &expected,
                     &replacement,
+                    password_for_job.as_deref(),
                     &mut report,
                     &cancel,
                 )?;
                 Ok((reopened, saved, replacement.len() as u64))
             },
-            |this, result, window, cx| {
+            move |this, result, window, cx| {
                 let Some(quicklook) = &mut this.quicklook else {
                     return;
                 };
@@ -3140,10 +3218,16 @@ impl ZipBoxApp {
                         quicklook.edit = None;
                         if let Some(tab) = this.tab_by_id_mut(tab_id) {
                             tab.stack[0].archive = archive;
+                            tab.undo_history.push(backup_for_done.clone());
+                            while tab.undo_history.len() > MAX_UNDO_HISTORY {
+                                let oldest = tab.undo_history.remove(0);
+                                let _ = std::fs::remove_file(oldest);
+                            }
                             tab.rebuild();
                         }
                     }
                     Err(error) => {
+                        let _ = std::fs::remove_file(&backup_for_done);
                         if let Some(edit) = &mut quicklook.edit {
                             edit.saving = false;
                             edit.error = Some(format!("保存未完成：{error}"));
@@ -3214,6 +3298,13 @@ impl ZipBoxApp {
                 Some(Modal::NewFolder(modal)) if modal.input == input => modal.error = None,
                 Some(Modal::BatchRename(modal))
                     if modal.find == input || modal.replace == input =>
+                {
+                    modal.error = None;
+                }
+                Some(Modal::Convert(modal))
+                    if modal.password == input
+                        || modal.volume_mib == input
+                        || modal.source_password.as_ref() == Some(&input) =>
                 {
                     modal.error = None;
                 }
@@ -3316,6 +3407,10 @@ impl ZipBoxApp {
                     UnlockAfter::QuickLook(path) => self.load_quick_look(tab_id, path, window, cx),
                     UnlockAfter::OpenNested(path) => self.open_nested(tab_id, path, window, cx),
                     UnlockAfter::TestArchive => self.test_archive(tab_id, window, cx),
+                    UnlockAfter::Edit { edits, dest, title } => {
+                        self.start_edit_job(tab_id, edits, dest, title, window, cx)
+                    }
+                    UnlockAfter::SaveQuickLook => self.save_quick_look(window, cx),
                 }
             }
             PasswordPurpose::OpenNestedFile {
@@ -4344,14 +4439,35 @@ impl ZipBoxApp {
             return;
         }
         let archive = tab.archive().clone();
+        let password = tab.level().password.clone();
+        if archive.encrypted && password.is_none() {
+            let level_index = tab.stack.len().saturating_sub(1);
+            self.show_password_modal(
+                PasswordPurpose::Unlock {
+                    tab_id,
+                    level_index,
+                    after: UnlockAfter::Edit { edits, dest, title },
+                },
+                "此压缩包已加密，请输入密码后编辑",
+                window,
+                cx,
+            );
+            return;
+        }
         self.next_cache_id += 1;
+        let extension = match archive.format {
+            ArchiveFormat::SevenZ => "7z",
+            _ => "zip",
+        };
         let backup_path = (archive.physical_path == dest).then(|| {
             self.cache_directory()
                 .join("undo")
-                .join(format!("{tab_id}-{}.zip", self.next_cache_id))
+                .join(format!("{tab_id}-{}.{extension}", self.next_cache_id))
         });
         let backup_for_job = backup_path.clone();
         let backup_for_done = backup_path;
+        let password_for_job = password.clone();
+        let password_for_done = password;
         self.run_job(
             window,
             cx,
@@ -4368,24 +4484,35 @@ impl ZipBoxApp {
                     }
                     std::fs::copy(&archive.physical_path, backup)?;
                 }
-                let result = engine::save_zip_edits(&archive, &edits, &dest, &mut report, &cancel)?;
+                let result = engine::save_edits(
+                    &archive,
+                    &edits,
+                    &dest,
+                    password_for_job.as_deref(),
+                    &mut report,
+                    &cancel,
+                )?;
                 let mut reopen = |update: ProgressUpdate| {
                     if let Ok(mut slot) = progress.lock() {
                         *slot = update;
                     }
                 };
-                let opened = engine::open_archive(&dest, None, &mut reopen)?;
+                let opened = engine::open_archive(&dest, password_for_job.as_deref(), &mut reopen)?;
                 Ok((result, opened))
             },
             move |this, result, window, cx| match result {
                 Ok((edit, opened)) => {
                     if let Some(tab) = this.tab_by_id_mut(tab_id) {
                         if let Some(backup) = backup_for_done {
-                            if let Some(previous) = tab.undo_backup.replace(backup) {
+                            tab.undo_history.push(backup);
+                            while tab.undo_history.len() > MAX_UNDO_HISTORY {
+                                let oldest = tab.undo_history.remove(0);
+                                let _ = std::fs::remove_file(oldest);
+                            }
+                        } else {
+                            for previous in tab.undo_history.drain(..) {
                                 let _ = std::fs::remove_file(previous);
                             }
-                        } else if let Some(previous) = tab.undo_backup.take() {
-                            let _ = std::fs::remove_file(previous);
                         }
                     }
                     let preferred_dir = this
@@ -4409,7 +4536,7 @@ impl ZipBoxApp {
                     if let Some(tab) = this.tab_by_id_mut(tab_id) {
                         tab.stack = vec![ArchiveLevel {
                             archive: Arc::new(opened),
-                            password: None,
+                            password: password_for_done,
                         }];
                         tab.current_dir = new_dir;
                         tab.selection = Arc::new(BTreeSet::new());
@@ -4977,20 +5104,27 @@ impl ZipBoxApp {
             self.show_toast("此压缩包暂不支持编辑", ToastKind::Warning, cx);
             return;
         }
-        let Some(backup) = tab.undo_backup.clone() else {
+        let Some(backup) = self
+            .tab_by_id_mut(tab_id)
+            .and_then(|tab| tab.undo_history.pop())
+        else {
             self.show_toast("没有可撤销的编辑", ToastKind::Info, cx);
             return;
         };
         if !backup.is_file() {
-            if let Some(tab) = self.tab_by_id_mut(tab_id) {
-                tab.undo_backup = None;
-            }
             self.show_toast("编辑备份已失效", ToastKind::Warning, cx);
+            cx.notify();
             return;
         }
+        let Some(tab) = self.tab_by_id(tab_id) else {
+            return;
+        };
         let dest = tab.archive().display_path.clone();
+        let password = tab.level().password.clone();
         let backup_for_job = backup.clone();
-        let backup_for_done = backup.clone();
+        let backup_for_done = backup;
+        let password_for_job = password.clone();
+        let password_for_done = password;
         self.run_job(
             window,
             cx,
@@ -5023,7 +5157,7 @@ impl ZipBoxApp {
                         *slot = update;
                     }
                 };
-                engine::open_archive(&dest, None, &mut report)
+                engine::open_archive(&dest, password_for_job.as_deref(), &mut report)
             },
             move |this, result, window, cx| match result {
                 Ok(opened) => {
@@ -5045,29 +5179,42 @@ impl ZipBoxApp {
                         state.source_name = opened.display_name.clone();
                         window.set_window_title(&state.source_name);
                     }
-                    if let Some(tab) = this.tab_by_id_mut(tab_id) {
+                    let remaining = if let Some(tab) = this.tab_by_id_mut(tab_id) {
                         tab.stack = vec![ArchiveLevel {
                             archive: Arc::new(opened),
-                            password: None,
+                            password: password_for_done,
                         }];
                         tab.current_dir = new_dir;
                         tab.selection = Arc::new(BTreeSet::new());
                         tab.last_clicked = None;
                         tab.preview_path = None;
-                        tab.undo_backup = None;
                         tab.rebuild();
                         tab.scroll.set_offset(Default::default());
-                    }
+                        tab.undo_history.len()
+                    } else {
+                        0
+                    };
                     let _ = std::fs::remove_file(&backup_for_done);
                     this.hover = None;
                     this.invalidate_thumbnails(tab_id);
                     this.sync_search_input(window, cx);
-                    this.show_toast("已撤销上次编辑", ToastKind::Success, cx);
+                    let message = if remaining > 0 {
+                        format!("已撤销编辑（还可撤销 {remaining} 次）")
+                    } else {
+                        "已撤销上次编辑".to_string()
+                    };
+                    this.show_toast(message, ToastKind::Success, cx);
                     cx.notify();
                 }
-                Err(EngineError::Cancelled) => {}
                 Err(error) => {
-                    this.show_toast(format!("撤销失败：{error}"), ToastKind::Error, cx);
+                    if backup_for_done.is_file()
+                        && let Some(tab) = this.tab_by_id_mut(tab_id)
+                    {
+                        tab.undo_history.push(backup_for_done.clone());
+                    }
+                    if !matches!(error, EngineError::Cancelled) {
+                        this.show_toast(format!("撤销失败：{error}"), ToastKind::Error, cx);
+                    }
                 }
             },
         );
@@ -5233,11 +5380,15 @@ impl ZipBoxApp {
         }
         let tab_id = tab.id;
         let source = tab.archive().display_path.clone();
+        let extension = match tab.archive().format {
+            ArchiveFormat::SevenZ => "7z",
+            _ => "zip",
+        };
         let parent = source
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        let suggested = format!("{}-copy.zip", archive_stem(&source));
+        let suggested = format!("{}-copy.{extension}", archive_stem(&source));
         self.open_file_picker(
             FilePickerPurpose::SaveArchiveAs { tab_id },
             parent,
@@ -5245,6 +5396,235 @@ impl ZipBoxApp {
             window,
             cx,
         );
+    }
+
+    fn start_save_as_job(
+        &mut self,
+        source: PathBuf,
+        target: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_job(
+            window,
+            cx,
+            "正在另存为",
+            move |progress, cancel| {
+                use std::io::{Read as _, Write as _};
+                let parent = target
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                std::fs::create_dir_all(parent)?;
+                let mut input = std::fs::File::open(&source)?;
+                let total = input.metadata()?.len();
+                let mut output = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)?;
+                let mut buffer = [0u8; 128 * 1024];
+                let mut done = 0u64;
+                let name = target
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        drop(output);
+                        let _ = std::fs::remove_file(&target);
+                        return Err(EngineError::Cancelled);
+                    }
+                    let read = input.read(&mut buffer)?;
+                    if read == 0 {
+                        break;
+                    }
+                    if let Err(error) = output.write_all(&buffer[..read]) {
+                        drop(output);
+                        let _ = std::fs::remove_file(&target);
+                        return Err(EngineError::Io(error));
+                    }
+                    done += read as u64;
+                    if let Ok(mut slot) = progress.lock() {
+                        *slot = ProgressUpdate {
+                            done,
+                            total,
+                            current: name.clone(),
+                            files_done: usize::from(done >= total),
+                            files_total: 1,
+                        };
+                    }
+                }
+                output.sync_all().ok();
+                Ok(target)
+            },
+            move |this, result, _window, cx| match result {
+                Ok(path) => this.show_toast(
+                    format!("已另存为 {}", path.display()),
+                    ToastKind::Success,
+                    cx,
+                ),
+                Err(EngineError::Cancelled) => {}
+                Err(error) => {
+                    this.show_toast(format!("另存为失败：{error}"), ToastKind::Error, cx);
+                }
+            },
+        );
+    }
+
+    pub fn open_convert_dialog(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tab_by_id(tab_id) else {
+            return;
+        };
+        if !tab.editable() {
+            self.show_toast("此压缩包暂不支持转换", ToastKind::Warning, cx);
+            return;
+        }
+        let archive = tab.archive().clone();
+        let format = match archive.format {
+            ArchiveFormat::Zip => engine::CreateFormat::SevenZ,
+            _ => engine::CreateFormat::Zip,
+        };
+        let source_password = (archive.encrypted && tab.level().password.is_none())
+            .then(|| new_input(cx, window, "源压缩包密码", "", true));
+        if let Some(input) = &source_password {
+            Self::watch_modal_input(input, cx);
+        }
+        let password = new_input(cx, window, "加密密码（留空不加密）", "", true);
+        let volume_mib = new_input(cx, window, "分卷大小（MiB）", "", false);
+        Self::watch_modal_input(&password, cx);
+        Self::watch_modal_input(&volume_mib, cx);
+        self.modal = Some(Modal::Convert(ConvertModal {
+            tab_id,
+            format,
+            level: self.settings.compression_level,
+            zip_method: self.settings.compression_method,
+            source_password,
+            password,
+            volume_mib,
+            overwrite: false,
+            error: None,
+        }));
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn submit_convert(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.job.is_some() {
+            self.show_toast("请先等待当前任务完成", ToastKind::Warning, cx);
+            return;
+        }
+        let Some(Modal::Convert(modal)) = &self.modal else {
+            return;
+        };
+        let Some(tab) = self.tab_by_id(modal.tab_id) else {
+            return;
+        };
+        if !tab.editable() {
+            self.modal = None;
+            self.show_toast("此压缩包暂不支持转换", ToastKind::Warning, cx);
+            return;
+        }
+        let archive = tab.archive().clone();
+        let format = modal.format;
+        let level = modal.level;
+        let zip_method = modal.zip_method;
+        let overwrite = modal.overwrite;
+        let destination = convert_destination(&archive, format);
+        let password_value = modal.password.read(cx).value().to_string();
+        let volume_value = modal.volume_mib.read(cx).value().to_string();
+        let modal_source_password = modal
+            .source_password
+            .as_ref()
+            .map(|input| input.read(cx).value().to_string());
+        let source_password = match modal_source_password {
+            Some(value) if !value.is_empty() => Some(value),
+            Some(_) => None,
+            None => tab.level().password.clone(),
+        };
+        let mut error: Option<String> = None;
+        let mut split_bytes = None;
+        if format.supports_split() && !volume_value.trim().is_empty() {
+            match volume_value.trim().parse::<u64>() {
+                Ok(value) if value > 0 => match value.checked_mul(1024 * 1024) {
+                    Some(bytes) => split_bytes = Some(bytes),
+                    None => error = Some("分卷大小过大".to_string()),
+                },
+                _ => error = Some("分卷大小请输入有效的正整数，单位为 MiB".to_string()),
+            }
+        }
+        if error.is_none() && archive.encrypted && source_password.is_none() {
+            error = Some("请输入源压缩包密码".to_string());
+        }
+        if error.is_none() && !overwrite && destination.exists() {
+            error = Some(format!(
+                "目标文件已存在：{}；请开启「覆盖同名文件」",
+                destination.display()
+            ));
+        }
+        if let Some(message) = error {
+            if let Some(Modal::Convert(modal)) = &mut self.modal {
+                modal.error = Some(message);
+            }
+            cx.notify();
+            return;
+        }
+        let password = if format.supports_password() && !password_value.is_empty() {
+            Some(password_value)
+        } else {
+            None
+        };
+        let options = engine::ConvertOptions {
+            dest: destination,
+            format,
+            level,
+            zip_method,
+            password,
+            split_bytes,
+            overwrite,
+        };
+        self.modal = None;
+        self.run_job(
+            window,
+            cx,
+            format!("正在转换为 {}", format.label()),
+            move |progress, cancel| {
+                let mut report = |update: ProgressUpdate| {
+                    if let Ok(mut slot) = progress.lock() {
+                        *slot = update;
+                    }
+                };
+                engine::convert_archive(
+                    &archive,
+                    source_password.as_deref(),
+                    &options,
+                    &mut report,
+                    &cancel,
+                )
+            },
+            move |this, result, _window, cx| match result {
+                Ok(created) => this.show_toast(
+                    format!(
+                        "已转换为 {}：{} 个文件",
+                        created.path.display(),
+                        created.files
+                    ),
+                    ToastKind::Success,
+                    cx,
+                ),
+                Err(EngineError::Cancelled) => {
+                    this.show_toast("转换已取消", ToastKind::Info, cx);
+                }
+                Err(error) => {
+                    this.show_toast(format!("转换失败：{error}"), ToastKind::Error, cx);
+                }
+            },
+        );
+        cx.notify();
     }
 
     pub fn open_archive_properties(

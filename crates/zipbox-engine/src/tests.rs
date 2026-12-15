@@ -379,7 +379,7 @@ fn edit_zip_rename_remove_add() {
     let new_file = td.path().join("new.txt");
     write(&new_file, b"new content");
     let save = td.path().join("edited.zip");
-    save_zip_edits(
+    save_edits(
         &opened,
         &ZipEdits {
             removals: vec!["pkg/old.txt".into()],
@@ -389,6 +389,7 @@ fn edit_zip_rename_remove_add() {
             ..Default::default()
         },
         &save,
+        None,
         &mut no_progress,
         &AtomicBool::new(false),
     )
@@ -433,7 +434,7 @@ fn zip_edit_creates_directories_and_copies_entries() {
     .unwrap();
     let opened = open_archive(&original, None, &mut no_progress).unwrap();
     let edited = temp.path().join("edited.zip");
-    let result = save_zip_edits(
+    let result = save_edits(
         &opened,
         &ZipEdits {
             new_dirs: vec!["empty".into()],
@@ -449,6 +450,7 @@ fn zip_edit_creates_directories_and_copies_entries() {
             ..Default::default()
         },
         &edited,
+        None,
         &mut no_progress,
         &AtomicBool::new(false),
     )
@@ -496,11 +498,12 @@ fn replace_zip_entry_preserves_other_members_and_readback() {
     let opened = open_archive(&zip_path, None, &mut no_progress).unwrap();
     let target = opened.entry_by_path("notes/指南.md").unwrap();
     let replacement = encoding.encode(&preserve_line_endings("# Hello\r\n", "# 更新\r\n\n"));
-    let after = replace_zip_entry(
+    let after = replace_entry(
         &opened,
         target,
         &original,
         &replacement,
+        None,
         &mut no_progress,
         &AtomicBool::new(false),
     )
@@ -546,22 +549,24 @@ fn replace_zip_entry_leaves_original_on_conflict_or_cancellation() {
     let before = std::fs::read(&zip_path).unwrap();
     let opened = open_archive(&zip_path, None, &mut no_progress).unwrap();
     let target = opened.entry_by_path("note.txt").unwrap();
-    let result = replace_zip_entry(
+    let result = replace_entry(
         &opened,
         target,
         b"stale   text",
         b"draft",
+        None,
         &mut no_progress,
         &AtomicBool::new(false),
     );
     assert!(matches!(result, Err(EngineError::Message(_))));
     assert_eq!(std::fs::read(&zip_path).unwrap(), before);
     let cancel = AtomicBool::new(false);
-    let result = replace_zip_entry(
+    let result = replace_entry(
         &opened,
         target,
         b"current text",
         b"draft",
+        None,
         &mut |_| cancel.store(true, std::sync::atomic::Ordering::Relaxed),
         &cancel,
     );
@@ -590,11 +595,12 @@ fn replace_zip_entry_preserves_original_when_windows_denies_replacement() {
         .share_mode(0x1)
         .open(&zip_path)
         .unwrap();
-    let result = replace_zip_entry(
+    let result = replace_entry(
         &opened,
         target,
         b"before",
         b"after",
+        None,
         &mut no_progress,
         &AtomicBool::new(false),
     );
@@ -1100,4 +1106,405 @@ fn test_archive_streams_and_detects_corruption() {
             test_archive(&opened, None, &mut no_progress, &AtomicBool::new(false)).unwrap();
         assert_eq!(report.files, 1, "{format:?}");
     }
+}
+
+#[test]
+fn edit_encrypted_zip_and_replace_entry() {
+    let td = tempfile::tempdir().unwrap();
+    let src = td.path().join("secret.txt");
+    write(&src, b"classified");
+    let dest = td.path().join("secret.zip");
+    create_archive(
+        &CreateOptions {
+            sources: vec![src],
+            dest: dest.clone(),
+            format: CreateFormat::Zip,
+            level: CompressionLevel::Normal,
+            zip_method: ZipMethod::Deflate,
+            password: Some("pw".into()),
+            split_bytes: None,
+            include_hidden: true,
+            exclude_junk: false,
+        },
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let opened = open_archive(&dest, Some("pw"), &mut no_progress).unwrap();
+    let new_file = td.path().join("added.txt");
+    write(&new_file, b"added secret");
+    let edited = td.path().join("edited.zip");
+    let edits = ZipEdits {
+        add_sources: vec![new_file],
+        renames: vec![("secret.txt".into(), "renamed.txt".into())],
+        ..Default::default()
+    };
+    let err = save_edits(
+        &opened,
+        &edits,
+        &edited,
+        None,
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(err, EngineError::PasswordRequired), "got {err:?}");
+    let err = save_edits(
+        &opened,
+        &edits,
+        &edited,
+        Some("wrong"),
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(err, EngineError::WrongPassword), "got {err:?}");
+    save_edits(
+        &opened,
+        &edits,
+        &edited,
+        Some("pw"),
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let edited_opened = open_archive(&edited, Some("pw"), &mut no_progress).unwrap();
+    assert!(edited_opened.encrypted);
+    assert!(edited_opened.entry_by_path("secret.txt").is_none());
+    for name in ["renamed.txt", "added.txt"] {
+        let entry = edited_opened.entry_by_path(name).unwrap();
+        assert!(entry.encrypted, "{name} should stay encrypted");
+        let (bytes, _) = read_entry_bytes(&edited_opened, entry, 1024, Some("pw")).unwrap();
+        assert!(!bytes.is_empty());
+        let err = read_entry_bytes(&edited_opened, entry, 1024, Some("wrong")).unwrap_err();
+        assert!(matches!(err, EngineError::WrongPassword), "got {err:?}");
+    }
+
+    let target = edited_opened.entry_by_path("added.txt").unwrap();
+    let replacement = b"replaced secret";
+    let result = replace_entry(
+        &edited_opened,
+        target,
+        b"added secret",
+        replacement,
+        None,
+        &mut no_progress,
+        &AtomicBool::new(false),
+    );
+    assert!(matches!(result, Err(EngineError::PasswordRequired)));
+    let result = replace_entry(
+        &edited_opened,
+        target,
+        b"added secret",
+        replacement,
+        Some("wrong"),
+        &mut no_progress,
+        &AtomicBool::new(false),
+    );
+    assert!(matches!(result, Err(EngineError::WrongPassword)));
+    let after = replace_entry(
+        &edited_opened,
+        target,
+        b"added secret",
+        replacement,
+        Some("pw"),
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let updated = after.entry_by_path("added.txt").unwrap();
+    assert!(updated.encrypted);
+    assert_eq!(
+        read_entry_bytes(&after, updated, 1024, Some("pw"))
+            .unwrap()
+            .0,
+        replacement
+    );
+    let renamed = after.entry_by_path("renamed.txt").unwrap();
+    assert_eq!(
+        read_entry_bytes(&after, renamed, 1024, Some("pw"))
+            .unwrap()
+            .0,
+        b"classified"
+    );
+}
+
+#[test]
+fn edit_sevenz_rename_remove_add_and_copy() {
+    let td = tempfile::tempdir().unwrap();
+    let source = td.path().join("source");
+    write(&source.join("a.txt"), b"alpha");
+    write(&source.join("folder/b.txt"), b"beta");
+    let original = td.path().join("original.7z");
+    create_archive(
+        &CreateOptions {
+            sources: vec![source],
+            dest: original.clone(),
+            format: CreateFormat::SevenZ,
+            level: CompressionLevel::Normal,
+            zip_method: ZipMethod::Deflate,
+            password: None,
+            split_bytes: None,
+            include_hidden: true,
+            exclude_junk: false,
+        },
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let opened = open_archive(&original, None, &mut no_progress).unwrap();
+    let added = td.path().join("new.txt");
+    write(&added, b"new content");
+    let edited = td.path().join("edited.7z");
+    let result = save_edits(
+        &opened,
+        &ZipEdits {
+            removals: vec!["source/folder/b.txt".into()],
+            renames: vec![("source/a.txt".into(), "source/renamed.txt".into())],
+            add_sources: vec![added],
+            add_prefix: "source".into(),
+            new_dirs: vec!["empty".into()],
+            copies: vec![("source/a.txt".into(), "copied/a.txt".into())],
+        },
+        &edited,
+        None,
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(result.added, 1);
+    assert_eq!(result.removed, 1);
+    assert_eq!(result.renamed, 1);
+    assert_eq!(result.created, 1);
+    assert_eq!(result.copied, 1);
+    let opened = open_archive(&edited, None, &mut no_progress).unwrap();
+    assert!(opened.entry_by_path("source/folder/b.txt").is_none());
+    assert!(opened.entry_by_path("source/renamed.txt").is_some());
+    assert!(opened.entry_by_path("source/new.txt").is_some());
+    assert!(opened.entry_by_path("empty").unwrap().is_dir);
+    assert!(opened.entry_by_path("copied/a.txt").is_some());
+    for (name, expected) in [
+        ("source/renamed.txt", b"alpha".as_slice()),
+        ("copied/a.txt", b"alpha".as_slice()),
+        ("source/new.txt", b"new content".as_slice()),
+    ] {
+        let entry = opened.entry_by_path(name).unwrap();
+        let (bytes, _) = read_entry_bytes(&opened, entry, 1024, None).unwrap();
+        assert_eq!(bytes, expected, "{name}");
+    }
+}
+
+#[test]
+fn edit_encrypted_sevenz_and_replace_entry() {
+    let td = tempfile::tempdir().unwrap();
+    let src = td.path().join("secret");
+    write(&src.join("note.txt"), b"classified");
+    let original = td.path().join("secret.7z");
+    create_archive(
+        &CreateOptions {
+            sources: vec![src],
+            dest: original.clone(),
+            format: CreateFormat::SevenZ,
+            level: CompressionLevel::Normal,
+            zip_method: ZipMethod::Deflate,
+            password: Some("pw".into()),
+            split_bytes: None,
+            include_hidden: true,
+            exclude_junk: false,
+        },
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let opened = open_archive(&original, Some("pw"), &mut no_progress).unwrap();
+    assert!(opened.encrypted);
+    let added = td.path().join("added.txt");
+    write(&added, b"new secret");
+    let edited = td.path().join("edited.7z");
+    let edits = ZipEdits {
+        add_sources: vec![added],
+        add_prefix: "secret".into(),
+        renames: vec![("secret/note.txt".into(), "secret/renamed.txt".into())],
+        ..Default::default()
+    };
+    let err = save_edits(
+        &opened,
+        &edits,
+        &edited,
+        None,
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(err, EngineError::PasswordRequired), "got {err:?}");
+    let err = save_edits(
+        &opened,
+        &edits,
+        &edited,
+        Some("wrong"),
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(err, EngineError::WrongPassword), "got {err:?}");
+    save_edits(
+        &opened,
+        &edits,
+        &edited,
+        Some("pw"),
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let opened = open_archive(&edited, Some("pw"), &mut no_progress).unwrap();
+    assert!(opened.encrypted);
+    assert!(opened.entry_by_path("secret/note.txt").is_none());
+    for (name, expected) in [
+        ("secret/renamed.txt", b"classified".as_slice()),
+        ("secret/added.txt", b"new secret".as_slice()),
+    ] {
+        let entry = opened.entry_by_path(name).unwrap();
+        let (bytes, _) = read_entry_bytes(&opened, entry, 1024, Some("pw")).unwrap();
+        assert_eq!(bytes, expected, "{name}");
+    }
+    let target = opened.entry_by_path("secret/added.txt").unwrap();
+    let replacement = b"updated secret";
+    let result = replace_entry(
+        &opened,
+        target,
+        b"new secret",
+        replacement,
+        None,
+        &mut no_progress,
+        &AtomicBool::new(false),
+    );
+    assert!(matches!(result, Err(EngineError::PasswordRequired)));
+    let after = replace_entry(
+        &opened,
+        target,
+        b"new secret",
+        replacement,
+        Some("pw"),
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let updated = after.entry_by_path("secret/added.txt").unwrap();
+    assert_eq!(
+        read_entry_bytes(&after, updated, 1024, Some("pw"))
+            .unwrap()
+            .0,
+        replacement
+    );
+    let kept = after.entry_by_path("secret/renamed.txt").unwrap();
+    assert_eq!(
+        read_entry_bytes(&after, kept, 1024, Some("pw")).unwrap().0,
+        b"classified"
+    );
+}
+
+#[test]
+fn convert_archive_reexports_entries_and_validates_destination() {
+    let td = tempfile::tempdir().unwrap();
+    let src = td.path().join("docs");
+    write(&src.join("readme.md"), b"# Title");
+    write(&src.join("sub/data.txt"), b"payload");
+    let zip = td.path().join("source.zip");
+    create_archive(
+        &CreateOptions {
+            sources: vec![src],
+            dest: zip.clone(),
+            format: CreateFormat::Zip,
+            level: CompressionLevel::Normal,
+            zip_method: ZipMethod::Deflate,
+            password: None,
+            split_bytes: None,
+            include_hidden: true,
+            exclude_junk: false,
+        },
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let opened = open_archive(&zip, None, &mut no_progress).unwrap();
+    let target = td.path().join("converted.7z");
+    let options = ConvertOptions {
+        dest: target.clone(),
+        format: CreateFormat::SevenZ,
+        level: CompressionLevel::Normal,
+        zip_method: ZipMethod::Deflate,
+        password: Some("pw".into()),
+        split_bytes: None,
+        overwrite: false,
+    };
+    let result = convert_archive(
+        &opened,
+        None,
+        &options,
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(result.files, 2);
+    let err = convert_archive(
+        &opened,
+        None,
+        &options,
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(err, EngineError::Message(_)), "got {err:?}");
+    let converted = open_archive(&target, Some("pw"), &mut no_progress).unwrap();
+    for (name, expected) in [
+        ("docs/readme.md", b"# Title".as_slice()),
+        ("docs/sub/data.txt", b"payload".as_slice()),
+    ] {
+        let entry = converted.entry_by_path(name).unwrap();
+        let (bytes, _) = read_entry_bytes(&converted, entry, 1024, Some("pw")).unwrap();
+        assert_eq!(bytes, expected, "{name}");
+    }
+
+    let tar_gz = td.path().join("converted.tar.gz");
+    convert_archive(
+        &opened,
+        None,
+        &ConvertOptions {
+            dest: tar_gz.clone(),
+            format: CreateFormat::TarGz,
+            level: CompressionLevel::Fast,
+            zip_method: ZipMethod::Deflate,
+            password: None,
+            split_bytes: None,
+            overwrite: false,
+        },
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let converted = open_archive(&tar_gz, None, &mut no_progress).unwrap();
+    let entry = converted.entry_by_path("docs/sub/data.txt").unwrap();
+    assert_eq!(
+        read_entry_bytes(&converted, entry, 1024, None).unwrap().0,
+        b"payload"
+    );
+
+    let bad_gz = td.path().join("bad.gz");
+    let err = convert_archive(
+        &opened,
+        None,
+        &ConvertOptions {
+            dest: bad_gz,
+            format: CreateFormat::Gzip,
+            level: CompressionLevel::Normal,
+            zip_method: ZipMethod::Deflate,
+            password: None,
+            split_bytes: None,
+            overwrite: false,
+        },
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(err, EngineError::Message(_)), "got {err:?}");
 }
