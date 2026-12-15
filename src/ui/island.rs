@@ -2182,27 +2182,37 @@ impl Render for IslandView {
                 });
             }));
 
+        root = root.child(content);
         if presentation == IslandPresentation::Panel {
-            root = root.on_hover(cx.listener(|_this, hovered: &bool, _, cx| {
-                if !*hovered {
-                    let store = staging::store(cx);
-                    store.update(cx, |store, cx| {
-                        if store.more_menu || store.confirm_clear {
-                            store.more_menu = false;
-                            store.confirm_clear = false;
-                            cx.notify();
+            // Occluding popups drop ancestor hitboxes from the hit test, so the
+            // leave-window check lives on a topmost sensor that occlusion keeps.
+            root = root.child(
+                div()
+                    .id("island-hover-sensor")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_hover(cx.listener(|_this, hovered: &bool, _, cx| {
+                        if !*hovered {
+                            let store = staging::store(cx);
+                            store.update(cx, |store, cx| {
+                                if store.more_menu || store.confirm_clear {
+                                    store.more_menu = false;
+                                    store.confirm_clear = false;
+                                    cx.notify();
+                                }
+                                if !store.drag_active && store.items.is_empty() {
+                                    store.eye_x = 0.0;
+                                    store.eye_y = 0.0;
+                                    cx.notify();
+                                }
+                            });
                         }
-                        if !store.drag_active && store.items.is_empty() {
-                            store.eye_x = 0.0;
-                            store.eye_y = 0.0;
-                            cx.notify();
-                        }
-                    });
-                }
-            }));
+                    })),
+            );
         }
-
-        root.child(content).into_any_element()
+        root.into_any_element()
     }
 }
 
