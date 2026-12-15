@@ -20,7 +20,8 @@ pub const MONO_FONT_FAMILY: &str = if cfg!(target_os = "macos") {
 };
 
 pub const EXTENSIONS: &[&str] = &[
-    "zip", "7z", "rar", "tar", "tgz", "gz", "bz2", "xz", "zst", "001",
+    "zip", "7z", "rar", "tar", "tgz", "tbz2", "tbz", "txz", "tzst", "gz", "bz2", "xz", "zst",
+    "iso", "cab", "xar", "pkg", "001",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -8,7 +8,6 @@ use super::types::{
 };
 
 const MAX_CONTENT_SEARCH_BYTES: u64 = 8 * 1024 * 1024;
-const READ_LIMIT: usize = 4 * 1024 * 1024;
 
 fn read_limited(reader: &mut dyn Read, limit: usize) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(limit.min(64 * 1024));
@@ -61,7 +60,7 @@ pub fn search_content(
         return Ok(Vec::new());
     }
     match archive.format {
-        ArchiveFormat::Zip => search_zip(archive, &query, progress, cancel),
+        ArchiveFormat::Zip => search_zip(archive, &query, password, progress, cancel),
         ArchiveFormat::SevenZ => search_7z(archive, &query, password, progress, cancel),
         format if format.is_tar() => search_tar(archive, &query, format, progress, cancel),
         ArchiveFormat::Rar => Err(EngineError::message("RAR 暂不支持内容搜索")),
@@ -69,18 +68,36 @@ pub fn search_content(
     }
 }
 
+fn map_zip_search_error(error: zip::result::ZipError, had_password: bool) -> EngineError {
+    let text = error.to_string().to_ascii_lowercase();
+    if text.contains("password") || text.contains("crc") || text.contains("decrypt") {
+        if had_password {
+            EngineError::WrongPassword
+        } else {
+            EngineError::PasswordRequired
+        }
+    } else {
+        EngineError::message(format!("读取 ZIP 条目失败：{error}"))
+    }
+}
+
 fn search_zip(
     archive: &OpenedArchive,
     query: &str,
+    password: Option<&str>,
     progress: ProgressCallback<'_>,
     cancel: &AtomicBool,
 ) -> EngineResult<Vec<String>> {
+    if archive.encrypted && password.is_none() {
+        return Err(EngineError::PasswordRequired);
+    }
     let file = File::open(&archive.physical_path)?;
     let mut zip = zip::ZipArchive::new(file)
         .map_err(|e| EngineError::message(format!("无法读取 ZIP：{e}")))?;
     let total = searchable_size(archive);
     let mut done = 0usize;
     let mut matches = Vec::new();
+    let limit = MAX_CONTENT_SEARCH_BYTES as usize;
     for entry in &archive.entries {
         if entry.is_dir {
             continue;
@@ -90,13 +107,21 @@ fn search_zip(
         }
         report(progress, done, total, &entry.path);
         done += 1;
-        if entry.encrypted || entry.size > MAX_CONTENT_SEARCH_BYTES {
+        if entry.size == 0 || entry.size > MAX_CONTENT_SEARCH_BYTES {
             continue;
         }
-        let mut file = zip
-            .by_index(entry.index)
-            .map_err(|e| EngineError::message(format!("读取 ZIP 条目失败：{e}")))?;
-        let bytes = read_limited(&mut file, READ_LIMIT)?;
+        let mut file = if entry.encrypted {
+            zip.by_index_decrypt(entry.index, password.unwrap_or("").as_bytes())
+                .map_err(|e| map_zip_search_error(e, password.is_some()))?
+        } else {
+            zip.by_index(entry.index)
+                .map_err(|e| EngineError::message(format!("读取 ZIP 条目失败：{e}")))?
+        };
+        let bytes = match read_limited(&mut file, limit) {
+            Ok(bytes) => bytes,
+            Err(_) if entry.encrypted => return Err(EngineError::WrongPassword),
+            Err(error) => return Err(error.into()),
+        };
         if scan_bytes(&bytes, query) {
             matches.push(entry.path.clone());
         }
@@ -143,7 +168,7 @@ fn search_7z(
                 report(progress, done, total, &path);
                 done += 1;
                 if entry.size <= MAX_CONTENT_SEARCH_BYTES {
-                    match read_limited(input, READ_LIMIT) {
+                    match read_limited(input, MAX_CONTENT_SEARCH_BYTES as usize) {
                         Ok(bytes) if scan_bytes(&bytes, query) => matches.push(path),
                         Ok(_) => {}
                         Err(_) => {}
@@ -198,7 +223,7 @@ fn search_tar(
         if size == 0 || size > MAX_CONTENT_SEARCH_BYTES {
             continue;
         }
-        let bytes = read_limited(&mut entry, READ_LIMIT)?;
+        let bytes = read_limited(&mut entry, MAX_CONTENT_SEARCH_BYTES as usize)?;
         if scan_bytes(&bytes, query) {
             matches.push(path);
         }

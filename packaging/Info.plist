@@ -47,10 +47,18 @@
                 <string>rar</string>
                 <string>tar</string>
                 <string>tgz</string>
+                <string>tbz2</string>
+                <string>tbz</string>
+                <string>txz</string>
+                <string>tzst</string>
                 <string>gz</string>
                 <string>bz2</string>
                 <string>xz</string>
                 <string>zst</string>
+                <string>iso</string>
+                <string>cab</string>
+                <string>xar</string>
+                <string>pkg</string>
                 <string>001</string>
             </array>
             <key>LSItemContentTypes</key>
@@ -65,6 +73,14 @@
                 <string>org.tukaani.xz-archive</string>
                 <string>com.zipbox.archive.zstd</string>
                 <string>com.zipbox.archive.split</string>
+                <string>public.iso-image</string>
+                <string>com.apple.installer-package-archive</string>
+                <string>com.zipbox.archive.tbz2</string>
+                <string>com.zipbox.archive.tbz</string>
+                <string>com.zipbox.archive.txz</string>
+                <string>com.zipbox.archive.tzst</string>
+                <string>com.zipbox.archive.cab</string>
+                <string>com.zipbox.archive.xar</string>
             </array>
         </dict>
     </array>
@@ -89,6 +105,66 @@
             <array><string>public.data</string><string>public.archive</string></array>
             <key>UTTypeTagSpecification</key>
             <dict><key>public.filename-extension</key><array><string>001</string></array></dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.zipbox.archive.tbz2</string>
+            <key>UTTypeDescription</key>
+            <string>Bzip2 Compressed Tar Archive</string>
+            <key>UTTypeConformsTo</key>
+            <array><string>public.archive</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict><key>public.filename-extension</key><array><string>tbz2</string></array></dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.zipbox.archive.tbz</string>
+            <key>UTTypeDescription</key>
+            <string>Bzip Compressed Tar Archive</string>
+            <key>UTTypeConformsTo</key>
+            <array><string>public.archive</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict><key>public.filename-extension</key><array><string>tbz</string></array></dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.zipbox.archive.txz</string>
+            <key>UTTypeDescription</key>
+            <string>XZ Compressed Tar Archive</string>
+            <key>UTTypeConformsTo</key>
+            <array><string>public.archive</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict><key>public.filename-extension</key><array><string>txz</string></array></dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.zipbox.archive.tzst</string>
+            <key>UTTypeDescription</key>
+            <string>Zstandard Compressed Tar Archive</string>
+            <key>UTTypeConformsTo</key>
+            <array><string>public.archive</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict><key>public.filename-extension</key><array><string>tzst</string></array></dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.zipbox.archive.cab</string>
+            <key>UTTypeDescription</key>
+            <string>Cabinet Archive</string>
+            <key>UTTypeConformsTo</key>
+            <array><string>public.data</string><string>public.archive</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict><key>public.filename-extension</key><array><string>cab</string></array></dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.zipbox.archive.xar</string>
+            <key>UTTypeDescription</key>
+            <string>XAR Archive</string>
+            <key>UTTypeConformsTo</key>
+            <array><string>public.data</string><string>public.archive</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict><key>public.filename-extension</key><array><string>xar</string></array></dict>
         </dict>
     </array>
     <key>LSMinimumSystemVersion</key>

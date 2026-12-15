@@ -376,6 +376,52 @@ pub fn extract_archive(
     result
 }
 
+fn drain_verified(
+    reader: &mut dyn Read,
+    tracker: &mut Tracker<'_>,
+    cancel: &AtomicBool,
+) -> std::io::Result<u64> {
+    let mut buffer = [0u8; 128 * 1024];
+    let mut total = 0u64;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled",
+            ));
+        }
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        tracker.add(read as u64);
+        total = total.saturating_add(read as u64);
+    }
+    Ok(total)
+}
+
+struct VerifySink<'a, 'p> {
+    tracker: &'a mut Tracker<'p>,
+    cancel: &'a AtomicBool,
+}
+
+impl Write for VerifySink<'_, '_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled",
+            ));
+        }
+        self.tracker.add(buf.len() as u64);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub fn test_archive(
     archive: &OpenedArchive,
     password: Option<&str>,
@@ -385,19 +431,417 @@ pub fn test_archive(
     if archive.encrypted && password.is_none() {
         return Err(EngineError::PasswordRequired);
     }
-    let temp = tempfile::Builder::new()
-        .prefix("zipbox-test-")
-        .tempdir()
-        .map_err(|e| EngineError::message(format!("无法创建测试目录：{e}")))?;
-    extract_archive(
-        archive,
-        temp.path(),
-        None,
-        OverwriteMode::Overwrite,
-        password,
-        progress,
-        cancel,
+    let selection = Selection::new(None);
+    let (total, files_total) = target_sizes(archive, &selection);
+    let mut tracker = Tracker::new(progress, total, files_total);
+    let result = match archive.format {
+        ArchiveFormat::Zip => verify_zip(archive, password, &mut tracker, cancel),
+        ArchiveFormat::SevenZ => verify_7z(archive, password, &mut tracker, cancel),
+        ArchiveFormat::Rar => verify_rar(archive, password, &mut tracker, cancel),
+        ArchiveFormat::Iso => verify_iso(archive, &mut tracker, cancel),
+        ArchiveFormat::Cab => verify_cab(archive, &mut tracker, cancel),
+        ArchiveFormat::Xar => verify_xar(archive, &mut tracker, cancel),
+        format if format.is_tar() => verify_tar(archive, format, &mut tracker, cancel),
+        format if format.is_single_stream() => verify_single(archive, format, &mut tracker, cancel),
+        _ => Err(EngineError::UnsupportedFormat),
+    };
+    tracker.emit(true);
+    result
+}
+
+fn verify_zip(
+    archive: &OpenedArchive,
+    password: Option<&str>,
+    tracker: &mut Tracker<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<ExtractReport> {
+    let file = File::open(&archive.physical_path)?;
+    let mut zip = zip::ZipArchive::new(file)
+        .map_err(|e| EngineError::message(format!("无法读取 ZIP：{e}")))?;
+    let mut report = ExtractReport::default();
+    for entry in &archive.entries {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EngineError::Cancelled);
+        }
+        if entry.is_symlink {
+            report
+                .warnings
+                .push(format!("已跳过符号链接：{}", entry.path));
+            continue;
+        }
+        if entry.is_dir {
+            report.dirs += 1;
+            continue;
+        }
+        let mut zf = if entry.encrypted {
+            if password.is_none() {
+                return Err(EngineError::PasswordRequired);
+            }
+            zip.by_index_decrypt(entry.index, password.unwrap_or("").as_bytes())
+                .map_err(|e| map_zip_error(e, password.is_some()))?
+        } else {
+            zip.by_index(entry.index)
+                .map_err(|e| map_zip_error(e, password.is_some()))?
+        };
+        tracker.start_file(&entry.path);
+        let written = match drain_verified(&mut zf, tracker, cancel) {
+            Ok(written) => written,
+            Err(_) if cancel.load(Ordering::Relaxed) => return Err(EngineError::Cancelled),
+            Err(_) if entry.encrypted => return Err(EngineError::WrongPassword),
+            Err(error) => {
+                return Err(EngineError::message(format!(
+                    "校验失败（{}）：{error}",
+                    entry.path
+                )));
+            }
+        };
+        tracker.finish_file();
+        report.files += 1;
+        report.bytes = report.bytes.saturating_add(written);
+    }
+    Ok(report)
+}
+
+fn verify_7z(
+    archive: &OpenedArchive,
+    password: Option<&str>,
+    tracker: &mut Tracker<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<ExtractReport> {
+    let file = File::open(&archive.physical_path)?;
+    let mut reader = sevenz_rust2::ArchiveReader::new(
+        file,
+        sevenz_rust2::Password::from(password.unwrap_or("")),
     )
+    .map_err(|e| map_7z_error(e, password.is_some()))?;
+    let mut report = ExtractReport::default();
+    let mut read_error: Option<EngineError> = None;
+    let mut cancelled = false;
+    let result = reader.for_each_entries(|entry, input| {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            return Ok(false);
+        }
+        let Some(path) = normalize_entry_path(&entry.name) else {
+            return Ok(true);
+        };
+        if entry.is_directory {
+            report.dirs += 1;
+            return Ok(true);
+        }
+        tracker.start_file(&path);
+        match drain_verified(input, tracker, cancel) {
+            Ok(written) => {
+                tracker.finish_file();
+                report.files += 1;
+                report.bytes = report.bytes.saturating_add(written);
+            }
+            Err(error) => {
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
+                } else {
+                    read_error = Some(EngineError::message(format!("校验失败（{path}）：{error}")));
+                }
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    });
+    if let Some(error) = read_error {
+        return Err(error);
+    }
+    if cancelled {
+        return Err(EngineError::Cancelled);
+    }
+    result.map_err(|e| map_7z_error(e, password.is_some()))?;
+    Ok(report)
+}
+
+fn verify_rar(
+    archive: &OpenedArchive,
+    password: Option<&str>,
+    tracker: &mut Tracker<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<ExtractReport> {
+    let opener = if let Some(password) = password {
+        unrar::Archive::with_password(&archive.physical_path, password)
+    } else {
+        unrar::Archive::new(&archive.physical_path)
+    };
+    let mut cursor = opener.open_for_processing().map_err(map_rar_error)?;
+    let mut report = ExtractReport::default();
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EngineError::Cancelled);
+        }
+        let header = cursor.read_header().map_err(map_rar_error)?;
+        let Some(header) = header else {
+            break;
+        };
+        let name = header.entry().filename.to_string_lossy().to_string();
+        let Some(path) = normalize_entry_path(&name) else {
+            cursor = header.skip().map_err(map_rar_error)?;
+            continue;
+        };
+        if header.entry().is_directory() {
+            report.dirs += 1;
+            cursor = header.skip().map_err(map_rar_error)?;
+            continue;
+        }
+        if header.entry().is_encrypted() && password.is_none() {
+            return Err(EngineError::PasswordRequired);
+        }
+        let size = header.entry().unpacked_size;
+        tracker.start_file(&path);
+        cursor = header.test().map_err(map_rar_error)?;
+        tracker.add(size);
+        tracker.finish_file();
+        report.files += 1;
+        report.bytes = report.bytes.saturating_add(size);
+    }
+    Ok(report)
+}
+
+fn verify_tar(
+    archive: &OpenedArchive,
+    format: ArchiveFormat,
+    tracker: &mut Tracker<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<ExtractReport> {
+    let stream = open_tar_stream(&archive.physical_path, format)?;
+    let mut tar = tar::Archive::new(stream);
+    let mut report = ExtractReport::default();
+    {
+        let entries = tar
+            .entries()
+            .map_err(|e| EngineError::message(format!("无法读取 TAR：{e}")))?;
+        for entry in entries {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(EngineError::Cancelled);
+            }
+            let mut entry =
+                entry.map_err(|e| EngineError::message(format!("TAR 条目读取失败：{e}")))?;
+            let raw_path = entry.path_bytes().to_vec();
+            let name = String::from_utf8_lossy(&raw_path).to_string();
+            let Some(entry_path) = normalize_entry_path(&name) else {
+                report.warnings.push(format!("已跳过不安全的路径：{name}"));
+                continue;
+            };
+            let kind = entry.header().entry_type();
+            if kind.is_symlink() || kind.is_hard_link() {
+                report.warnings.push(format!("已跳过链接：{entry_path}"));
+                continue;
+            }
+            if kind.is_dir() {
+                report.dirs += 1;
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            tracker.start_file(&entry_path);
+            let written = match drain_verified(&mut entry, tracker, cancel) {
+                Ok(written) => written,
+                Err(_) if cancel.load(Ordering::Relaxed) => {
+                    return Err(EngineError::Cancelled);
+                }
+                Err(error) => {
+                    return Err(EngineError::message(format!(
+                        "校验失败（{entry_path}）：{error}"
+                    )));
+                }
+            };
+            tracker.finish_file();
+            report.files += 1;
+            report.bytes = report.bytes.saturating_add(written);
+        }
+    }
+    // Drain the remaining compressed stream so decoders verify their trailing checksums.
+    let mut stream = tar.into_inner();
+    let mut probe = [0u8; 32 * 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EngineError::Cancelled);
+        }
+        match stream.read(&mut probe) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) => {
+                return Err(EngineError::message(format!(
+                    "校验失败（TAR 尾部）：{error}"
+                )));
+            }
+        }
+    }
+    Ok(report)
+}
+
+fn verify_single(
+    archive: &OpenedArchive,
+    format: ArchiveFormat,
+    tracker: &mut Tracker<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<ExtractReport> {
+    let mut report = ExtractReport::default();
+    let Some(entry) = archive.entries.first() else {
+        return Ok(report);
+    };
+    let file = std::io::BufReader::new(File::open(&archive.physical_path)?);
+    let mut reader: Box<dyn Read> = match format {
+        ArchiveFormat::Gzip => Box::new(flate2::read::GzDecoder::new(file)),
+        ArchiveFormat::Bzip2 => Box::new(bzip2::read::BzDecoder::new(file)),
+        ArchiveFormat::Xz => Box::new(xz2::read::XzDecoder::new(file)),
+        ArchiveFormat::Zstd => Box::new(
+            zstd::stream::read::Decoder::new(file)
+                .map_err(|e| EngineError::message(format!("ZSTD 初始化失败：{e}")))?,
+        ),
+        _ => return Err(EngineError::UnsupportedFormat),
+    };
+    tracker.start_file(&entry.path);
+    let written = match drain_verified(&mut reader, tracker, cancel) {
+        Ok(written) => written,
+        Err(_) if cancel.load(Ordering::Relaxed) => return Err(EngineError::Cancelled),
+        Err(error) => {
+            return Err(EngineError::message(format!(
+                "校验失败（{}）：{error}",
+                entry.path
+            )));
+        }
+    };
+    tracker.finish_file();
+    report.files = 1;
+    report.bytes = written;
+    Ok(report)
+}
+
+fn verify_iso(
+    archive: &OpenedArchive,
+    tracker: &mut Tracker<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<ExtractReport> {
+    let (mut iso, nodes) = iso_nodes(&archive.physical_path)?;
+    let mut report = ExtractReport::default();
+    for node in nodes {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EngineError::Cancelled);
+        }
+        if node.entry.is_folder() {
+            report.dirs += 1;
+            continue;
+        }
+        tracker.start_file(&node.path);
+        let written = {
+            let mut sink = VerifySink { tracker, cancel };
+            copy_iso_entry(&mut iso, &node, &mut sink, &mut |_| {}, cancel)?
+        };
+        tracker.finish_file();
+        report.files += 1;
+        report.bytes = report.bytes.saturating_add(written);
+    }
+    Ok(report)
+}
+
+fn verify_cab(
+    archive: &OpenedArchive,
+    tracker: &mut Tracker<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<ExtractReport> {
+    let file = File::open(&archive.physical_path)?;
+    let mut cabinet =
+        cab::Cabinet::new(file).map_err(|e| EngineError::message(format!("无法读取 CAB：{e}")))?;
+    let mut files: Vec<(String, String)> = Vec::new();
+    for folder in cabinet.folder_entries() {
+        for entry in folder.file_entries() {
+            let raw = entry.name().to_string();
+            if let Some(path) = normalize_entry_path(&raw) {
+                files.push((raw, path));
+            }
+        }
+    }
+    let mut report = ExtractReport::default();
+    for (raw, path) in files {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EngineError::Cancelled);
+        }
+        tracker.start_file(&path);
+        let mut reader = cabinet
+            .read_file(&raw)
+            .map_err(|e| EngineError::message(format!("CAB 解压失败：{e}")))?;
+        let written = match drain_verified(&mut reader, tracker, cancel) {
+            Ok(written) => written,
+            Err(_) if cancel.load(Ordering::Relaxed) => return Err(EngineError::Cancelled),
+            Err(error) => {
+                return Err(EngineError::message(format!("校验失败（{path}）：{error}")));
+            }
+        };
+        tracker.finish_file();
+        report.files += 1;
+        report.bytes = report.bytes.saturating_add(written);
+    }
+    Ok(report)
+}
+
+fn verify_xar(
+    archive: &OpenedArchive,
+    tracker: &mut Tracker<'_>,
+    cancel: &AtomicBool,
+) -> EngineResult<ExtractReport> {
+    let file = File::open(&archive.physical_path)?;
+    let mut reader = apple_xar::reader::XarReader::new(file)
+        .map_err(|e| EngineError::message(format!("无法读取 XAR/PKG：{e}")))?;
+    let files = reader
+        .files()
+        .map_err(|e| EngineError::message(format!("无法读取 XAR/PKG：{e}")))?;
+    let mut report = ExtractReport::default();
+    for (raw_path, item) in files {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EngineError::Cancelled);
+        }
+        let decoded = decode_xar_path(&raw_path);
+        let Some(entry_path) = normalize_entry_path(&decoded) else {
+            continue;
+        };
+        if matches!(
+            item.file_type,
+            apple_xar::table_of_contents::FileType::Directory
+        ) {
+            report.dirs += 1;
+            continue;
+        }
+        if matches!(
+            item.file_type,
+            apple_xar::table_of_contents::FileType::Link
+                | apple_xar::table_of_contents::FileType::HardLink
+        ) {
+            report
+                .warnings
+                .push(format!("已跳过符号链接：{entry_path}"));
+            continue;
+        }
+        let size = item
+            .data
+            .as_ref()
+            .map(|data| data.size)
+            .or(item.size)
+            .unwrap_or(0);
+        tracker.start_file(&entry_path);
+        let result = {
+            let mut sink = VerifySink { tracker, cancel };
+            reader.write_file_data_decoded_from_file(&item, &mut sink)
+        };
+        if let Err(error) = result {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(EngineError::Cancelled);
+            }
+            return Err(EngineError::message(format!(
+                "校验失败（{entry_path}）：{error}"
+            )));
+        }
+        tracker.finish_file();
+        report.files += 1;
+        report.bytes = report.bytes.saturating_add(size);
+    }
+    Ok(report)
 }
 
 fn extract_zip(
@@ -1260,11 +1704,10 @@ fn cab_raw_name_for(cabinet: &cab::Cabinet<File>, wanted: &str) -> EngineResult<
 fn copy_iso_entry(
     iso: &mut iso9660_simple::ISO9660,
     node: &super::read::IsoNode,
-    out: &mut File,
+    out: &mut dyn Write,
     progress: &mut dyn FnMut(u64),
     cancel: &AtomicBool,
 ) -> EngineResult<u64> {
-    use std::io::Write as _;
     let size = node.entry.file_size() as usize;
     let mut buffer = [0u8; 128 * 1024];
     let mut offset = 0usize;

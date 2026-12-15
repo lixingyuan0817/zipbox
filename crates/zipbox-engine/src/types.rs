@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -227,6 +228,7 @@ pub struct OpenedArchive {
     pub display_path: PathBuf,
     pub display_name: String,
     pub entries: Vec<ArchiveEntry>,
+    pub(crate) entry_index: HashMap<String, usize>,
     pub encrypted: bool,
     #[allow(dead_code)]
     pub encrypted_headers: bool,
@@ -249,7 +251,9 @@ impl OpenedArchive {
     }
 
     pub fn entry_by_path(&self, path: &str) -> Option<&ArchiveEntry> {
-        self.entries.iter().find(|e| e.path == path)
+        self.entry_index
+            .get(path)
+            .and_then(|index| self.entries.get(*index))
     }
 }
 

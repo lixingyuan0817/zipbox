@@ -894,3 +894,210 @@ fn extra_formats_iso_cab_xar() {
         );
     }
 }
+
+#[test]
+fn content_search_handles_encrypted_zip_and_entry_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let secret = temp.path().join("secret.txt");
+    write(&secret, b"classified needle");
+    let encrypted = temp.path().join("secret.zip");
+    create_archive(
+        &CreateOptions {
+            sources: vec![secret],
+            dest: encrypted.clone(),
+            format: CreateFormat::Zip,
+            level: CompressionLevel::Normal,
+            zip_method: ZipMethod::Deflate,
+            password: Some("pw".into()),
+            split_bytes: None,
+            include_hidden: true,
+            exclude_junk: false,
+        },
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let opened = open_archive(&encrypted, Some("pw"), &mut no_progress).unwrap();
+    let err = search_content(
+        &opened,
+        "needle",
+        None,
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(err, EngineError::PasswordRequired), "got {err:?}");
+    let err = search_content(
+        &opened,
+        "needle",
+        Some("wrong"),
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(err, EngineError::WrongPassword), "got {err:?}");
+    let matches = search_content(
+        &opened,
+        "needle",
+        Some("pw"),
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(matches, vec!["secret.txt".to_string()]);
+
+    let folder = temp.path().join("sized");
+    let mut large = vec![b'a'; 5 * 1024 * 1024];
+    large.extend_from_slice(b"needle");
+    write(&folder.join("large.txt"), &large);
+    let mut huge = vec![b'b'; 8 * 1024 * 1024 + 1];
+    huge.extend_from_slice(b"needle");
+    write(&folder.join("huge.txt"), &huge);
+    let dest = temp.path().join("sized.zip");
+    create_archive(
+        &CreateOptions {
+            sources: vec![folder],
+            dest: dest.clone(),
+            format: CreateFormat::Zip,
+            level: CompressionLevel::Normal,
+            zip_method: ZipMethod::Store,
+            password: None,
+            split_bytes: None,
+            include_hidden: true,
+            exclude_junk: false,
+        },
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let opened = open_archive(&dest, None, &mut no_progress).unwrap();
+    let matches = search_content(
+        &opened,
+        "needle",
+        None,
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(matches, vec!["sized/large.txt".to_string()]);
+}
+
+#[test]
+fn test_archive_streams_and_detects_corruption() {
+    let temp = tempfile::tempdir().unwrap();
+    let content = b"ZIPBOX-VERIFY-CONTENT";
+    let src = temp.path().join("payload.txt");
+    write(&src, content);
+    let dest = temp.path().join("verify.zip");
+    create_archive(
+        &CreateOptions {
+            sources: vec![src],
+            dest: dest.clone(),
+            format: CreateFormat::Zip,
+            level: CompressionLevel::Normal,
+            zip_method: ZipMethod::Store,
+            password: None,
+            split_bytes: None,
+            include_hidden: true,
+            exclude_junk: false,
+        },
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let opened = open_archive(&dest, None, &mut no_progress).unwrap();
+    let report = test_archive(&opened, None, &mut no_progress, &AtomicBool::new(false)).unwrap();
+    assert_eq!(report.files, 1);
+    assert_eq!(report.bytes, content.len() as u64);
+
+    let mut bytes = std::fs::read(&dest).unwrap();
+    let offset = bytes
+        .windows(content.len())
+        .position(|window| window == content)
+        .expect("stored ZIP payload");
+    bytes[offset] ^= 0xff;
+    std::fs::write(&dest, bytes).unwrap();
+    let opened = open_archive(&dest, None, &mut no_progress).unwrap();
+    let err = test_archive(&opened, None, &mut no_progress, &AtomicBool::new(false)).unwrap_err();
+    assert!(matches!(err, EngineError::Message(_)), "got {err:?}");
+
+    let secret = temp.path().join("secret.txt");
+    write(&secret, b"classified");
+    let encrypted = temp.path().join("secret.zip");
+    create_archive(
+        &CreateOptions {
+            sources: vec![secret],
+            dest: encrypted.clone(),
+            format: CreateFormat::Zip,
+            level: CompressionLevel::Normal,
+            zip_method: ZipMethod::Deflate,
+            password: Some("pw".into()),
+            split_bytes: None,
+            include_hidden: true,
+            exclude_junk: false,
+        },
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let opened = open_archive(&encrypted, Some("pw"), &mut no_progress).unwrap();
+    let err = test_archive(&opened, None, &mut no_progress, &AtomicBool::new(false)).unwrap_err();
+    assert!(matches!(err, EngineError::PasswordRequired), "got {err:?}");
+    let err = test_archive(
+        &opened,
+        Some("wrong"),
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(err, EngineError::WrongPassword), "got {err:?}");
+    test_archive(
+        &opened,
+        Some("pw"),
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for name in ["sample.iso", "sample.cab", "sample.xar", "version.rar"] {
+        let opened = open_archive(&fixtures.join(name), None, &mut no_progress).unwrap();
+        let report =
+            test_archive(&opened, None, &mut no_progress, &AtomicBool::new(false)).unwrap();
+        assert_eq!(report.files, opened.file_count(), "{name}");
+    }
+
+    let folder = temp.path().join("multi");
+    write(&folder.join("a.txt"), b"verify sevenz tar stream");
+    for format in [
+        CreateFormat::SevenZ,
+        CreateFormat::TarGz,
+        CreateFormat::Gzip,
+    ] {
+        let dest = temp.path().join(format!("verify.{}", format.extension()));
+        create_archive(
+            &CreateOptions {
+                sources: vec![if format.is_single_stream() {
+                    folder.join("a.txt")
+                } else {
+                    folder.clone()
+                }],
+                dest: dest.clone(),
+                format,
+                level: CompressionLevel::Normal,
+                zip_method: ZipMethod::Deflate,
+                password: None,
+                split_bytes: None,
+                include_hidden: true,
+                exclude_junk: false,
+            },
+            &mut no_progress,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let opened = open_archive(&dest, None, &mut no_progress).unwrap();
+        let report =
+            test_archive(&opened, None, &mut no_progress, &AtomicBool::new(false)).unwrap();
+        assert_eq!(report.files, 1, "{format:?}");
+    }
+}

@@ -26,6 +26,12 @@ use zipbox_platform::{EXTENSIONS, FormatAssociation, ShellMenuAction, ShellMenuL
 pub const DECLARED_TYPES: &[(&str, &str)] = &[
     ("zst", "com.zipbox.archive.zstd"),
     ("001", "com.zipbox.archive.split"),
+    ("tbz2", "com.zipbox.archive.tbz2"),
+    ("tbz", "com.zipbox.archive.tbz"),
+    ("txz", "com.zipbox.archive.txz"),
+    ("tzst", "com.zipbox.archive.tzst"),
+    ("cab", "com.zipbox.archive.cab"),
+    ("xar", "com.zipbox.archive.xar"),
 ];
 
 #[link(name = "CoreServices", kind = "framework")]

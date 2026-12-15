@@ -122,12 +122,17 @@ pub fn open_archive(
     } else {
         None
     };
+    let mut entry_index = std::collections::HashMap::with_capacity(listed.entries.len());
+    for (index, entry) in listed.entries.iter().enumerate() {
+        entry_index.entry(entry.path.clone()).or_insert(index);
+    }
     Ok(OpenedArchive {
         format,
         physical_path: prepared.physical_path,
         display_path: prepared.display_path,
         display_name,
         entries: listed.entries,
+        entry_index,
         encrypted: listed.encrypted,
         encrypted_headers: listed.encrypted_headers,
         is_split: prepared.is_split,
