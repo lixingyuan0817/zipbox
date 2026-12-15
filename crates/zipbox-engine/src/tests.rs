@@ -1508,3 +1508,89 @@ fn convert_archive_reexports_entries_and_validates_destination() {
     .unwrap_err();
     assert!(matches!(err, EngineError::Message(_)), "got {err:?}");
 }
+
+#[test]
+fn preview_reports_media_info_cards() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("media");
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&40u32.to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&44100u32.to_le_bytes());
+    wav.extend_from_slice(&176400u32.to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&0u32.to_le_bytes());
+    write(&source.join("doc.pdf"), b"%PDF-1.7\nbody");
+    write(&source.join("sound.wav"), &wav);
+    write(&source.join("clip.mp4"), b"\x00\x00\x00\x18ftypmp42");
+    write(&source.join("font.ttf"), b"\x00\x01\x00\x00");
+    let dest = temp.path().join("media.zip");
+    create_archive(
+        &CreateOptions {
+            sources: vec![source],
+            dest: dest.clone(),
+            format: CreateFormat::Zip,
+            level: CompressionLevel::Normal,
+            zip_method: ZipMethod::Deflate,
+            password: None,
+            split_bytes: None,
+            include_hidden: true,
+            exclude_junk: false,
+        },
+        &mut no_progress,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let opened = open_archive(&dest, None, &mut no_progress).unwrap();
+    let cache = temp.path().join("cache");
+    let pdf = opened.entry_by_path("media/doc.pdf").unwrap();
+    match preview_entry(&opened, pdf, &cache, None, 1024).unwrap() {
+        PreviewPayload::Info(info) => {
+            assert_eq!(info.kind, InfoKind::Pdf);
+            assert!(
+                info.details
+                    .iter()
+                    .any(|(field, value)| *field == InfoField::Version && value == "PDF 1.7")
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    let wav_entry = opened.entry_by_path("media/sound.wav").unwrap();
+    match preview_entry(&opened, wav_entry, &cache, None, 1024).unwrap() {
+        PreviewPayload::Info(info) => {
+            assert_eq!(info.kind, InfoKind::Audio);
+            assert!(
+                info.details
+                    .iter()
+                    .any(|(field, value)| *field == InfoField::SampleRate && value == "44100 Hz")
+            );
+            assert!(
+                info.details
+                    .iter()
+                    .any(|(field, value)| *field == InfoField::Channels && value == "2")
+            );
+            assert!(
+                info.details
+                    .iter()
+                    .any(|(field, value)| *field == InfoField::BitDepth && value == "16 bit")
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    for (name, kind) in [
+        ("media/clip.mp4", InfoKind::Video),
+        ("media/font.ttf", InfoKind::Font),
+    ] {
+        let entry = opened.entry_by_path(name).unwrap();
+        match preview_entry(&opened, entry, &cache, None, 1024).unwrap() {
+            PreviewPayload::Info(info) => assert_eq!(info.kind, kind),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}

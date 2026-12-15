@@ -947,6 +947,15 @@ impl ZipBoxApp {
                     .when_some(preview.row.modified, |this, modified| {
                         this.child("·").child(format_date(Some(modified)))
                     })
+                    .child(div().flex_1())
+                    .child(
+                        icon_button(
+                            "preview-sidebar-open",
+                            AppIcon::SquareArrowOutUpRight,
+                            "用系统应用打开",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.open_sidebar_external(cx))),
+                    )
             });
         v_flex()
             .id("preview-sidebar")
@@ -1695,6 +1704,7 @@ fn sidebar_preview_body(preview: &SidebarPreview, palette: Palette, cx: &App) ->
             .overflow_hidden()
             .child(img(path.clone()).object_fit(ObjectFit::Contain).size_full())
             .into_any_element(),
+        Some(PreviewPayload::Info(info)) => preview_info_view(info, palette, false),
         Some(PreviewPayload::Text { content, .. }) => div()
             .id("sidebar-preview-text")
             .size_full()

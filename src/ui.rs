@@ -22,7 +22,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use zipbox_engine::{EngineError, OverwriteMode, PreviewPayload};
+use zipbox_engine::{EngineError, InfoField, InfoKind, OverwriteMode, PreviewInfo, PreviewPayload};
 
 use crate::app::*;
 use crate::platform::{self, reveal_in_file_manager};
@@ -277,6 +277,110 @@ impl Render for ZipBoxApp {
         )
         .into_any_element()
     }
+}
+
+fn preview_info_icon(kind: InfoKind) -> AppIcon {
+    match kind {
+        InfoKind::Pdf => AppIcon::FileCode,
+        InfoKind::Audio => AppIcon::FileMusic,
+        InfoKind::Video => AppIcon::FileVideoCamera,
+        InfoKind::Font => AppIcon::Braces,
+    }
+}
+
+fn preview_info_kind_label(kind: InfoKind) -> &'static str {
+    match kind {
+        InfoKind::Pdf => "PDF 文档",
+        InfoKind::Audio => "音频",
+        InfoKind::Video => "视频",
+        InfoKind::Font => "字体",
+    }
+}
+
+fn preview_info_field_label(field: InfoField) -> &'static str {
+    match field {
+        InfoField::Format => "格式",
+        InfoField::Version => "版本",
+        InfoField::SampleRate => "采样率",
+        InfoField::Channels => "声道",
+        InfoField::BitDepth => "位深",
+    }
+}
+
+fn preview_info_view(info: &PreviewInfo, palette: Palette, compact: bool) -> AnyElement {
+    let row_text = if compact { 10.5 } else { TEXT_CAPTION };
+    let mut rows = v_flex().w_full().gap(px(4.0)).child(
+        h_flex()
+            .w_full()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .text_size(px(row_text))
+                    .text_color(palette.secondary)
+                    .child("大小"),
+            )
+            .child(
+                div()
+                    .text_size(px(row_text))
+                    .text_color(palette.text)
+                    .child(format_size(info.bytes)),
+            ),
+    );
+    for (field, value) in &info.details {
+        rows = rows.child(
+            h_flex()
+                .w_full()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .text_size(px(row_text))
+                        .text_color(palette.secondary)
+                        .child(preview_info_field_label(*field)),
+                )
+                .child(
+                    div()
+                        .text_size(px(row_text))
+                        .text_color(palette.text)
+                        .child(value.clone()),
+                ),
+        );
+    }
+    v_flex()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap(if compact { px(6.0) } else { px(12.0) })
+        .p(if compact { px(10.0) } else { px(28.0) })
+        .child(
+            Icon::new(preview_info_icon(info.kind))
+                .size(px(if compact { 30.0 } else { 54.0 }))
+                .text_color(palette.accent),
+        )
+        .child(
+            div()
+                .text_size(px(if compact { 12.0 } else { 17.0 }))
+                .font_medium()
+                .text_color(palette.text)
+                .child(preview_info_kind_label(info.kind)),
+        )
+        .child(
+            div()
+                .w_full()
+                .max_w(px(if compact { 220.0 } else { 340.0 }))
+                .p(px(if compact { 8.0 } else { 12.0 }))
+                .rounded(px(RADIUS_CONTROL))
+                .bg(palette.hover)
+                .child(rows),
+        )
+        .when(!compact, |this| {
+            this.child(form_message(
+                "使用系统应用打开以查看内容。",
+                palette.secondary,
+            ))
+        })
+        .into_any_element()
 }
 
 impl ZipBoxApp {
@@ -2424,6 +2528,7 @@ impl ZipBoxApp {
                 .overflow_hidden()
                 .child(img(path.clone()).object_fit(ObjectFit::Contain).size_full())
                 .into_any_element(),
+            Some(PreviewPayload::Info(info)) => preview_info_view(info, palette, true),
             Some(PreviewPayload::Text { content, .. })
             | Some(PreviewPayload::Markdown { content, .. }) => {
                 let snippet: String = content.chars().take(360).collect();
@@ -2946,11 +3051,109 @@ impl ZipBoxApp {
                 .into_any_element()
         } else {
             match &quicklook.payload {
-                Some(PreviewPayload::Image { path }) => div()
-                    .size_full()
-                    .p(px(18.0))
-                    .child(img(path.clone()).object_fit(ObjectFit::Contain).size_full())
-                    .into_any_element(),
+                Some(PreviewPayload::Image { path }) => {
+                    let zoom = quicklook.image_zoom;
+                    let avail_w = (width - px(36.0)).max(px(160.0));
+                    let avail_h = (height - px(154.0)).max(px(160.0));
+                    let scaled_w = avail_w * zoom;
+                    let scaled_h = avail_h * zoom;
+                    let display_path = quicklook
+                        .image_rotated
+                        .clone()
+                        .unwrap_or_else(|| path.clone());
+                    v_flex()
+                        .id("quicklook-image-view")
+                        .size_full()
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(6.0))
+                                .px(px(18.0))
+                                .pt(px(8.0))
+                                .child(
+                                    kit_button("quicklook-zoom-out")
+                                        .ghost()
+                                        .small()
+                                        .label("缩小")
+                                        .disabled(zoom <= 0.25)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.quicklook_zoom(-0.25, cx)
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(TEXT_CAPTION))
+                                        .text_color(palette.secondary)
+                                        .child(format!("{}%", (zoom * 100.0).round() as i32)),
+                                )
+                                .child(
+                                    kit_button("quicklook-zoom-in")
+                                        .ghost()
+                                        .small()
+                                        .label("放大")
+                                        .disabled(zoom >= 4.0)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.quicklook_zoom(0.25, cx)
+                                        })),
+                                )
+                                .child(
+                                    kit_button("quicklook-zoom-fit")
+                                        .ghost()
+                                        .small()
+                                        .label("适应窗口")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.quicklook_fit_image(cx)
+                                        })),
+                                )
+                                .child(
+                                    kit_button("quicklook-rotate")
+                                        .ghost()
+                                        .small()
+                                        .label("旋转 90°")
+                                        .disabled(quicklook.image_rotating)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.quicklook_rotate_image(cx)
+                                        })),
+                                )
+                                .when(quicklook.image_rotating, |row| {
+                                    row.child(form_message("正在旋转…", palette.secondary))
+                                })
+                                .when(quicklook.image_rotation != 0, |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(TEXT_CAPTION))
+                                            .text_color(palette.secondary)
+                                            .child(format!("已旋转 {}°", quicklook.image_rotation)),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("quicklook-image-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_y_scroll()
+                                .overflow_x_scroll()
+                                .child(
+                                    div()
+                                        .w(scaled_w.max(avail_w))
+                                        .h(scaled_h.max(avail_h))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            img(display_path)
+                                                .object_fit(ObjectFit::Contain)
+                                                .w(scaled_w)
+                                                .h(scaled_h),
+                                        ),
+                                ),
+                        )
+                        .into_any_element()
+                }
+                Some(PreviewPayload::Info(info)) => preview_info_view(info, palette, false),
                 Some(PreviewPayload::Text { content, .. }) => div()
                     .id("quicklook-text")
                     .size_full()
@@ -3124,6 +3327,14 @@ impl ZipBoxApp {
                 {
                     ("此文件只读".into(), palette.secondary)
                 }
+                Some(PreviewPayload::Info(info)) => (
+                    format!(
+                        "{} · {}",
+                        preview_info_kind_label(info.kind),
+                        format_size(info.bytes)
+                    ),
+                    palette.secondary,
+                ),
                 _ => (String::new(), palette.secondary),
             }
         };

@@ -9275,6 +9275,7 @@ dependencies = [
  "fs2",
  "futures",
  "gpui-kit",
+ "image",
  "open",
  "raw-window-handle",
  "serde",

@@ -27,6 +27,7 @@ futures = "0.3"
 tempfile = "3"
 open = "5"
 fs2 = "0.4"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 url = "2"

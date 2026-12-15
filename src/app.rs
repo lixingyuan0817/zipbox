@@ -489,6 +489,10 @@ pub(crate) struct QuickLookState {
     pub edit: Option<QuickLookEdit>,
     pub saved: bool,
     pub save_job: Option<u64>,
+    pub image_zoom: f32,
+    pub image_rotation: u16,
+    pub image_rotated: Option<PathBuf>,
+    pub image_rotating: bool,
     writable: bool,
 }
 
@@ -3192,6 +3196,10 @@ impl ZipBoxApp {
             edit: None,
             saved: false,
             save_job: None,
+            image_zoom: 1.0,
+            image_rotation: 0,
+            image_rotated: None,
+            image_rotating: false,
             writable,
         });
         self.quicklook_task = None;
@@ -6587,21 +6595,51 @@ impl ZipBoxApp {
         if quicklook.edit.is_some() || quicklook.entry.is_dir {
             return;
         }
-        let entry = quicklook.entry.clone();
-        let archive = quicklook.archive.clone();
-        let password = self
-            .tab_by_id(quicklook.tab_id)
-            .and_then(|tab| tab.level().password.clone());
-        if entry.encrypted && password.is_none() {
-            self.show_toast("请先输入密码后再打开", ToastKind::Warning, cx);
-            return;
-        }
         if let Some(PreviewPayload::Image { path }) = &quicklook.payload
             && path.is_file()
         {
             if let Err(error) = platform::open_path(path) {
                 self.show_toast(error, ToastKind::Error, cx);
             }
+            return;
+        }
+        let tab_id = quicklook.tab_id;
+        let entry = quicklook.entry.clone();
+        let archive = quicklook.archive.clone();
+        let password = self
+            .tab_by_id(tab_id)
+            .and_then(|tab| tab.level().password.clone());
+        self.open_entry_external(archive, entry, password, cx);
+    }
+
+    pub fn open_sidebar_external(&mut self, cx: &mut Context<Self>) {
+        let Some((path, tab_id)) = self
+            .sidebar_preview
+            .as_ref()
+            .map(|preview| (preview.row.path.clone(), preview.tab_id))
+        else {
+            return;
+        };
+        let Some(tab) = self.tab_by_id(tab_id) else {
+            return;
+        };
+        let Some(entry) = tab.archive().entry_by_path(&path).cloned() else {
+            return;
+        };
+        let archive = tab.archive().clone();
+        let password = tab.level().password.clone();
+        self.open_entry_external(archive, entry, password, cx);
+    }
+
+    fn open_entry_external(
+        &mut self,
+        archive: Arc<OpenedArchive>,
+        entry: engine::ArchiveEntry,
+        password: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if entry.encrypted && password.is_none() {
+            self.show_toast("请先输入密码后再打开", ToastKind::Warning, cx);
             return;
         }
         let cache_dir = self.cache_directory().join("open");
@@ -6652,6 +6690,130 @@ impl ZipBoxApp {
                     this.show_toast(format!("无法打开 {display}：{error}"), ToastKind::Error, cx);
                 });
             }
+        })
+        .detach();
+    }
+
+    fn rotation_cache_path(
+        &self,
+        archive: &OpenedArchive,
+        entry: &engine::ArchiveEntry,
+        rotation: u16,
+    ) -> PathBuf {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        archive.physical_path.hash(&mut hasher);
+        entry.path.hash(&mut hasher);
+        entry.size.hash(&mut hasher);
+        rotation.hash(&mut hasher);
+        self.cache_directory()
+            .join("rotate")
+            .join(format!("{:016x}.png", hasher.finish()))
+    }
+
+    pub fn quicklook_zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
+        if let Some(quicklook) = &mut self.quicklook {
+            if !matches!(quicklook.payload, Some(PreviewPayload::Image { .. })) {
+                return;
+            }
+            quicklook.image_zoom = (quicklook.image_zoom + delta).clamp(0.25, 4.0);
+            cx.notify();
+        }
+    }
+
+    pub fn quicklook_fit_image(&mut self, cx: &mut Context<Self>) {
+        if let Some(quicklook) = &mut self.quicklook {
+            quicklook.image_zoom = 1.0;
+            cx.notify();
+        }
+    }
+
+    pub fn quicklook_rotate_image(&mut self, cx: &mut Context<Self>) {
+        let Some(quicklook) = &self.quicklook else {
+            return;
+        };
+        let Some(PreviewPayload::Image { path }) = &quicklook.payload else {
+            return;
+        };
+        if quicklook.image_rotating {
+            return;
+        }
+        let source = path.clone();
+        let entry_path = quicklook.entry.path.clone();
+        let archive = quicklook.archive.clone();
+        let entry = quicklook.entry.clone();
+        let next_rotation = (quicklook.image_rotation + 90) % 360;
+        if next_rotation == 0 {
+            if let Some(quicklook) = &mut self.quicklook {
+                quicklook.image_rotation = 0;
+                quicklook.image_rotated = None;
+                cx.notify();
+            }
+            return;
+        }
+        let target = self.rotation_cache_path(&archive, &entry, next_rotation);
+        if target.is_file()
+            && std::fs::metadata(&target)
+                .map(|meta| meta.len() > 0)
+                .unwrap_or(false)
+        {
+            if let Some(quicklook) = &mut self.quicklook {
+                quicklook.image_rotation = next_rotation;
+                quicklook.image_rotated = Some(target);
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(quicklook) = &mut self.quicklook {
+            quicklook.image_rotating = true;
+            cx.notify();
+        }
+        let weak = cx.entity().downgrade();
+        let target_for_job = target.clone();
+        cx.spawn(async move |_this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let image = image::open(&source).map_err(|error| error.to_string())?;
+                    let rotated = match next_rotation {
+                        90 => image.rotate90(),
+                        180 => image.rotate180(),
+                        _ => image.rotate270(),
+                    };
+                    if let Some(parent) = target_for_job.parent() {
+                        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+                    }
+                    rotated
+                        .save(&target_for_job)
+                        .map_err(|error| error.to_string())?;
+                    Ok::<_, String>(())
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let error_message = match result {
+                    Ok(()) => {
+                        if let Some(quicklook) = &mut this.quicklook
+                            && quicklook.entry.path == entry_path
+                        {
+                            quicklook.image_rotating = false;
+                            quicklook.image_rotation = next_rotation;
+                            quicklook.image_rotated = Some(target.clone());
+                        }
+                        None
+                    }
+                    Err(error) => {
+                        if let Some(quicklook) = &mut this.quicklook
+                            && quicklook.entry.path == entry_path
+                        {
+                            quicklook.image_rotating = false;
+                        }
+                        Some(error)
+                    }
+                };
+                if let Some(error) = error_message {
+                    this.show_toast(format!("无法旋转图片：{error}"), ToastKind::Error, cx);
+                }
+                cx.notify();
+            });
         })
         .detach();
     }

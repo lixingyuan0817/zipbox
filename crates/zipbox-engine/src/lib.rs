@@ -15,8 +15,8 @@ pub use extract::{
     ExtractReport, OverwriteMode, extract_archive, extract_entry_to, read_entry_bytes, test_archive,
 };
 pub use preview::{
-    PreviewPayload, QUICK_LOOK_TEXT_LIMIT, TextEncoding, is_image_path, preserve_line_endings,
-    preview_entry,
+    InfoField, InfoKind, PreviewInfo, PreviewPayload, QUICK_LOOK_TEXT_LIMIT, TextEncoding,
+    is_image_path, preserve_line_endings, preview_entry,
 };
 pub use read::{open_archive, prepare_source};
 pub use search::search_content;

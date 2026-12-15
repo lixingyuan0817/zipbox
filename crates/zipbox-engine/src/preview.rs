@@ -48,6 +48,30 @@ pub fn preserve_line_endings<'a>(original: &str, edited: &'a str) -> Cow<'a, str
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfoKind {
+    Pdf,
+    Audio,
+    Video,
+    Font,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfoField {
+    Format,
+    Version,
+    SampleRate,
+    Channels,
+    BitDepth,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewInfo {
+    pub kind: InfoKind,
+    pub bytes: u64,
+    pub details: Vec<(InfoField, String)>,
+}
+
 #[derive(Debug, Clone)]
 pub enum PreviewPayload {
     Text {
@@ -65,6 +89,7 @@ pub enum PreviewPayload {
     Image {
         path: PathBuf,
     },
+    Info(PreviewInfo),
     Binary {
         hex: String,
         #[allow(dead_code)]
@@ -79,6 +104,66 @@ pub enum PreviewPayload {
     Unsupported {
         reason: String,
     },
+}
+
+fn info_kind(ext: &str) -> Option<InfoKind> {
+    match ext.to_ascii_lowercase().as_str() {
+        "pdf" => Some(InfoKind::Pdf),
+        "mp3" | "wav" | "flac" | "aac" | "m4a" | "ogg" | "opus" | "wma" | "aiff" | "aif"
+        | "ape" => Some(InfoKind::Audio),
+        "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "wmv" | "flv" | "mpg" | "mpeg" | "ts"
+        | "3gp" => Some(InfoKind::Video),
+        "ttf" | "otf" | "woff" | "woff2" => Some(InfoKind::Font),
+        _ => None,
+    }
+}
+
+fn info_details(
+    archive: &OpenedArchive,
+    entry: &ArchiveEntry,
+    extension: &str,
+    kind: InfoKind,
+    password: Option<&str>,
+) -> EngineResult<Vec<(InfoField, String)>> {
+    let mut details = vec![(InfoField::Format, extension.to_ascii_uppercase())];
+    match (kind, extension) {
+        (InfoKind::Pdf, _) => {
+            let (bytes, _) = read_entry_bytes(archive, entry, 16, password)?;
+            if bytes.starts_with(b"%PDF-") {
+                let version: String = bytes[5..]
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_digit() || **byte == b'.')
+                    .map(|byte| *byte as char)
+                    .collect();
+                if !version.is_empty() {
+                    details.push((InfoField::Version, format!("PDF {version}")));
+                }
+            }
+        }
+        (InfoKind::Audio, "wav") => {
+            let (bytes, _) = read_entry_bytes(archive, entry, 64, password)?;
+            if bytes.len() >= 36
+                && &bytes[0..4] == b"RIFF"
+                && &bytes[8..12] == b"WAVE"
+                && &bytes[12..16] == b"fmt "
+            {
+                let channels = u16::from_le_bytes([bytes[22], bytes[23]]);
+                let sample_rate = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+                let bits = u16::from_le_bytes([bytes[34], bytes[35]]);
+                if sample_rate > 0 {
+                    details.push((InfoField::SampleRate, format!("{sample_rate} Hz")));
+                }
+                if channels > 0 {
+                    details.push((InfoField::Channels, channels.to_string()));
+                }
+                if bits > 0 {
+                    details.push((InfoField::BitDepth, format!("{bits} bit")));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(details)
 }
 
 fn image_format(ext: &str) -> Option<&'static str> {
@@ -305,6 +390,14 @@ pub fn preview_entry(
         }
         let _ = format;
         return Ok(PreviewPayload::Image { path });
+    }
+    if let Some(kind) = info_kind(&extension) {
+        let details = info_details(archive, entry, &extension, kind, password)?;
+        return Ok(PreviewPayload::Info(PreviewInfo {
+            kind,
+            bytes: entry.size,
+            details,
+        }));
     }
 
     let is_markdown = extension == "md" || extension == "markdown";
